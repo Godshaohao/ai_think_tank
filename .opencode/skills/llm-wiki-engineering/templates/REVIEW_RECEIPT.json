@@ -1,0 +1,11 @@
+{
+  "candidate_id": "demo-candidate",
+  "reviewer": "domain-owner-and-verifier-names",
+  "reviewed_at": "2026-11-09T10:00:00+08:00",
+  "static_lint_passed": true,
+  "semantic_review_passed": true,
+  "acl_review_passed": true,
+  "regression_passed": true,
+  "base_snapshot_id": null,
+  "notes": "This file is a TEMPLATE. Reviewer identity is not cryptographically authenticated by sample scripts."
+}

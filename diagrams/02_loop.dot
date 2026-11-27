@@ -1,0 +1,8 @@
+digraph G {
+ graph [rankdir=LR, bgcolor="white", pad=.18, nodesep=.27, ranksep=.4];
+ node [shape=box,style="rounded,filled",fillcolor="#F1F5F9",color="#94A3B8",fontname="DejaVu Sans",fontsize=11,margin=".16,.13"];
+ edge [color="#8292A6",arrowsize=.7,fontname="DejaVu Sans",fontsize=9];
+ intake[label="输入材料\n目标/路径/约束"];think[label="Think\n专业分析与反例",fillcolor="#EAF0FF"]; goal[label="目标协商\nGoal + AC",fillcolor="#FFF0CE"]; build[label="Builder\n最小改动",fillcolor="#E8F6EE"]; check[label="Verifier\n独立检查",fillcolor="#E8F6EE"]; decision[shape=diamond,label="结果？",fillcolor="#FDEADC"];
+ done[label="交付/复核\n知识更新",fillcolor="#DFF4E8"]; stop[label="BLOCKED/LIMIT\n留下证据",fillcolor="#F7E3E2"];
+ intake->think->goal->build->check->decision; decision->done[label="PASS"]; decision->build[label="实现失败",color="#C6775E",constraint=false];decision->think[label="定义/模型错误\n需重新确认目标",color="#C6775E",constraint=false];decision->stop[label="阻塞/资源耗尽"];
+}

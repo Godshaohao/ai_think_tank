@@ -1,0 +1,9 @@
+digraph G {
+ graph [rankdir=LR,bgcolor="white",pad=.2,nodesep=.5];node [shape=box,style="rounded,filled",fillcolor="#F5F7FC",color="#8CA0B8",fontname="DejaVu Sans",fontsize=11,margin=".18,.13"];edge [color="#78899C",arrowsize=.7];
+ repo[label="智囊团源码仓库\nagents / skills / docs / tools",fillcolor="#E9EEFC"];
+ conf[label="现有 OpenCode\n内网模型 Provider / MCP / 权限",fillcolor="#E9EEFC"];
+ project[label="目标工程仓库\n业务代码/项目脚本/真实数据",fillcolor="#E9F4E9"];
+ contract[label="验收资产（独立位置）\nGOAL / AC / verify command",fillcolor="#FFF1D8"];
+ log[label="运行日志/结果\nJSON / 证据文件",fillcolor="#F4ECFF"];
+ repo->conf[label="安装 Agent/Skill",fontname="DejaVu Sans",fontsize=9];conf->project[label="只在授权范围操作",fontname="DejaVu Sans",fontsize=9];contract->project[label="指定验收",fontname="DejaVu Sans",fontsize=9];project->log[label="采集证据",fontname="DejaVu Sans",fontsize=9]; contract->log;
+}

@@ -1,0 +1,14 @@
+{
+  "feedback_id": "FB-EXAMPLE",
+  "question": "用户原始问题（脱敏）",
+  "observed_answer_status": "UNKNOWN",
+  "user_feedback": "发现遗漏资料/错误/范围不适用",
+  "root_cause": "SOURCE_GAP",
+  "affected_claims": [],
+  "affected_sources": [],
+  "owner": "domain-owner",
+  "evidence_required": "原文版本与章节定位",
+  "status": "open",
+  "regression_case_id": "F-EXAMPLE",
+  "do_not_auto_promote": true
+}

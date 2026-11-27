@@ -1,0 +1,22 @@
+{
+  "changeset_id": "CHANGE-EXAMPLE",
+  "project": "ai_lib",
+  "base_snapshot_id": "current-snapshot-id-or-null",
+  "trigger_sources": ["SRC-EXAMPLE"],
+  "operations": [
+    {
+      "action": "UPDATE",
+      "target_type": "claim",
+      "target_id": "CLM-EXAMPLE",
+      "before": "previous statement",
+      "after": "revised statement",
+      "reason": "new validated evidence",
+      "evidence": [{"source_id": "SRC-EXAMPLE", "locator": "p.12"}],
+      "scope": {"project": "ai_lib"}
+    }
+  ],
+  "impacted": [{"id": "PAGE-EXAMPLE", "why": "references claim"}],
+  "conflicts": [],
+  "required_reviews": ["domain_owner", "verifier", "acl_review"],
+  "status": "proposed"
+}

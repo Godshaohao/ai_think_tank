@@ -1,0 +1,23 @@
+digraph G {
+  graph [rankdir=TB, bgcolor="white", pad="0.22", nodesep="0.45", ranksep="0.5", fontname="DejaVu Sans"];
+  node [shape=box, style="rounded,filled", fillcolor="#F2F5FA", color="#8996A9", penwidth=1.1, fontname="DejaVu Sans", fontsize=12, margin="0.18,0.14"];
+  edge [color="#7B8C9F", arrowsize=.7];
+  user [label="用户\n材料 / 路径 / 预期 / 决策", fillcolor="#EDF5FF"];
+  chief [label="Chief 主控\n目标 · 领域路由 · 争议处理 · 反馈策略", fillcolor="#DCEAFF", fontsize=14];
+  subgraph cluster_prof {
+    label="专业知识与判断（按需子任务；不要求全部常驻）";
+    fontsize=12; fontname="DejaVu Sans"; color="#BCC9DA"; style="rounded";
+    prod [label="产品需求"]; arch [label="系统架构"]; math [label="数学算法"]; data [label="数据知识"];
+    ia [label="信息架构"]; id [label="信息设计"]; comm [label="信息传播"]; phil [label="哲学跨学科"];
+    {rank=same;prod;arch;math;data}
+    {rank=same;ia;id;comm;phil}
+  }
+  skill [label="共享 Skills（12）\n专业工作方法 · 反例 · 输出标准",fillcolor="#F4ECFF"];
+  user -> chief; chief -> prod; chief -> arch; chief -> math; chief -> data; chief -> ia; chief -> id; chief -> comm; chief -> phil;
+  prod -> skill [style=dashed]; arch -> skill [style=dashed]; math -> skill [style=dashed]; ia -> skill [style=dashed];
+  goal [label="确认后的 Goal Contract\n范围 / AC / 判定依据",fillcolor="#FFF6E1"];
+  build [label="Builder\n实现 / 迁移 / 自测",fillcolor="#EDF7EF"];
+  verify [label="Verifier / 独立验收\n实际证据 / PASS-FAIL",fillcolor="#EDF7EF"];
+  chief -> goal; goal -> build; build -> verify;
+  verify -> chief [label="失败分类 / 实际证据",fontname="DejaVu Sans",fontsize=10,color="#C6775E",constraint=false];
+}
