@@ -99,7 +99,7 @@ L1 通过不能推出 L2 或 L3 通过；某个样例通过也不能证明所有
 4. **AC Matrix**：关键需求与逐项验收，真值和证据方式。
 5. **Authority & Limits**：批准状态、允许的写操作/命令、明确禁止事项、资源或轮次限制。
 6. **Unknowns / Assumptions**：不确定性、需要验证或用户决定的取舍。
-7. **Change Log / Completion**：变更记录、最终证据链接、未完事项。
+7. **Decisions / Completion**：关联重要决策 ID 或链接。结案记录注明 Goal 版本、批准的变更、验收证据和未完事项。
 
 参考 `templates/GOAL_TEMPLATE.md`，但不要机械保留无内容的章节。不要将真实密钥放入文件。
 
@@ -108,7 +108,7 @@ L1 通过不能推出 L2 或 L3 通过；某个样例通过也不能证明所有
 建议契约生命周期：`DRAFT → APPROVED → IN_PROGRESS → VERIFYING → {PASS, PENDING_MANUAL, BLOCKED, LIMIT, RETHINK}`。`APPROVED` 与本 Skill 模板和 Loop 原型的合同状态一致；逐项 AC Verdict 使用上一节的五项。
 
 - **DRAFT**：由 Agent 整理，尚未得到用户明确授权；允许讨论与修改草案。
-- **APPROVED**：用户确认目标、关键 AC 与允许修改的范围；才允许开始有副作用的 Build Loop。
+- **APPROVED**：用户确认目标、关键 AC 和允许修改的范围。需要 `GOAL.md` 的任务由 Chief 在开工前保存批准版本与批准来源，并向 Builder 和 Verifier 交接同一版本。
 - **IN_PROGRESS**：Builder 执行目标内操作；记录实际变化。
 - **VERIFYING**：Verifier 使用可靠的验收依据独立检查。
 - **RETHINK**：发现问题模型、目标、Oracle 可能错误，回到讨论与修订，不以改脚本掩饰根本问题。

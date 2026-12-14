@@ -4,18 +4,29 @@ Uses stdlib. When PyYAML is available, additionally parses YAML for syntax valid
 Run from any directory: python3 /path/to/package/tools/validate_package.py
 """
 from pathlib import Path
+import json
 import re
 import sys
 
 BASE = Path(__file__).resolve().parents[1]
 AGENTS = ['chief', 'product-expert', 'system-architect', 'math-algorithm',
           'data-knowledge', 'information-architect', 'information-designer',
-          'communication-expert', 'philosopher', 'builder', 'verifier']
+          'communication-expert', 'philosopher', 'builder', 'verifier',
+          'knowledge-architect', 'decision-expert']
+NESTED_AGENTS = {
+    'system-architect': ('data-knowledge', 'math-algorithm'),
+    'information-designer': ('information-architect', 'communication-expert'),
+    'knowledge-architect': ('data-knowledge',),
+}
 SKILLS = ['product-requirements', 'goal-contract', 'system-architecture',
           'mathematical-modeling', 'data-knowledge-engineering',
           'information-architecture', 'information-design',
           'information-communication', 'philosophical-inquiry', 'deep-analysis',
-          'scientific-verification', 'engineering-delivery']
+          'scientific-verification', 'engineering-delivery',
+          'llm-wiki-engineering', 'knowledge-capture', 'knowledge-review',
+          'knowledge-evaluation', 'frontend-design', 'baseline-ui',
+          'ui-ux-pro-max', 'web-design-guidelines', 'playwright', 'decision-analysis',
+          'context-management']
 
 
 def check_frontmatter(path, is_agent):
@@ -23,6 +34,14 @@ def check_frontmatter(path, is_agent):
     m = re.match(r'\A---\s*\n(.*?)\n---\s*\n', text, flags=re.S)
     assert m, f'No YAML frontmatter: {path}'
     block = m.group(1)
+    if is_agent:
+        expected_mode = 'primary' if path.stem == 'chief' else 'subagent'
+        expected_rules = {
+            ('subagent', '*'): 'allow' if path.stem == 'chief' else 'deny',
+            ('edit', '*'): 'ask' if path.stem in ('chief', 'builder') else 'deny',
+            ('shell', '*'): 'deny' if path.stem == 'decision-expert' else 'ask',
+        }
+        expected_rules.update((('subagent', agent), 'allow') for agent in NESTED_AGENTS.get(path.stem, ()))
     try:
         import yaml
     except ImportError:
@@ -32,32 +51,34 @@ def check_frontmatter(path, is_agent):
         assert isinstance(data,dict), f'Invalid YAML mapping in {path}'
         assert data.get('description'), f'Missing description: {path}'
         if is_agent:
-            expected_mode = 'primary' if path.stem == 'chief' else 'subagent'
-            expected_task = 'allow' if path.stem == 'chief' else 'deny'
-            expected_edit = 'ask' if path.stem in ('chief', 'builder') else 'deny'
             assert data.get('mode') == expected_mode, f'Unexpected agent mode: {path}'
-            permissions = data.get('permission', {})
-            assert permissions.get('task') == expected_task, f'Unexpected task privilege: {path}'
-            assert permissions.get('edit') == expected_edit, f'Unexpected edit privilege: {path}'
+            rules = data.get('permissions', [])
+            assert 'permission' not in data, f'Expected V2 rules: {path}'
+            rules = [(r['action'], r['resource'], r['effect']) for r in rules]
         else:
             assert data.get('name') == path.parent.name, f'Skill ID mismatch: {path}'
             assert re.fullmatch('[a-z0-9]+(?:-[a-z0-9]+)*',data['name'])
     else:
         assert re.search(r'^description:\s*\S',block,re.M)
         if is_agent:
-            expected_mode = 'primary' if path.stem == 'chief' else 'subagent'
             assert re.search(r'^mode:\s*'+expected_mode+r'\s*$',block,re.M)
-            expected_task = 'allow' if path.stem == 'chief' else 'deny'
-            expected_edit = 'ask' if path.stem in ('chief', 'builder') else 'deny'
-            assert re.search(r'^\s+task:\s*'+expected_task+r'\s*$',block,re.M)
-            assert re.search(r'^\s+edit:\s*'+expected_edit+r'\s*$',block,re.M)
+            permissions = re.search(r'^permissions:\n((?:  - [^\n]+(?:\n|$))+)', block, re.M)
+            assert permissions and not re.search(r'^permission:', block, re.M), path
+            rules = re.findall(r'^  - \{action: (\w+), resource: "([\w*-]+)", effect: (\w+)\}$', permissions[1], re.M)
+            assert len(permissions[1].splitlines()) == len(rules), path
         else:
             assert re.search(r'^name:\s*'+re.escape(path.parent.name)+r'\s*$',block,re.M)
+    if is_agent:
+        assert len(rules) == len(expected_rules) and {(a, r): e for a, r, e in rules} == expected_rules, path
+        subagent_resources = [r for a, r, _ in rules if a == 'subagent']
+        assert subagent_resources[0] == '*', f'Broad V2 rule must come before exceptions: {path}'
     assert len(text) >= 700, f'Suspiciously shallow content: {path}'
     return text
 
 
 def main():
+    config = json.loads((BASE/'.opencode/opencode.json').read_text(encoding='utf-8'))
+    assert config['experimental']['subagent_depth'] == 2, 'Expected two levels of subagent delegation'
     n = 0
     actual_agents = {p.stem for p in (BASE/'.opencode/agents').glob('*.md')}
     actual_skills = {p.name for p in (BASE/'.opencode/skills').iterdir() if p.is_dir()}

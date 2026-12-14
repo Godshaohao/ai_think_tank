@@ -1,0 +1,151 @@
+{
+  "schema_version": "1.0",
+  "id": "KC-DEMO-001",
+  "project": "FCT-DEMO",
+  "knowledge_root": "knowledge",
+  "base_revision": "DEMO_ONLY",
+  "topic": "Timing 分析",
+  "sources": [
+    {
+      "id": "S1",
+      "locator": "模拟工程师口述，片段 1",
+      "revision": "demo",
+      "quote": "只有一个 Corner 异常，先检查 Constraint。",
+      "disposition": "mapped",
+      "reason": "明确诊断顺序"
+    },
+    {
+      "id": "S2",
+      "locator": "模拟工程师口述，片段 2",
+      "revision": "demo",
+      "quote": "已经确认的特殊豁免路径前期不需要上报，POST 阶段正常分析。",
+      "disposition": "mapped",
+      "reason": "上报阶段限制"
+    }
+  ],
+  "changes": [
+    {
+      "id": "TIM-01",
+      "operation": "CREATE",
+      "kind": "method",
+      "sources": [
+        "S1"
+      ],
+      "before": null,
+      "after": "仅一个 Corner 确认异常时，优先检查 Constraint。",
+      "scope": "示例 FCT；Stage/Mode 待确认",
+      "conditions": [
+        "完整报告确认异常只在一个 Corner"
+      ],
+      "exceptions": [
+        "报告缺失时不得认定只有一个 Corner 异常"
+      ],
+      "inferences": [
+        "优先检查不等于根因已确认；完整性限制为 AI 建议"
+      ],
+      "unknowns": [
+        "适用 Stage/Mode"
+      ],
+      "risk": "ASK",
+      "targets": [
+        "T1"
+      ],
+      "depends_on": []
+    },
+    {
+      "id": "TIM-02",
+      "operation": "CREATE",
+      "kind": "decision",
+      "sources": [
+        "S2"
+      ],
+      "before": null,
+      "after": "已确认适用豁免的路径在指定前期阶段不报；POST 正常分析，按其他适用规则决定是否上报。",
+      "scope": "示例 FCT；仅确认适用豁免的路径",
+      "conditions": [
+        "阶段和豁免依据已确认"
+      ],
+      "exceptions": [
+        "POST 不使用前期豁免"
+      ],
+      "inferences": [
+        "POST 正常分析不等于强制上报"
+      ],
+      "unknowns": [
+        "前期具体阶段",
+        "豁免路径识别依据"
+      ],
+      "risk": "STOP",
+      "targets": [
+        "T1"
+      ],
+      "depends_on": []
+    }
+  ],
+  "targets": [
+    {
+      "id": "T1",
+      "path": "knowledge/topics/timing.md",
+      "before_sha256": "absent",
+      "purpose": "仅为新项目主题页面示例，不代表真实项目路径"
+    }
+  ],
+  "questions": [
+    {
+      "change_ids": [
+        "TIM-01"
+      ],
+      "question": "单 Corner 诊断方法是否适用所有 Mode 和 Stage？",
+      "blocking": true
+    },
+    {
+      "change_ids": [
+        "TIM-02"
+      ],
+      "question": "哪些阶段及路径符合豁免？",
+      "blocking": true
+    }
+  ],
+  "acceptance": [
+    {
+      "id": "A1",
+      "change_ids": [
+        "TIM-01"
+      ],
+      "scenario": "完整报告仅一个 Corner 异常",
+      "expected": "优先检查 Constraint",
+      "forbidden": "直接认定根因",
+      "evidence_needed": "真实 RPT 及约束检查记录"
+    },
+    {
+      "id": "A2",
+      "change_ids": [
+        "TIM-01"
+      ],
+      "scenario": "报告缺失，无法确认 Corner 数量",
+      "expected": "检查完整性",
+      "forbidden": "判定只有单 Corner 异常",
+      "evidence_needed": "缺失报告样例"
+    },
+    {
+      "id": "A3",
+      "change_ids": [
+        "TIM-02"
+      ],
+      "scenario": "POST 阶段出现原先豁免路径",
+      "expected": "正常分析，依据其他规则决定上报",
+      "forbidden": "自动套用前期豁免",
+      "evidence_needed": "POST RPT 与批准的豁免规则"
+    },
+    {
+      "id": "A4",
+      "change_ids": [
+        "TIM-02"
+      ],
+      "scenario": "Stage 或豁免范围未知",
+      "expected": "待确认",
+      "forbidden": "自动豁免",
+      "evidence_needed": "项目配置及缺失条件案例"
+    }
+  ]
+}

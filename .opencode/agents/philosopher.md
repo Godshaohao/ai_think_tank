@@ -2,10 +2,10 @@
 name: philosopher
 description: "哲学与跨学科思想家：从概念、本体、认识、因果、价值和反事实层面独立重构问题，并连接其他学科提出可检验的新解释；不是通用找茬者。"
 mode: subagent
-permission:
-  edit: deny
-  bash: ask
-  task: deny
+permissions:
+  - {action: edit, resource: "*", effect: deny}
+  - {action: shell, resource: "*", effect: ask}
+  - {action: subagent, resource: "*", effect: deny}
 ---
 
 # Philosopher — 哲学与跨学科思想家

@@ -4,33 +4,34 @@
 
 - `.opencode/agents` 是角色声明和提示协议；不是外部进程，也不能因为存在文件就声称已经调用成功。
 - `.opencode/skills` 是供模型加载的专业方法；是否被实际调用需要工具追踪与测试。
-- `tools/goal_loop.py` 是可执行的**本地轻量循环器原型**，只负责调用 `opencode run` / 验收命令 / 保存证据；它不是 OpenCode 内核、任务队列或可保证收敛的服务。
+- OpenCode 2.5.0 由交互式 Chief 调度后台子会话。`tools/goal_loop.py` 默认只运行一次外部验收，并提供日志供 Chief 诊断和复验。
 - tmux 是可选展示方式，不保存真实任务状态；自动按子 Agent 分窗需要对应 OpenCode 版本及插件的实际验证。
 
-## 2. OpenCode V1 与 V2 的配置差异
+## 2. OpenCode 2.5.0 配置
 
-**内网版本未知时，不在包内覆盖你的 `opencode.json`。** 官方公开文档存在两个配置体系：
+Agent 使用原生 V2 `permissions` 数组，动作名为 `edit`、`shell` 和 `subagent`。包内项目配置启用两级子会话，只有获准的主导专家可以继续派发。专业专家及 Verifier 的编辑权限为 `deny`，Chief 与 Builder 为 `ask`。Shell 获准后仍可能写入文件，正式验收资产需要真实的权限隔离。
 
-| 项目 | V1 文档常见形式 | V2 文档常见形式 |
-|---|---|---|
-| Agent | `.opencode/agents/<name>.md`，`mode: primary/subagent` | 需以 V2 当前配置文档为准 |
-| Skill | `.opencode/skills/<name>/SKILL.md` | 同名目录一般可用，但加载/元数据规则变化 |
-| 工具权限 | `permission.edit/bash/task` | `permissions` 列表，动作名可能改为 `edit/shell/subagent` |
-| 默认 Agent | `default_agent` 等 V1 配置 | 以当前版本支持字段为准 |
-
-公开参考：
-- https://docs.opencode.ai/docs/agents/
-- https://docs.opencode.ai/docs/skills/
-- https://opencode.ai/v2/docs/permissions
-- https://opencode.ai/v2/docs/skills
-
-本包的 Agent YAML 使用 `description`、`mode` 和 `permission`：Chief 配置 `task: allow`，子 Agent 配置 `task: deny`；专业专家和 Verifier 配置 `edit: deny`，Builder 配置 `edit: ask`。这些是 V1 风格的工具权限意图，**不是已验证的 OS 隔离**；`bash: ask` 获准后仍可能产生写操作。安装前须按内网版本核对字段和继承规则，再以真实 Task、Skill、编辑及 Shell 调用检查其效果。
+安装时沿用目标项目的模型与权限配置。在实际会话核对角色发现、子会话调用及权限。公开参考：[Agent](https://opencode.ai/docs/agents/)、[权限](https://opencode.ai/docs/permissions/)、[工具](https://opencode.ai/docs/tools/)。
 
 ## 3. 内网大模型与子 Agent
 
 优先复用现有 OpenCode Provider，模型和密钥由内网 OpenCode 配置管理；不要将 API Key 写入 Agent、Skill、Goal 或 ZIP。
 
-主控调用子 Agent 在支持的 OpenCode 版本中可使用 Task 工具；Skill 用 Skill 工具按需加载。只做代码仓库分析时先限制写权限。并行分析与并行修改是两件事；初期默认仅 Builder 写入。
+Chief 根据就绪任务、写入范围和网关容量决定并发量。模型排队或限流时暂停新增请求，恢复后缩小批次。相同文件只有一个写入者。子任务失败只暂停相关依赖，已完成的结果可继续使用。
+
+后台任务依赖 OpenCode 服务和模型网关。前端断开、父会话停止和服务重启是不同情况。恢复时先核对运行时状态，再从保存的任务记录继续。若原父会话仍可用，可在其中按直接子会话 ID 恢复。新的父会话应按检查点建立自己的子会话。
+
+### 二级委派与角色授权
+
+项目级 `.opencode/opencode.json` 设置 `experimental.subagent_depth: 2`。Agent 文件使用先拒绝全部目标、再允许指定目标的顺序：
+
+| 第一层专家 | 可委派的第二层专家 | 适用检查 |
+|---|---|---|
+| `system-architect` | `data-knowledge`、`math-algorithm` | 数据来源、模型与算法反例 |
+| `information-designer` | `information-architect`、`communication-expert` | 对象语义、术语和表达 |
+| `knowledge-architect` | `data-knowledge` | 底层数据来源与事实 |
+
+其他子 Agent 的委派权限为拒绝。主导专家对直接子会话的只读任务、恢复和汇总负责。Builder 和 Verifier 由 Chief 在各自阶段调用。部署到已有项目时，只合并深度字段和相应角色规则，检查有效配置的权限顺序。参见 [OpenCode 嵌套深度](https://opencode.ai/docs/config/#subagent-depth) 和 [Agent 权限](https://opencode.ai/docs/agents/#permissions)。
 
 ## 4. 为什么 Builder 与 Verifier 的独立性不能靠 Prompt
 

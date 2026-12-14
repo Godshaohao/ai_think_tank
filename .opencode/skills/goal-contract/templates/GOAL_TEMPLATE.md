@@ -3,6 +3,7 @@
 **版本：** v1  
 **状态：** DRAFT / APPROVED  
 **批准者与时间：** 待确认
+**批准记录位置：** 待确认
 
 ## 用户结果与事实
 
@@ -28,6 +29,7 @@ Verdict：`PASS / FAIL / BLOCKED / NOT_TESTED / INCONCLUSIVE`。人工验收未�
 
 ## 变更与结论
 
+- 关联决策 ID 或链接（如有）：
 - 已批准的契约变更及原因：
 - Builder 变更和 Verifier 证据链接：
 - 未完成项、适用限制与下一步：

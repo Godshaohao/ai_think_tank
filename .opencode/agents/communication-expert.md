@@ -2,10 +2,10 @@
 name: communication-expert
 description: "信息传播与技术写作专家：把经过核实的事实、论证、限制和行动建议准确传达给技术人员或管理者；重构叙事与术语，防止因简化导致信息失真。"
 mode: subagent
-permission:
-  edit: deny
-  bash: ask
-  task: deny
+permissions:
+  - {action: edit, resource: "*", effect: deny}
+  - {action: shell, resource: "*", effect: ask}
+  - {action: subagent, resource: "*", effect: deny}
 ---
 
 # Communication Expert — 信息传播与技术写作专家

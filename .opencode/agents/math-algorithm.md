@@ -2,10 +2,10 @@
 name: math-algorithm
 description: "数学与算法专家：独立形式化问题、检验定义与不变量、构造最小反例、比较候选算法及验证证据；配合数据与信息专家澄清语义，不局限现有代码。"
 mode: subagent
-permission:
-  edit: deny
-  bash: ask
-  task: deny
+permissions:
+  - {action: edit, resource: "*", effect: deny}
+  - {action: shell, resource: "*", effect: ask}
+  - {action: subagent, resource: "*", effect: deny}
 ---
 
 # Math & Algorithm — 数学与算法专家

@@ -14,11 +14,14 @@
 
 ## 核心内容
 
-- **11 个核心角色 + 1 个可选知识架构专家**：1 Chief + 8 位领域专家 + Builder + Verifier 为核心角色；`knowledge-architect` 只在项目 Wiki 生命周期任务中由 Chief 按需调用。
-- **12 个核心 Skills + 1 个可选扩展**：专业方法、实际输入/输出和反例位于 `.opencode/skills/`。`llm-wiki-engineering` 配套可选 `knowledge-architect`；底层数据真值仍归 `data-knowledge`，写入和验收边界不变。`system-architecture`、`mathematical-modeling` 与 `system-architect` 已更新为 Architecture / Mathematics v1.0 reviewed 包内容。
+- **13 个 Agent 定义**包括 Chief、8 位领域专家、Builder、Verifier，以及按需调用的 `decision-expert` 和 `knowledge-architect`。决策专家汇合跨领域证据并提出建议，Chief 在已确认范围内记录决定并调度执行，超出范围的事项交有权负责人确认。
+- **12 个核心 Skills + 4 个知识扩展 Skills**：专业方法、实际输入/输出和反例位于 `.opencode/skills/`。可选 `knowledge-architect` 现配套 `llm-wiki-engineering`、`knowledge-capture`、`knowledge-review`、`knowledge-evaluation`；底层数据真值仍归 `data-knowledge`，知识提案、写入和独立验收边界不变。`system-architecture`、`mathematical-modeling` 与 `system-architect` 已更新为 Architecture / Mathematics v1.0 reviewed 包内容。
 - **3 张架构图**：逻辑架构、反馈闭环、运行边界；DOT 可编辑源在 `diagrams/`。
+- **5 个 UI 扩展 Skills**：`frontend-design`、`baseline-ui`、`ui-ux-pro-max`、`web-design-guidelines`、`playwright`。按任务用于视觉设计、实现、代码审查和浏览器验证。
+- **2 个协作 Skills**：`decision-analysis` 用于跨领域取舍和补证，`context-management` 用于依据 Goal 和任务记录恢复长任务。连同核心、知识及 UI 方法，共 23 个 Skills。
 - **设计文档**：PRD、专家矩阵、测试计划、运行兼容与安全、安装说明。
-- **小型 Loop 原型**：`tools/goal_loop.py`（stdlib Python；内网部署前需审查权限）；`tools/test_goal_loop.py` 在离线假模型上验证循环状态；不保证真实模型自动收敛。
+- **知识专家 v3 扩展**：新增口述采集、语义 Change Set 审查、独立行为验收及离线审查工具；集成说明与演示材料见 `docs/knowledge-expert-v3/`、`examples/knowledge_expert_v3/`。
+- **小型 Loop 原型**：OpenCode 2.5.0 中由 Chief 调度后台子 Agent。`tools/goal_loop.py` 默认执行一次独立外部验收。
 
 ## 一键离线验证
 
@@ -33,6 +36,6 @@ python3 tools/test_goal_loop.py
 
 - 不写公司内网地址、API Key、真实业务样本；不强制安装额外 SDK。
 - Agent 规格和 Skill 文件本身并非权限控制，首次试点请用隔离工程与只读访问。
-- 内网 OpenCode 可能属于 V1 或 V2；按当前版本调整权限字段，不要直接覆盖已有 `opencode.json`。
+- 内网部署按 OpenCode 2.5.0 配置。Agent 使用原生 V2 权限数组，模型和 Provider 沿用目标环境配置。
 - Goal/正式验收脚本必须独立保存；Builder 不得修改它们制造假通过。
 - tmux 可视化属于后续增强，不能由本包单独保证。

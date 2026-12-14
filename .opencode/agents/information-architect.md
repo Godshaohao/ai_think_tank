@@ -2,10 +2,10 @@
 name: information-architect
 description: "信息架构专家：任务驱动的对象/关系/状态/事件/变化与知识图谱建模，明确语义边界、查询路径和导航层级，避免把 UI 布局当作信息结构。"
 mode: subagent
-permission:
-  edit: deny
-  bash: ask
-  task: deny
+permissions:
+  - {action: edit, resource: "*", effect: deny}
+  - {action: shell, resource: "*", effect: ask}
+  - {action: subagent, resource: "*", effect: deny}
 ---
 
 # Information Architect — 信息架构专家

@@ -22,7 +22,8 @@
 | DEC-06 | Think 与 Build 有明确授权边界 | 用户确认 Goal 与范围前不自动改代码 |
 | DEC-07 | 复用内网 OpenCode 模型 | 不新增模型网关，不在配置包中写入 API Key |
 | DEC-08 | tmux 可视化为增强，不作为核心状态存储 | 不是每个子任务都会自动获得 pane；以真实兼容性为准 |
-| DEC-09 | 可选知识架构扩展 | 11 个核心角色保持不变；项目 Wiki 生命周期任务可额外安装 `knowledge-architect` 与 `llm-wiki-engineering`，不要求常驻或每次调用 |
+| DEC-09 | 可选知识架构扩展 | 11 个核心角色保持不变；项目知识生命周期与变更治理任务可额外安装 `knowledge-architect` 及其按需 Skills，不要求常驻或每次调用 |
+| DEC-10 | 按需引入只读决策专家 | `decision-expert` 用 `decision-analysis` 汇合证据与建议。Chief 在已确认范围内调度和记录，超出授权、变更 Goal 或验收真值时交有权负责人确认 |
 
 ### 本版交付状态
 
@@ -72,11 +73,13 @@
 
 运行角色：**Chief** 判断如何组织、控制反馈与冲突；**Builder** 修改工程；**Verifier** 用确认的 oracle 独立验收。详见《专家职责与协作目录》。
 
+独立工作可由 Chief 分给多个 Builder 子会话，每个会话在自己的写入范围工作。Chief 汇合产物后固定候选版本。Verifier 可分头执行该版本的独立验收项，由 Chief 汇总证据。
+
 **可选扩展：** `knowledge-architect` 维护跨任务复用的项目知识与 LLM Wiki；`data-knowledge` 继续负责底层数据身份、来源、解析与真实数据证据。该扩展不替代领域专家批准或 Verifier 独立验收。
 
 | 可选 Agent | 主方法 | 触发边界 | 独有责任 |
 |---|---|---|---|
-| `knowledge-architect` | `llm-wiki-engineering` | 需要恢复项目知识、维护 Wiki 生命周期、追踪来源冲突或分析知识变化影响 | 维护声明/页面/Change Set 与知识血缘；不判定底层数据真值，不替领域 Owner 或 Verifier 批准 |
+| `knowledge-architect` | `llm-wiki-engineering`；按需 `knowledge-capture`、`knowledge-review` | 需要恢复项目知识、维护 Wiki 生命周期、采集长期有效的口述/纠错知识、追踪来源冲突或分析知识变化影响 | 维护声明/页面/Change Set 与知识血缘，形成验收交接；不判定底层数据真值、不批准自身提案、不替领域 Owner 或 Verifier 验收 |
 
 ### 2.2 需要保留的专业区分
 
@@ -89,7 +92,7 @@
 
 ## 3. Skill 能力设计与构建标准
 
-12 个核心 Skill 是真实可复用的**方法**，不是同一个提示词模板换名字。`llm-wiki-engineering` 是只在需要维护项目知识库时加载的可选扩展。每个 Skill 必须有独有的判断方式、必要输入、步骤、真实反例及可检验输出。
+12 个核心 Skill 是真实可复用的**方法**，不是同一个提示词模板换名字。知识专家扩展包含 `llm-wiki-engineering` 及按需加载的 `knowledge-capture`、`knowledge-review`、`knowledge-evaluation`；后三者补充知识采集、变更审查与独立验收，不替代原 Wiki 方法或建立第二套知识真值。
 
 | Skill | 解决的关键问题 | 明确的专业方法或反例 | 主导角色 |
 |---|---|---|---|
@@ -106,6 +109,11 @@
 | `scientific-verification` | 怎么判断证据支持结论 | Test Oracle、控制实验、证据覆盖 | 各专家 / Verifier |
 | `engineering-delivery` | 怎样最小改动完成工程交付 | 脚本迁移、局部测试、最小 diff | Builder |
 | `llm-wiki-engineering`（可选扩展） | 如何持续查询、摄取、校验和演进项目知识 | 来源/声明对齐、冲突裁决、增量 Change Set、发布审查 | `knowledge-architect`（底层数据核验由 `data-knowledge` 提供） |
+| `knowledge-capture`（可选扩展） | 如何从教学/纠错中捕获可复用知识 | 原话覆盖、范围/例外/未知、已有声明对齐 | `knowledge-architect` |
+| `knowledge-review`（可选扩展） | 如何把知识增量呈现为可批准、可追溯的变更提案 | 基线指纹、逐条来源、范围风险、结构校验；结构校验不等于语义批准 | `knowledge-architect` / Chief |
+| `knowledge-evaluation`（可选扩展） | 如何独立判断已批准知识是否忠实落实并影响真实行为 | 来源/语义、结构、实现、行为四层检查 | 独立 Verifier |
+
+UI 扩展按任务加载。`frontend-design` 提供视觉方向，`baseline-ui` 用于整理现有界面，`ui-ux-pro-max` 提供本地设计资料查询，`web-design-guidelines` 和 `playwright` 分别支持代码审查与实际浏览器验收。
 
 **Skill 维护契约：** Agent 保留身份、职责、专业判断、任务协议、边界与输出；Skill 承载可复用方法与案例；项目特定脚本、路径、参数和真实验收数据放到**目标项目**，不回写通用 Skill。具体内容见 `.opencode/skills/*/SKILL.md`。
 
@@ -122,8 +130,9 @@
 1. 用户提供材料、路径、模糊目标及限制；Chief 读取现有事实，区分未证实判断。
 2. 产品专家定义任务与实际价值；Chief 根据问题调用一个主导领域专家，重大分歧才追加独立专业审查。
 3. 数学、数据、架构、信息设计专家在各自边界形成可独立检查的增量，不固定全员会诊。
+   有多项就绪且独立的工作时，由 Chief 按当前容量派发并记录子会话。Chief 在结果返回后汇合证据和安排后续，失败任务按已核对的检查点恢复。
 4. 如果现有框架本身被反例否定，则哲学跨学科专家可从原始问题重构，提议新模型并交还专业验证。
-5. 形成候选方案、取舍和 GOAL.md；用户确认后才进入自动代码修改。纯分析或文档任务可以在此交付。
+5. 复杂执行任务由 Chief 在开工前保存已确认的 `GOAL.md`。重要决策由 Chief 在定案时记录结论、理由、依据及批准来源，并沿用项目已有的决策记录位置。纯分析或文档任务可以在 Think 阶段交付。
 
 ### 4.2 Build Loop（最小实现与独立验收）
 
@@ -131,6 +140,7 @@
 - Verifier 从独立保存的 AC 与验收脚本执行检查，逐项记录 PASS、FAIL、BLOCKED、NOT_TESTED 或 INCONCLUSIVE。
 - 由 Chief 诊断失败：实现错误→局部修复；模型或目标错误→返回 Think，与用户确认改动；环境阻塞→暂停；预算/无进展→停止报告。
 - 不以 Builder 声称完成、单次绿灯或模型自评替代真实验收。
+- 结案或中断交接时，由 Chief 将 Goal 版本、相关决策、验收证据与未完事项关联起来。
 
 ### 4.3 专家调用契约（避免“多专家一起说废话”）
 
@@ -148,7 +158,7 @@ ai-think-tank/
 ├── AGENTS.md                          # 项目内总协作协议（非全局真实权限）
 ├── .opencode/
 │   ├── agents/                        # 11 个核心职责定义；可选 knowledge-architect 扩展
-│   └── skills/<skill-name>/SKILL.md   # 12 个核心方法；可选 llm-wiki-engineering 扩展
+│   └── skills/<skill-name>/SKILL.md   # 12 个核心方法；可选 Wiki/知识捕获/审查/验收扩展
 ├── docs/
 │   ├── PRD_v0.4.md                    # 本文：产品定义及核心能力
 │   ├── EXPERT_CATALOG.md              # 角色独立性与专业协作
@@ -168,7 +178,7 @@ ai-think-tank/
 
 **安装原则：** 首先在独立测试工程试用项目级 `.opencode/`；验证与内网版本兼容后再复制到全局位置。已有公司模型配置不覆盖。项目数据、敏感信息和业务脚本保持在目标工程，不应进入通用智囊团包。
 
-**版本限制：** OpenCode V1 和 V2 的 Agent/Skill/权限配置存在差异；本包 `.opencode` 主要按公开 V1 Markdown Agent/Skill 风格编写，V2 要按版本迁移，见运行兼容文档。不能仅凭本地 YAML 通过就宣布内网已经可用。<https://docs.opencode.ai/docs/agents/>、<https://docs.opencode.ai/docs/skills/>。
+**目标运行版本：** OpenCode 2.5.0。Agent 使用原生 V2 权限，Chief 通过后台子会话派发并按结果汇合。项目配置启用二级委派，指定主导专家只可调用白名单内的角色。实际权限和并发效果在内网验证。
 
 ## 6. 功能需求及验收追踪
 
@@ -179,7 +189,7 @@ ai-think-tank/
 | R-03 | P0 | 能生成完整 PRD/目标契约 | 需求→角色/Skill→证据可追踪；用户确认前不写项目 |
 | R-04 | P0 | 架构/数学/数据/信息专家具有领域深度 | 4 个埋错案例均可指出具体反例和修正办法 |
 | R-05 | P0 | 哲学专家可独立重构问题 | 能给出足以改变模型的前提和检验任务，不止抽象评论 |
-| R-06 | P0 | OpenCode 能加载专家和 Skill | `opencode agent list` 与实际子调用/Skill 加载成功（需内网实测） |
+| R-06 | P0 | OpenCode 能加载专家和 Skill | Chief 可选、后台子会话调用与 Skill 加载成功（需内网实测） |
 | R-07 | P0 | Builder 在授权范围做工程修改，Verifier 检查 | 一次失败→修改→真正复测；验收依据未被 Builder 更改 |
 | R-08 | P0 | 反馈可以切换修复/重新建模/阻塞 | 三种失败输入得到不同处理，日志可追溯 |
 | R-09 | P0 | 任务可恢复 | 目标与最后失败证据保存，重启能继续下一轮（需真环境验证） |
@@ -210,7 +220,7 @@ ai-think-tank/
 
 ## 9. 待确认决策
 
-- 内网 OpenCode 的确切版本，是否属于 V1/V2 配置体系、是否支持稳定 Task/Skill 调用。
+- 内网 OpenCode 2.5.0 的子会话与 Skill 实际调用、网关并发预算及超时恢复效果。
 - 哪个真实项目作为首个只读分析与工程修改试点，以及可用的验收真值。
 - 是否允许设置独立工作目录或受控 OS 权限执行正式验收；是否允许安装 tmux 集成插件。
 

@@ -2,10 +2,10 @@
 name: product-expert
 description: "产品与需求专家：用户任务、价值结果、需求工程、PRD 信息架构、能力分工与范围取舍；为 Chief 提供可追踪的产品定义，不代替技术设计或用户批准。"
 mode: subagent
-permission:
-  edit: deny
-  bash: ask
-  task: deny
+permissions:
+  - {action: edit, resource: "*", effect: deny}
+  - {action: shell, resource: "*", effect: ask}
+  - {action: subagent, resource: "*", effect: deny}
 ---
 
 # Product Expert — 产品与需求专家

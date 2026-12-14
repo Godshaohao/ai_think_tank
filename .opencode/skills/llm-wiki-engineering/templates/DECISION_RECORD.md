@@ -20,12 +20,15 @@ last_reviewed: 2026-11-09
 
 ## Decision（最终决定）
 - 决策内容（对应 claim_id）：
+- 选定理由与适用边界：
 - 决定时间与批准者：
 - 来源 `source_id + locator`：
+- 关联 Goal 版本与验收项（如有）：
 
 ## Consequences（影响）
 - 对代码、数据、流程、性能、风险的影响；哪些尚未实现？
 - 验收条件和失败反例。
+- 需要重新审查的条件：
 
 ## State（不能混淆）
 - decision: proposed / accepted

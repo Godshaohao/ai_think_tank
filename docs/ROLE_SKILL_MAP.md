@@ -5,10 +5,10 @@
 | `product-expert` | 需求专业子 Agent | 可使用 `deep-analysis` | `product-requirements`, `goal-contract` | 用户任务、Outcome、能力与优先级、需求—验收追踪 | 架构实现、数学证明、验收批准 |
 | `philosopher` | 独立/联动问题重构子 Agent | `philosophical-inquiry`, `deep-analysis` | `scientific-verification` | 概念歧义、替代问题解释、可检验的跨学科假设 | 专业技术结论、数据事实自造 |
 | `builder` | 工程执行子 Agent | `engineering-delivery` | `goal-contract`；必要时 `scientific-verification` | 实际修改、命令/退出码、快速回归、失败归因 | 修改正式 AC、宣布总 PASS、擅自发布 |
-| `verifier` | 独立验收子 Agent | `scientific-verification` | `goal-contract`, `deep-analysis` | AC→Oracle→证据→状态，证明范围与限制 | 更改候选产品目标、填补虚构 Oracle |
-| `knowledge-architect`（可选） | 项目知识工程子 Agent | `llm-wiki-engineering` | `data-knowledge-engineering`, `scientific-verification` | 有来源的 Wiki Query/Review、知识 Change Set、影响链与缺口 | 替代底层数据真值核验、专业事实批准或 Verifier |
+| `verifier` | 独立验收子 Agent | `scientific-verification` | `goal-contract`, `deep-analysis`, `knowledge-evaluation`（知识变更时） | AC→Oracle→证据→状态，证明范围与限制 | 更改候选产品目标、填补虚构 Oracle |
+| `knowledge-architect`（可选） | 项目知识工程子 Agent | `llm-wiki-engineering` | `knowledge-capture`, `knowledge-review`, `data-knowledge-engineering`, `scientific-verification` | 有来源的 Wiki 查询、口述采集、语义 Change Set 与影响链；独立验收由 Verifier 负责 | 替代底层数据真值核验、专业事实批准或 Verifier |
 
-其他已有子 Agent：`system-architect`, `math-algorithm`, `data-knowledge`, `information-architect`, `information-designer`, `communication-expert`，主控为 `chief`。`knowledge-architect` 是只在项目知识库生命周期任务中使用的可选扩展。
+其他已有子 Agent：`system-architect`, `math-algorithm`, `data-knowledge`, `information-architect`, `information-designer`, `communication-expert`，主控为 `chief`。`knowledge-architect` 是只在项目知识生命周期、长期教学/纠错采集和变更审查任务中按需使用的可选扩展。
 
 ## 六条关键边界
 

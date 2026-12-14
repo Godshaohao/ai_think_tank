@@ -4,18 +4,19 @@
 
 | Agent | 主用 Skills | 协作 Skills | 触发问题 | 有效产物 |
 |---|---|---|---|---|
-| `chief` | `goal-contract` | `deep-analysis`, `scientific-verification` | 所有复杂任务 | 用户目标→专家调用→证据决策 |
+| `chief` | `goal-contract` | `deep-analysis`, `scientific-verification`, `context-management` | 复杂任务、长任务交接 | 用户目标→专家调用→证据决策，交接可恢复 |
+| `decision-expert` | `decision-analysis` | `deep-analysis`（需诊断反复返工时） | 领域结论冲突、重要取舍、多轮返工 | 推荐、决定性证据、适用条件和待确认事项 |
 | `product-expert` | `product-requirements` | `goal-contract`, `deep-analysis` | 做什么？为什么？什么不做？ | PRD/目标契约/验收与范围 |
 | `system-architect` | `system-architecture` | `deep-analysis`, `information-architecture` | 接口、耦合、脚本迁移、变化影响、状态恢复 | 边界/接口/所有权与生命周期/变化矩阵 |
 | `math-algorithm` | `mathematical-modeling` | `scientific-verification`, `deep-analysis` | 算法错误、模型选错、复杂度、评分或 AI 推断 | 不变量/反例/简单基线/错误代价与验证 |
 | `data-knowledge` | `data-knowledge-engineering` | `information-architecture`, `scientific-verification` | 多来源、更新、RAG；数据真值、来源或解析需核实 | 来源/状态/增量策略与数据证据 |
-| `knowledge-architect`（可选） | `llm-wiki-engineering` | `data-knowledge-engineering`, `scientific-verification` | 恢复项目知识、Wiki 生命周期、跨任务复用与知识缺口 | 有来源的 Query/Review、声明/页面 Change Set、影响链与发布审查；不替代数据真值或领域批准 |
+| `knowledge-architect`（可选） | `llm-wiki-engineering` | `knowledge-capture`, `knowledge-review`, `data-knowledge-engineering`, `scientific-verification` | 恢复项目知识、口述教学/纠错采集、Wiki 生命周期与知识变化 | 有来源的 Query/Review、语义 Change Set、覆盖与影响链；验收由独立 Verifier 执行，不替代数据真值或领域批准 |
 | `information-architect` | `information-architecture` | `data-knowledge-engineering`, `information-design` | 对象关系层级与状态定义 | 对象图谱/时间语义 |
 | `information-designer` | `information-design` | `information-architecture`, `information-communication` | 复杂 UI、报告设计 | 任务-视图映射/交互验证 |
 | `communication-expert` | `information-communication` | `product-requirements`, `deep-analysis` | 管理汇报、报告、PRD表达 | 信息结构/误读检查 |
 | `philosopher` | `philosophical-inquiry` | `deep-analysis`, `scientific-verification` | 框架性假设争议与反复打转 | 新定义/候选模型/验证责任 |
-| `builder` | `engineering-delivery` | `goal-contract`, `scientific-verification` | 目标确认后工程变更、兜底或校验膨胀 | 代码diff/真实边界/自测/阻塞 |
-| `verifier` | `scientific-verification` | `goal-contract` | 正式验收、争议复核 | AC→证据类型与范围→结论 |
+| `builder` | `engineering-delivery` | `goal-contract`, `scientific-verification`, `context-management` | 工程变更、兜底或校验膨胀、会话续作 | 差异、已核对的检查点与下一步 |
+| `verifier` | `scientific-verification` | `goal-contract`, `knowledge-evaluation`（知识变更时） | 正式验收、争议复核 | AC→证据类型与范围→结论 |
 
 ## Skills 的独特方法，不得退化为通用 Prompt
 
@@ -27,16 +28,26 @@
 | `mathematical-modeling` | 定义/不变量/最小反例/复杂度；推断任务另比规则基线、错误代价与关键切片 | 先写算法不定义“最新”；无标签或基线却承诺模型效果 |
 | `data-knowledge-engineering` | 权威数据、血缘、事件归约、实际 NL 来源 | 用一个 latest 合并多种不同真值 |
 | `llm-wiki-engineering` | Select → Ingest → Align → Resolve → Evolve → Validate → Publish → Query → Feedback；证据/知识/实现状态分离；知识只通过经审查的增量 Change Set 演进 | 为一次性查询建设 Wiki；将 Wiki 派生内容当一手证据；未经授权发布 |
+| `knowledge-capture` | 从口述/教学/纠错中保留原话、范围、例外与推断，映射到已有知识 ID | 把提问、临时安排或单个案例自动变成正式规则 |
+| `knowledge-review` | 统一 Change Set、来源覆盖、基线指纹、风险与目标审查；脚本只验证结构，不批准语义 | 把 JSON 提案当正式 Wiki，或把 Schema PASS 当业务正确 |
+| `knowledge-evaluation` | 来源/语义、静态结构、落实、行为回归四层独立验收 | 作者自评代替 Verifier，模拟样例冒充真实业务通过 |
 | `information-architecture` | 对象关系图谱、状态与事件、任务映射 | 信息模型仅是卡片导航 |
 | `information-design` | Why/What/How、视觉编码、任务验证 | 页面漂亮但无法找关键结果 |
 | `information-communication` | 受众消息地图、误读测试 | 结论被不同受众误读 |
 | `philosophical-inquiry` | 从原始事实重构概念、因果、价值，类比必须可检验 | 只有哲学修辞，没有新假设 |
 | `deep-analysis` | Decision Crux、双循环、二阶效应 | 反复修复实现却不看假设 |
+| `decision-analysis` | 汇合领域证据、约束筛选、条件分支与最小补证 | 复述专家意见或用无依据评分替代判断 |
+| `context-management` | 按需取材、从 Goal 和任务记录恢复约束及检查点、变更核对 | 整段转发历史、换会话后重复写入或遗失约束 |
 | `scientific-verification` | 主张类型→oracle→最小风险验证→直接/推断证据→判定范围 | 把测试个数或退出码 0 当正确性证明 |
 | `engineering-delivery` | 参数/行为/语义变化分类、最小 diff、兜底与真实边界检查 | 为简单路径迁移发明新平台，吞错后返回空结果 |
+| `frontend-design` | 视觉方向、字体层级和页面结构。设计师或 Builder 按需使用 | 用统一模板代替真实用户任务 |
+| `baseline-ui` | 现有界面的间距、层次、交互与布局整理。Builder 按需使用 | 引入与当前技术栈无关的组件依赖 |
+| `ui-ux-pro-max` | 以本地目录查询风格、无障碍与组件资料。设计师按需使用 | 将查询结果直接当作项目设计规范 |
+| `web-design-guidelines` | 用离线规则审查 UI 代码并返回问题位置。Verifier 按需使用 | 将静态审查当作行为验收 |
+| `playwright` | 通过本地 CLI 在授权页面运行真实交互。Builder 调试或 Verifier 验收时使用 | 将截图当作完整任务验收 |
 
 ## 触发与结果归属
 
 专业 Skill 是共同方法，不意味着专业 Agent 被强制启动；当需要独立冲突观点、并发证据收集或上下文隔离时才启动子 Agent。输出必须落到任务结果而不是只增加一张报告。
 
-Chief 是唯一默认委派入口；子 Agent 的 V1 风格 `task: deny` 是防止递归委派的配置意图。是否在内网版本真正生效，仍以实际调用与权限验证为准。
+Chief 通过 OpenCode 2.5.0 的 `subagent` 工具委派。系统架构师、信息设计师和知识架构师可向白名单专家下放一层只读工作。具体角色和权限见 [运行与权限说明](RUNTIME_AND_SECURITY.md)。

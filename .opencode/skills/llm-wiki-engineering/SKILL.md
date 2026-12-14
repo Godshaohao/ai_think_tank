@@ -33,7 +33,7 @@ This is an optional, task-specific extension to `data-knowledge-engineering`. It
 | **IMPACT** | 文件/决策变化会影响什么 | 否 | source→claim→page→consumer 依赖清单 |
 | **REVIEW/PUBLISH** | 候选知识版本准备交付 | 默认不发布 | 检查与审核记录、候选快照 |
 
-首次操作：识别项目根和 `.thinktank/wiki/SCHEMA.md`（缺失先使用模板提议初始化）；读取现有 `index.md`、`sources.json`、`claims.json`，检查旧 `llm-wiki` Skill 是否在运行。若存在旧版，参照 `docs/MIGRATION.md` 避免双规则并行。
+首次操作：识别项目根和 `.thinktank/wiki/SCHEMA.md`（缺失先使用模板提议初始化）；读取现有 `index.md`、`sources.json`、`claims.json`，检查旧 `llm-wiki` Skill 是否在运行。若目标项目仍安装旧版而没有明确迁移决策，停止双轨操作并交 Chief 确认；不要拼接两套规则或假设当前智囊团拥有迁移规范。
 
 ## 2. 负责任务与最小知识选择
 **先看 Why（用户任务）再看 What（知识对象）再选 How（整理方式）**。知识入库优先级：能改变未来决策的确定事实、已批准决策、可重复方法、失败反例与重要约束。高频问答/错误可推动补全；临时猜测与一时讨论默认不入当前知识。不要每份 PDF 生成一篇文章、不要按对象字段无意义拆页。
@@ -123,4 +123,4 @@ python scripts/evaluate.py --cases tests/failure-cases.json --predictions tests/
 - `templates/`：Schema、页面、决策、变更、审核、问答。
 
 ## 11. 保留旧能力，不兼容项必须显式迁移
-既有 `llm-wiki` 的 Query / Ingest / Lint / Promote、`confirmed/inferred/hypothesis/unknown`、`current/review_needed/superseded`、Project/Concept/Decision/Method、Source CSV、变更集合、禁止覆盖和领域验收的原则均保留。本版用来源登记 JSON + 声明 JSON 明确数据接口，并新增冲突、时间、覆盖、发布、评估。旧版 `.thinktank/wiki` 项目资料 **不自动迁移和覆盖**。参见 `docs/MIGRATION.md`。
+既有 `llm-wiki` 的 Query / Ingest / Lint / Promote、`confirmed/inferred/hypothesis/unknown`、`current/review_needed/superseded`、Project/Concept/Decision/Method、Source CSV、变更集合、禁止覆盖和领域验收的原则均保留。本版用来源登记 JSON + 声明 JSON 明确数据接口，并新增冲突、时间、覆盖、发布、评估。旧版 `.thinktank/wiki` 项目资料 **不自动迁移和覆盖**；如目标项目仍有旧版 Skill 且迁移规则不明，交由 Chief 先决定迁移边界。

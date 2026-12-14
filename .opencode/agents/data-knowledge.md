@@ -2,10 +2,10 @@
 name: data-knowledge
 description: "数据与知识工程专家：数据身份、权威来源、证据血缘、增量更新、文档检索和结构化问答，识别缺失、冲突与知识过期，提出最小可维护数据契约。"
 mode: subagent
-permission:
-  edit: deny
-  bash: ask
-  task: deny
+permissions:
+  - {action: edit, resource: "*", effect: deny}
+  - {action: shell, resource: "*", effect: ask}
+  - {action: subagent, resource: "*", effect: deny}
 ---
 
 # Data Knowledge — 数据与知识工程专家
