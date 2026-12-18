@@ -1,5 +1,12 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2026-12-18 运行整改补丁（Phase 2 — opt-in tool guard）
+
+- 基于 `c2ae99b` 应用 `thinktank-phase2`：升级 `tools/runtime_guard.py`（支持 `--json` 独立输出 `context_action` / `retry_action`、`--timeout` 进程组超时与精确 UTF-8 序列化字节截断）与 `tests/test_runtime_guard.py`，新增 `tools/runtime-guard.mjs`（opt-in `observe`/`enforce` legacy `tool.execute.after` 插件候选）、`tests/test-runtime-guard.mjs`、`docs/RUNTIME_PHASE2.md`，同步更新 `AGENTS.md` 与 `SHA256SUMS.txt`（250 → 253 条）。
+- `python3 -B tests/test_runtime_guard.py` 通过（6/6）；`node tests/test-runtime-guard.mjs`（Node v22.22.1）通过（`PASS: disabled, observe, enforce, evidence preservation`）。
+- `python3 -B tools/validate_package.py`（13 agents / 35 skills）、`python3 -B tools/test_goal_loop.py`（离线模拟）、`sha256sum -c SHA256SUMS.txt`（253/253）与 `git diff --check` 全部通过。
+- 边界声明：插件候选默认未安装，需按 `docs/RUNTIME_PHASE2.md` 在隔离项目先以 `THINKTANK_GUARD_MODE=observe` 实测；内网 OpenCode 2.5.0 真实插件 hook 兼容性、自动 token/重试拦截与 A/B 成本验收尚未实测（`NOT_TESTED`）。
+
 ## 2026-12-18 运行整改补丁（第一阶段）
 
 - 基于 `7c7aee5` 应用 `thinktank-runtime-patch`：更新 `AGENTS.md`、3 个 Agent（`chief`、`builder`、`verifier`）、6 个 Skill（`context-management`、`harness-engineering`、`engineering-delivery`、`decision-analysis`、`project-memory-management`、`memory-consolidation`），新增 `docs/RUNTIME_ENGINEERING.md`、`tools/runtime_guard.py` 与 `tests/test_runtime_guard.py`。
