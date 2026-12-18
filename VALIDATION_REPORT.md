@@ -1,5 +1,12 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2026-12-18 运行整改补丁（第一阶段）
+
+- 基于 `7c7aee5` 应用 `thinktank-runtime-patch`：更新 `AGENTS.md`、3 个 Agent（`chief`、`builder`、`verifier`）、6 个 Skill（`context-management`、`harness-engineering`、`engineering-delivery`、`decision-analysis`、`project-memory-management`、`memory-consolidation`），新增 `docs/RUNTIME_ENGINEERING.md`、`tools/runtime_guard.py` 与 `tests/test_runtime_guard.py`。
+- `python3 tests/test_runtime_guard.py` 通过（4/4：阈值判定、连续失败停止、41,046 B 超长单行 4096 B 截断预览、`run` 独占写日志与退出码保留）。
+- `python3 tools/validate_package.py`（13 agents / 35 skills）与 `python3 tools/test_goal_loop.py`（离线模拟）全部通过；`git diff --check` 无告警；`SHA256SUMS.txt` 已更新并通过校验（250 条）。
+- 边界声明：`tools/runtime_guard.py` 为显式调用工具，未自动挂载 OpenCode hook；真实 OpenCode 2.5.0 会话下的预算控制、路由遵循及 A/B 成本验收尚未实测（`NOT_TESTED`）。
+
 ## 2026-12-18 项目记忆与工程写作集成
 
 - 集成 `project-memory-management`、`memory-consolidation`（含 `docs/MEMORY_ENGINEERING.md` 与 `tests/memory-cases.json`）及 `engineering-writing`（含 `references/`、`examples/`、`evals/`）。
