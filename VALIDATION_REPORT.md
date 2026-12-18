@@ -1,5 +1,15 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2026-12-18 Patch 04 v2、Patch 06 与 Patch 07 候选模块合入
+
+- 基于 `008d97c` 更新/新增三组独立运行时候选模块（不自动修改既有 Agent、Skill、权限与数据库）：
+  - **Patch 04 v2（替换旧 Patch 04）**：替换 `tools/context-controller.mjs`、`tests/test-context-controller.mjs` 与 `docs/RUNTIME_PATCH04.md`，新增 `docs/RUNTIME_PATCH04_MIGRATION.md`；改为纯建议模式（永不调用 `abort`/`compact`/`create`，旧 `enforce` 自动降级为 `observe`，支持按角色软预算与 `usageMode` 校验）。
+  - **Patch 06**：新增 `tools/retry-policy.mjs`（V2 `session.hook('retry')` 适配器候选，限制最多 1 次宿主提议重试、veto `attempt>=3` 与非瞬时错误、429 ≥ 10s / 5xx & transport ≥ 2s 退避）、`tests/test-retry-policy.mjs`、`docs/RUNTIME_PATCH06.md`。
+  - **Patch 07**：新增 `tools/recovery.mjs`（带锁与证据 SHA-256 校验的会话检查点/恢复引擎，要求操作者确认与旧写者静默）、`tests/test-recovery.mjs`、`docs/RUNTIME_PATCH07.md`。
+- 同步更新 `SHA256SUMS.txt`（262 → 269 条）。
+- 全量测试全部通过：`node tests/test-context-controller.mjs`、`node tests/test-failure-breaker.mjs`、`node tests/test-retry-policy.mjs`、`node tests/test-recovery.mjs`、`node tests/test-generation-guard.mjs`、`node tests/test-runtime-guard.mjs`（Node v22.22.1）、`python3 -B tests/test_runtime_guard.py`（6/6）、`python3 -B tools/validate_package.py`（13 agents / 35 skills）、`python3 -B tools/test_goal_loop.py`（8/8）、`sha256sum -c SHA256SUMS.txt`（269/269）与 `git diff --check`。
+- 边界声明：以上模块均为独立候选，未挂载到 OpenCode 插件入口，亦未自动改写 Phase 1/2 文档或 `tools/runtime_guard.py` 中的旧 32K/48K/64K 阈值（待按 `docs/RUNTIME_PATCH04_MIGRATION.md` 人工审查后统一迁移）；内网 OpenCode 2.5.0 真实事件/V2 hook/SDK 适配均为 `NOT_TESTED`。
+
 ## 2026-12-18 Patch 04 & Patch 05 — Context Controller 与 Failure Breaker 候选插件
 
 - 基于 `195db68` 新增两个独立 opt-in legacy event 候选插件（不修改既有 Agent、Skill、权限与数据库）：
