@@ -1,5 +1,11 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2026-12-18 Patch 03 — Generation guard 候选插件
+
+- 基于 `446c262` 新增独立候选插件 `tools/generation-guard.mjs`（`tool.execute.before` 参数 UTF-8 字节预算守卫，支持 `observe` / `enforce`，不覆盖 Phase 2、不修改既有角色或权限）、`tests/test-generation-guard.mjs` 与 `docs/RUNTIME_PATCH03.md`，同步更新 `SHA256SUMS.txt`（253 → 256 条）。
+- `node tests/test-generation-guard.mjs`（Node v22.22.1）通过（`PASS: assessment, disabled, observe, enforce`）；`node tests/test-runtime-guard.mjs`、`python3 -B tests/test_runtime_guard.py`（6/6）、`python3 -B tools/validate_package.py`（13 agents / 35 skills）、`python3 -B tools/test_goal_loop.py`（8/8）、`sha256sum -c SHA256SUMS.txt`（256/256）与 `git diff --check` 全部通过。
+- 边界声明：该候选插件默认未挂载至 `.opencode/plugins/`；内网 OpenCode 2.5.0 对 legacy `tool.execute.before`、`input.tool`、`output.args` 及抛错拦截语义的兼容性尚未实测（`NOT_TESTED`），须按 `docs/RUNTIME_PATCH03.md` 在隔离项目先以 `THINKTANK_GENERATION_MODE=observe` 验证。
+
 ## 2026-12-18 运行整改补丁（Phase 2 — opt-in tool guard）
 
 - 基于 `c2ae99b` 应用 `thinktank-phase2`：升级 `tools/runtime_guard.py`（支持 `--json` 独立输出 `context_action` / `retry_action`、`--timeout` 进程组超时与精确 UTF-8 序列化字节截断）与 `tests/test_runtime_guard.py`，新增 `tools/runtime-guard.mjs`（opt-in `observe`/`enforce` legacy `tool.execute.after` 插件候选）、`tests/test-runtime-guard.mjs`、`docs/RUNTIME_PHASE2.md`，同步更新 `AGENTS.md` 与 `SHA256SUMS.txt`（250 → 253 条）。
