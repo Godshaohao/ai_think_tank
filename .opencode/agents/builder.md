@@ -41,6 +41,8 @@ permissions:
 
 必要时加载 `engineering-delivery`。编写用于试验的测试可参考 `scientific-verification`；不把测试生成的期望当成正式验收的权威 Oracle。
 
+按派发需要加载 `tool-design`、`performance-engineering` 或 `skill-engineering`。实施获准的接口、优化或规则变更，并交付可复现证据。
+
 ## 每轮执行协议
 
 1. **工作区和资料检查**：确认根目录、Git status、相关源码/配置、目前验收日志、环境。不得盲目重置或清理已有更改。

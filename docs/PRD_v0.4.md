@@ -225,3 +225,8 @@ ai-think-tank/
 - 是否允许设置独立工作目录或受控 OS 权限执行正式验收；是否允许安装 tmux 集成插件。
 
 这些待决事项**不阻止设计文档交付**，但在真实部署中必须验证，不能由通用方案自行假设。
+
+## 项目记忆与工程写作扩展
+
+- **项目记忆**：见 [`MEMORY_ENGINEERING.md`](MEMORY_ENGINEERING.md)。新增 `project-memory-management` 与 `memory-consolidation`，任务、事件、正式知识分离，不增加 Agent。
+- **工程写作与文案**：新增 `engineering-writing`，覆盖中文工程文档、技术方案、README、管理汇报与 HTML/UI 文案的撰写、局部修改与事实保真审查，默认直接交付成果，不增加 Agent 或改变权限边界。

@@ -9,7 +9,7 @@ python3 tools/validate_package.py
 python3 tools/test_goal_loop.py
 ```
 
-预期：结构检查输出 `PASS: 13 agents, 23 skills`。Loop 模拟测试输出 `ALL OFFLINE GOAL LOOP MOCK TESTS PASSED`。实际模型行为和权限需要在目标环境验证。
+预期是结构检查输出 `PASS: 13 agents, 32 skills`，Loop 模拟测试输出 `ALL OFFLINE GOAL LOOP MOCK TESTS PASSED`。实际模型行为和权限需要在目标环境验证。
 
 ## 2. 不覆盖你的现有模型配置
 
@@ -107,6 +107,15 @@ UI 扩展随项目级 Skill 一起复制。`ui-ux-pro-max` 查询使用本地 Py
 Firefox 自动验收需配套安装已批准的 Node.js（当前 CLI 要求 20 或以上）、`@playwright/cli` 和匹配版本的 Playwright Firefox。CLI 安装后执行 `playwright-cli install-browser firefox --dry-run` 核对所需版本及位置。使用内网浏览器镜像时可设置 `PLAYWRIGHT_FIREFOX_DOWNLOAD_HOST`，再执行 `playwright-cli install-browser firefox`。系统库由管理员按目标发行版配置。普通 Firefox 仍可用于手工验收。参见 [Playwright CLI](https://github.com/microsoft/playwright-cli) 与 [浏览器配置](https://playwright.dev/docs/browsers)。
 
 当两个真实项目出现同类知识复用需求时，再考虑把稳定技能安装到 `~/.config/opencode/`，并由版本控制跟踪其更新。
+
+### 架构导航与 Graphviz
+
+`architecture-navigator` 随项目级 Skills 安装。结构校验使用 Python 3.9+。重建 SVG 和离线 HTML 时，将获准的 Graphviz `dot` 加到启动 OpenCode 的 `PATH`，用 `dot -V` 确认版本。可使用单独交付的 Linux x86_64 Graphviz 离线包。已生成的 HTML 在浏览器端直接打开。
+
+```bash
+python3 .opencode/skills/architecture-navigator/scripts/architecture.py validate --model /path/to/architecture_model.json
+python3 .opencode/skills/architecture-navigator/scripts/architecture.py build --model /path/to/architecture_model.json --output /path/to/architecture.html
+```
 
 ## 7. 判定部署成功
 

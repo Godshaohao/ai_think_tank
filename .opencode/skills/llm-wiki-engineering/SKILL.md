@@ -64,6 +64,8 @@ This is an optional, task-specific extension to `data-knowledge-engineering`. It
 **H. Query**：问题路由；按适用版本/权限过滤源；关键词/结构化事实优先；未找到可放宽检索并告知范围，引用原文，不用 Wiki 自我证明。参考 `07-retrieval-and-answer.md`。
 **I. Feedback / Promote**：记录可复现错误、缺口、纠错；经独立验证后晋升知识或补丁现有 Skill。参考 `10-promotion-and-collaboration.md`。
 
+结案时若出现有证据的重复故障、用户纠错或可复用操作，由 Chief 提请知识专家查重并提炼候选。候选保留情境、适用范围、原始证据、反例和可验证动作。沿用 Capture、Review 和独立验收。可跨项目复用的方法可提议最小 Skill 补丁，项目专属事实留在项目 Wiki。
+
 ## 5. 针对现实难题的强制规则
 1. **新旧资料冲突**：条件/版本不同先识别假冲突；相同条件真冲突不得平均或只选最新。
 2. **真实情况与设计不一致**：把规范、实现、测试结果分别写入，不混用阶段状态。
@@ -124,3 +126,7 @@ python scripts/evaluate.py --cases tests/failure-cases.json --predictions tests/
 
 ## 11. 保留旧能力，不兼容项必须显式迁移
 既有 `llm-wiki` 的 Query / Ingest / Lint / Promote、`confirmed/inferred/hypothesis/unknown`、`current/review_needed/superseded`、Project/Concept/Decision/Method、Source CSV、变更集合、禁止覆盖和领域验收的原则均保留。本版用来源登记 JSON + 声明 JSON 明确数据接口，并新增冲突、时间、覆盖、发布、评估。旧版 `.thinktank/wiki` 项目资料 **不自动迁移和覆盖**；如目标项目仍有旧版 Skill 且迁移规则不明，交由 Chief 先决定迁移边界。
+
+## 项目记忆路由
+
+先由 `project-memory-management` 区分任务、事件和长期知识；只接收正式知识候选。`memory-consolidation` 提案仍遵守本 Skill 的 Change Set、审批及发布契约。

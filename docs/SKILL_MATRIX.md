@@ -4,16 +4,16 @@
 
 | Agent | 主用 Skills | 协作 Skills | 触发问题 | 有效产物 |
 |---|---|---|---|---|
-| `chief` | `goal-contract` | `deep-analysis`, `scientific-verification`, `context-management` | 复杂任务、长任务交接 | 用户目标→专家调用→证据决策，交接可恢复 |
+| `chief` | `goal-contract` | `deep-analysis`, `scientific-verification`, `context-management`, `project-memory-management`, `engineering-writing` | 复杂任务、长任务交接、项目记忆路由 | 用户目标→专家调用→证据决策，交接与记忆可恢复 |
 | `decision-expert` | `decision-analysis` | `deep-analysis`（需诊断反复返工时） | 领域结论冲突、重要取舍、多轮返工 | 推荐、决定性证据、适用条件和待确认事项 |
 | `product-expert` | `product-requirements` | `goal-contract`, `deep-analysis` | 做什么？为什么？什么不做？ | PRD/目标契约/验收与范围 |
 | `system-architect` | `system-architecture` | `deep-analysis`, `information-architecture` | 接口、耦合、脚本迁移、变化影响、状态恢复 | 边界/接口/所有权与生命周期/变化矩阵 |
 | `math-algorithm` | `mathematical-modeling` | `scientific-verification`, `deep-analysis` | 算法错误、模型选错、复杂度、评分或 AI 推断 | 不变量/反例/简单基线/错误代价与验证 |
 | `data-knowledge` | `data-knowledge-engineering` | `information-architecture`, `scientific-verification` | 多来源、更新、RAG；数据真值、来源或解析需核实 | 来源/状态/增量策略与数据证据 |
-| `knowledge-architect`（可选） | `llm-wiki-engineering` | `knowledge-capture`, `knowledge-review`, `data-knowledge-engineering`, `scientific-verification` | 恢复项目知识、口述教学/纠错采集、Wiki 生命周期与知识变化 | 有来源的 Query/Review、语义 Change Set、覆盖与影响链；验收由独立 Verifier 执行，不替代数据真值或领域批准 |
+| `knowledge-architect`（可选） | `llm-wiki-engineering` | `knowledge-capture`, `knowledge-review`, `memory-consolidation`, `data-knowledge-engineering`, `scientific-verification` | 恢复项目知识、口述教学/纠错采集、记忆整理、Wiki 生命周期与知识变化 | 有来源的 Query/Review、语义 Change Set、记忆合并/退役/晋升候选；验收由独立 Verifier 执行，不替代数据真值或领域批准 |
 | `information-architect` | `information-architecture` | `data-knowledge-engineering`, `information-design` | 对象关系层级与状态定义 | 对象图谱/时间语义 |
 | `information-designer` | `information-design` | `information-architecture`, `information-communication` | 复杂 UI、报告设计 | 任务-视图映射/交互验证 |
-| `communication-expert` | `information-communication` | `product-requirements`, `deep-analysis` | 管理汇报、报告、PRD表达 | 信息结构/误读检查 |
+| `communication-expert` | `information-communication` | `engineering-writing`, `product-requirements`, `deep-analysis` | 管理汇报、报告、PRD 表达与 HTML/UI 文案 | 信息结构/准确工程表达与文案/误读检查 |
 | `philosopher` | `philosophical-inquiry` | `deep-analysis`, `scientific-verification` | 框架性假设争议与反复打转 | 新定义/候选模型/验证责任 |
 | `builder` | `engineering-delivery` | `goal-contract`, `scientific-verification`, `context-management` | 工程变更、兜底或校验膨胀、会话续作 | 差异、已核对的检查点与下一步 |
 | `verifier` | `scientific-verification` | `goal-contract`, `knowledge-evaluation`（知识变更时） | 正式验收、争议复核 | AC→证据类型与范围→结论 |
@@ -47,6 +47,21 @@
 | `playwright` | 通过本地 CLI 在授权页面运行真实交互。Builder 调试或 Verifier 验收时使用 | 将截图当作完整任务验收 |
 
 ## 触发与结果归属
+
+| 按需 Skill | 主导角色 | 可核对产物 |
+|---|---|---|
+| `visual-explainer` | 表达专家、信息设计师 | 离线 HTML 规格与证据定位，授权写入者生成文件 |
+| `architecture-navigator` | 系统架构师 | 可校验 JSON 模型、C4、流程和数据血缘视图，授权写入者重建离线 HTML |
+| `codebase-architecture-review` | 系统架构师 | 真实运行入口、依赖路径、重构选择与保留行为 |
+| `skill-engineering` | Chief、Builder、Verifier | 触发对照、行为证据与回退版本 |
+| `harness-engineering` | 系统架构师、Chief、Verifier | 状态所有者、失败轨迹及真实验收结果 |
+| `technical-research` | 主导专家 | 版本化来源、候选比较与待核验项 |
+| `project-steward` | Chief、产品专家 | 项目阶段、任务依赖、风险与决定 |
+| `tool-design` | 系统架构师、Builder | 工具契约、权限与错误用例 |
+| `performance-engineering` | 数学算法专家、Builder | 可复现基线、分阶段耗时及正确性对照 |
+| `project-memory-management` | Chief、Builder | 记忆分类与路由（任务记录 / `memory/events/` / `inbox.jsonl` / Wiki 候选）、旧/新 ID 与实际写入状态 |
+| `memory-consolidation` | 知识架构师、Chief | 记忆去重、合并、退役、漂移核对与晋升候选提案（不绕过 Change Set 与审批） |
+| `engineering-writing` | 表达专家、信息设计师、Builder、Verifier、Chief | 事实保真的技术文档、方案、README、汇报与 HTML/UI 文案（默认直接交付成果） |
 
 专业 Skill 是共同方法，不意味着专业 Agent 被强制启动；当需要独立冲突观点、并发证据收集或上下文隔离时才启动子 Agent。输出必须落到任务结果而不是只增加一张报告。
 

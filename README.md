@@ -18,7 +18,9 @@
 - **12 个核心 Skills + 4 个知识扩展 Skills**：专业方法、实际输入/输出和反例位于 `.opencode/skills/`。可选 `knowledge-architect` 现配套 `llm-wiki-engineering`、`knowledge-capture`、`knowledge-review`、`knowledge-evaluation`；底层数据真值仍归 `data-knowledge`，知识提案、写入和独立验收边界不变。`system-architecture`、`mathematical-modeling` 与 `system-architect` 已更新为 Architecture / Mathematics v1.0 reviewed 包内容。
 - **3 张架构图**：逻辑架构、反馈闭环、运行边界；DOT 可编辑源在 `diagrams/`。
 - **5 个 UI 扩展 Skills**：`frontend-design`、`baseline-ui`、`ui-ux-pro-max`、`web-design-guidelines`、`playwright`。按任务用于视觉设计、实现、代码审查和浏览器验证。
-- **2 个协作 Skills**：`decision-analysis` 用于跨领域取舍和补证，`context-management` 用于依据 Goal 和任务记录恢复长任务。连同核心、知识及 UI 方法，共 23 个 Skills。
+- **2 个协作 Skills**：`decision-analysis` 用于跨领域取舍和补证，`context-management` 用于依据 Goal 和任务记录恢复长任务。
+- **2 个项目记忆 Skills**：`project-memory-management` 用于开工、变更、纠错和任务关闭时的记忆检索、分类、路由与修正，`memory-consolidation` 用于去重、合并、退役、漂移检查和晋升候选；详见 `docs/MEMORY_ENGINEERING.md`。
+- **10 个按需工程与写作 Skills**，覆盖离线可视化、可维护架构模型、源码架构审查、Skill 工程、Agent 运行体系、技术调研、项目治理、工具设计、性能工程，以及工程文档与 HTML/UI 文案（`engineering-writing`）。全套共 35 个 Skills。
 - **设计文档**：PRD、专家矩阵、测试计划、运行兼容与安全、安装说明。
 - **知识专家 v3 扩展**：新增口述采集、语义 Change Set 审查、独立行为验收及离线审查工具；集成说明与演示材料见 `docs/knowledge-expert-v3/`、`examples/knowledge_expert_v3/`。
 - **小型 Loop 原型**：OpenCode 2.5.0 中由 Chief 调度后台子 Agent。`tools/goal_loop.py` 默认执行一次独立外部验收。

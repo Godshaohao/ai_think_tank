@@ -1,5 +1,29 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2026-12-18 项目记忆与工程写作集成
+
+- 集成 `project-memory-management`、`memory-consolidation`（含 `docs/MEMORY_ENGINEERING.md` 与 `tests/memory-cases.json`）及 `engineering-writing`（含 `references/`、`examples/`、`evals/`）。
+- 项目级结构检查 `tools/validate_package.py` 通过，包含 13 个 Agent、35 个 Skill（含前置信息、相对引用与 `SKILL_MATRIX.md` 映射）。
+- `tools/test_goal_loop.py` 离线模拟回归通过。
+- 真实模型行为评估（`tests/memory-cases.json` 与 `.opencode/skills/engineering-writing/evals/cases.json`）及目标 OpenCode 环境自动选路尚未实测（`NOT_TESTED`）。
+
+## 2026-12-14 架构导航集成
+
+- 项目级结构检查通过，包含 13 个 Agent、32 个 Skill。
+- 使用 Graphviz 14.1.2 和静态 12.2.1 分别运行架构导航的 12 项测试。模型校验、可重复渲染和增量修改测试均通过。
+- 内网真实模型的自动路由与目标 Linux 主机仍需实测。
+
+## 2026-12-14 当前能力基线
+
+| 检查 | 结果 | 范围 |
+|---|---|---|
+| 包结构与路由清单 | PASS | 13 个 Agent、31 个 Skill，包含前置信息、文件引用与映射。已用 PyYAML 和标准库两种模式检查 |
+| Goal Loop 与验收用例 | PASS（模拟） | `tools/test_goal_loop.py` 和 `tools/test_oracle_demo.py` |
+| 新增八个 Skill 的加载 | PASS（本地模拟） | 在 OpenCode 2.5.0 用脚本化模型调用 `skill`，八次均返回正文 |
+| 真实内网模型的自动选路、交付质量及效果对照 | NOT_TESTED | 需要用目标模型和代表性任务，以同一验收条件比较 |
+
+以下章节记录各自日期的历史验收。
+
 **核验环境：** 本次容器内离线测试。尚未进入用户内网 OpenCode/HPC。
 
 ## 完成的检查

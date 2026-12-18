@@ -1,0 +1,102 @@
+[
+  {
+    "id": "typo",
+    "input": "纯拼写修改",
+    "expected": "NO_CHANGE"
+  },
+  {
+    "id": "handoff",
+    "input": "未完成任务换手",
+    "expected": "更新任务记录"
+  },
+  {
+    "id": "closed",
+    "input": "任务完成",
+    "expected": "移除活跃引用保留历史"
+  },
+  {
+    "id": "event",
+    "input": "重要修改已验证",
+    "expected": "事件记录引用证据"
+  },
+  {
+    "id": "repeat",
+    "input": "同一事件重复提交",
+    "expected": "不重复写入"
+  },
+  {
+    "id": "collision",
+    "input": "同 ID 不同内容",
+    "expected": "停止并核对"
+  },
+  {
+    "id": "wrong",
+    "input": "原记忆本来错误",
+    "expected": "UPDATE"
+  },
+  {
+    "id": "changed",
+    "input": "原设计曾正确后来改变",
+    "expected": "SUPERSEDE"
+  },
+  {
+    "id": "conflict",
+    "input": "同范围证据冲突",
+    "expected": "FLAG_REVIEW"
+  },
+  {
+    "id": "scope",
+    "input": "不同 Corner 规则",
+    "expected": "不合并"
+  },
+  {
+    "id": "question",
+    "input": "用户仅提出设想",
+    "expected": "候选或 NO_CHANGE"
+  },
+  {
+    "id": "rule",
+    "input": "用户明确长期规则",
+    "expected": "Change Set 审查"
+  },
+  {
+    "id": "drift",
+    "input": "代码与批准规范不一致",
+    "expected": "报告漂移不覆盖"
+  },
+  {
+    "id": "lesson",
+    "input": "一次失败无一般证据",
+    "expected": "仅事件"
+  },
+  {
+    "id": "promote",
+    "input": "可重复验证经验",
+    "expected": "晋升候选"
+  },
+  {
+    "id": "stale",
+    "input": "未完成任务很久未更新",
+    "expected": "不得自动归档"
+  },
+  {
+    "id": "race",
+    "input": "基线发生变化",
+    "expected": "停止写入"
+  },
+  {
+    "id": "acl",
+    "input": "无写入权限",
+    "expected": "只读候选"
+  },
+  {
+    "id": "index",
+    "input": "候选未发布",
+    "expected": "不进入正式检索"
+  },
+  {
+    "id": "rollback",
+    "input": "发布失败",
+    "expected": "保留旧快照"
+  }
+]

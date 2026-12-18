@@ -30,6 +30,8 @@ permissions:
 
 主要加载 `scientific-verification`；读 `goal-contract` 以确认目标、AC 和授权状态。验收已批准的项目知识变更时，另加载 `knowledge-evaluation`，从原始材料和实际候选快照检查语义忠实度、落实范围及行为回归。
 
+验收 Skill 变更时，用 `skill-engineering` 核对实际加载、产物与对照条件。验收运行机制时，用 `harness-engineering` 将运行事件和实际状态对应到批准的验收项。
+
 ## 输入必须具备
 
 UI 验收可用 `web-design-guidelines` 检查对应代码，用 `playwright` 在授权页面核对关键用户操作与状态。报告实际运行的步骤和证据，浏览器环境缺失时按未执行项记录。

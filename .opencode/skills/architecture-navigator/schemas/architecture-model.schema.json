@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/architecture-navigator/model-v2.schema.json",
+  "title": "Architecture Navigator editable model v2",
+  "type": "object",
+  "required": ["schema", "elements", "relationships", "views", "module_order", "directory_tree", "contracts", "contract_details", "code_view_notes", "page_content"],
+  "properties": {
+    "schema": {"const": "architecture-navigator.model.v2"},
+    "primary_system_id": {"type": "string"},
+    "primary_container_id": {"type": "string"},
+    "model_status": {"type": "string"},
+    "elements": {
+      "type": "object",
+      "patternProperties": {
+        "^[A-Za-z0-9_.:-]+$": {"type":"object", "required":["id","name","typ"], "properties":{
+          "id":{"type":"string"}, "name":{"type":"string", "minLength":1}, "typ":{"type":"string"},
+          "parent":{"type":"string"}, "status":{"type":"string"}, "evidence_ref":{"type":"string"},
+          "summary":{"type":"string"},"path":{"type":"string"},"inputs":{"type":"string"},"outputs":{"type":"string"},"rule":{"type":"string"}
+        }}
+      },
+      "additionalProperties":false
+    },
+    "relationships": {"type":"array","items":{"type":"object","required":["id","scope","from_id","to_id","description"],"properties":{
+      "id":{"type":"string"},"scope":{"type":"string"},"from_id":{"type":"string"},"to_id":{"type":"string"},
+      "description":{"type":"string"},"style":{"enum":["solid","dashed","dotted"]}
+    }}},
+    "views":{"type":"array","items":{"type":"string"},"uniqueItems":true},
+    "module_order":{"type":"array","items":{"type":"string"},"uniqueItems":true},
+    "contracts":{"type":"array","items":{"type":"string"},"uniqueItems":true},
+    "contract_details":{"type":"object","additionalProperties":{"type":"object","required":["filename","producer","consumers","purpose","fields","invariant"]}},
+    "directory_tree":{"type":"array","items":{"type":"object","required":["path","ref","description"],"properties":{"path":{"type":"string"},"ref":{"type":"string"},"description":{"type":"string"}}}},
+    "code_view_notes":{"type":"object","additionalProperties":{"type":"string"}},
+    "view_settings":{"type":"object"},
+    "page_content":{"type":"object","required":["app_title","descriptions","flow_descriptions"],"properties":{"app_title":{"type":"string"},"descriptions":{"type":"object"},"flow_descriptions":{"type":"object"}}}
+  }
+}

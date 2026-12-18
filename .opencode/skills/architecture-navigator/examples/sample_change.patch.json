@@ -1,0 +1,22 @@
+{
+  "patch_version": "architecture.patch.v1",
+  "operations": [
+    {
+      "op": "set_element",
+      "id": "versions",
+      "field": "summary",
+      "value": "从父 Revision 继承完整成员，再根据确认的交付范围增量选择文件"
+    },
+    {
+      "op": "set_relation",
+      "id": "cluster_runner:versions->storage:24",
+      "field": "description",
+      "value": "通过存储层固定版本并原子发布索引"
+    },
+    {
+      "op": "set_content",
+      "field": "scenario_question",
+      "value": "V05 仅更新 Liberty，Rev 如何继承 LEF？新计算版本与正式 NL/人工采纳是否独立？"
+    }
+  ]
+}

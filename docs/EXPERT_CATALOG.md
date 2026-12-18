@@ -48,3 +48,8 @@ Chief 每次调用专家必须传递：
 **示例 3：跨服务器脚本迁移**。架构师先判断是参数、接口还是行为变化，Builder 只改相关工程脚本，Verifier 核实旧语义不变；不要新增通用平台。
 
 **示例 4：智囊团自身 PRD**。产品专家主导，架构师审查工作结构和变化风险，信息架构师审查能力分类，信息传播专家检查文档结构；Chief 合并分歧。
+
+## 项目记忆与工程写作扩展
+
+- **项目记忆**：不新增角色。Chief 管理记忆路由（`project-memory-management`），Builder 执行授权写入，`knowledge-architect` 按需使用 `memory-consolidation` 提出正式知识合并/退役/晋升候选，Verifier 独立验收。
+- **工程写作与文案**：不新增角色。`communication-expert` 保留 `information-communication` 的受众与论证职责，具体文档撰写、修订与 HTML/UI 文案使用 `engineering-writing`；Chief、`information-designer`、Builder、Verifier 可按需直接加载，不改变现有权限。

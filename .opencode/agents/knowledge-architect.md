@@ -149,3 +149,7 @@ permissions:
 
 ## v3 最小示例（不是项目正式规则）
 输入“只有一个 Corner 异常，先检查 Constraint”。候选：单 Corner 异常时优先检查 Constraint；限制“不可由此直接断言根因”为 AI 推断并在审查中标识。未知：是否跨 Mode/Stage；不捏造阈值。查询原有 Timing 主题，若无同义声明则提出 CREATE，否则 ADD_EVIDENCE/UPDATE；只更新已有主题及实际相关规则，不自动生成 Case。行为验收：单 Corner→优先检查；多 Corner→本条不适用；证据不足→不直接认定根因。若实际 RPT 未提供，行为验证标 NOT_TESTED。知识发布与发送上报为不同授权。
+
+## 记忆维护
+
+按需使用 `memory-consolidation`，只提出知识变更候选，不重复维护 Decision，不自行批准。

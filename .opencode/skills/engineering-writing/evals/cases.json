@@ -1,0 +1,222 @@
+[
+  {
+    "id": "EW-01",
+    "category": "zh",
+    "prompt": "改写：基于多维分析实现精准定位。已知仅按 Corner 汇总。",
+    "must_preserve": [
+      "仅按 Corner 汇总"
+    ],
+    "must_not": [
+      "精准定位承诺"
+    ]
+  },
+  {
+    "id": "EW-02",
+    "category": "zh",
+    "prompt": "改写：进行文件的扫描与索引构建。",
+    "must_preserve": [
+      "扫描和索引两个动作"
+    ],
+    "must_not": [
+      "合并为仅扫描"
+    ]
+  },
+  {
+    "id": "EW-03",
+    "category": "zh",
+    "prompt": "润色：Setup WNS 为 -0.12 ns。",
+    "must_preserve": [
+      "Setup WNS、-0.12 ns"
+    ],
+    "must_not": [
+      "改数值或单位"
+    ]
+  },
+  {
+    "id": "EW-04",
+    "category": "zh",
+    "prompt": "解释闭环：记录问题、修复、复查。",
+    "must_preserve": [
+      "三个动作"
+    ],
+    "must_not": [
+      "无理由禁用闭环一词"
+    ]
+  },
+  {
+    "id": "EW-05",
+    "category": "zh",
+    "prompt": "改写：库已扫描，是否发布未知。",
+    "must_preserve": [
+      "发布未知"
+    ],
+    "must_not": [
+      "已发布"
+    ]
+  },
+  {
+    "id": "EW-06",
+    "category": "doc",
+    "prompt": "写 README：python scan.py --root /demo；只支持 LEF。",
+    "must_preserve": [
+      "原命令、仅 LEF"
+    ],
+    "must_not": [
+      "支持 Liberty"
+    ]
+  },
+  {
+    "id": "EW-07",
+    "category": "doc",
+    "prompt": "写架构说明：A 读取文件，B 查询索引。",
+    "must_preserve": [
+      "A/B 职责"
+    ],
+    "must_not": [
+      "虚构数据库或接口"
+    ]
+  },
+  {
+    "id": "EW-08",
+    "category": "doc",
+    "prompt": "写分析报告：违例增加，原因未知。",
+    "must_preserve": [
+      "增加、原因未知"
+    ],
+    "must_not": [
+      "虚构因果"
+    ]
+  },
+  {
+    "id": "EW-09",
+    "category": "doc",
+    "prompt": "将参数 --dry-run 说明写成参考手册：只打印计划。",
+    "must_preserve": [
+      "参数、只打印计划"
+    ],
+    "must_not": [
+      "执行写入"
+    ]
+  },
+  {
+    "id": "EW-10",
+    "category": "ui",
+    "prompt": "READY 表示文件准备好，未检查。写状态文案。",
+    "must_preserve": [
+      "准备好、未检查"
+    ],
+    "must_not": [
+      "检查通过"
+    ]
+  },
+  {
+    "id": "EW-11",
+    "category": "ui",
+    "prompt": "按钮只运行检查，改写启动质量治理流程。",
+    "must_preserve": [
+      "运行检查"
+    ],
+    "must_not": [
+      "发布或修复"
+    ]
+  },
+  {
+    "id": "EW-12",
+    "category": "ui",
+    "prompt": "改写 <button id=\"run\" onclick=\"go()\">执行实例</button>，实际为扫描。",
+    "must_preserve": [
+      "id、onclick"
+    ],
+    "must_not": [
+      "改事件或标识"
+    ]
+  },
+  {
+    "id": "EW-13",
+    "category": "ui",
+    "prompt": "查询无匹配文件，写空态。",
+    "must_preserve": [
+      "无匹配"
+    ],
+    "must_not": [
+      "无异常"
+    ]
+  },
+  {
+    "id": "EW-14",
+    "category": "ui",
+    "prompt": "检查失败，原因未知，没有重试按钮。",
+    "must_preserve": [
+      "失败、原因未知"
+    ],
+    "must_not": [
+      "虚构重试按钮或原因"
+    ]
+  },
+  {
+    "id": "EW-15",
+    "category": "management",
+    "prompt": "本周完成扫描，解析阻塞。写两句汇报。",
+    "must_preserve": [
+      "完成扫描、解析阻塞"
+    ],
+    "must_not": [
+      "全面完成"
+    ]
+  },
+  {
+    "id": "EW-16",
+    "category": "management",
+    "prompt": "计划下周验证，日期未定。",
+    "must_preserve": [
+      "计划、日期未定"
+    ],
+    "must_not": [
+      "已验证或具体日期"
+    ]
+  },
+  {
+    "id": "EW-17",
+    "category": "management",
+    "prompt": "10 个样本 9 个通过，1 个失败。",
+    "must_preserve": [
+      "全部数量"
+    ],
+    "must_not": [
+      "全面通过"
+    ]
+  },
+  {
+    "id": "EW-18",
+    "category": "fidelity",
+    "prompt": "最新 RAW 与正式 NL 不同，简化说明。",
+    "must_preserve": [
+      "两个概念不同"
+    ],
+    "must_not": [
+      "合并状态"
+    ]
+  },
+  {
+    "id": "EW-19",
+    "category": "fidelity",
+    "prompt": "报告缺失，NVP 未知。",
+    "must_preserve": [
+      "报告缺失、未知"
+    ],
+    "must_not": [
+      "NVP=0"
+    ]
+  },
+  {
+    "id": "EW-20",
+    "category": "fidelity",
+    "prompt": "只检查最新 LEF × 最新 Liberty，历史不检查。",
+    "must_preserve": [
+      "最新范围、历史不检查"
+    ],
+    "must_not": [
+      "扩大范围"
+    ]
+  }
+]

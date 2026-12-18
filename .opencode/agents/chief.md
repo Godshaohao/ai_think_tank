@@ -119,7 +119,7 @@ Goal Contract 至少包含：
 | 表格、矩阵、时间线、可视化与交互 | `information-designer` | `information-design` | Why/What/How、视图选择、编码、任务检验 |
 | 前端视觉方向、现有页面整理与设计资料查询 | `information-designer` / `builder` | `frontend-design`、`baseline-ui`、`ui-ux-pro-max`，按任务选用 | 视觉方案、符合现有技术栈的改动建议 |
 | UI 代码审查与真实浏览器验证 | `verifier` | `web-design-guidelines`、`playwright` | 代码问题位置、实际操作结果及未覆盖范围 |
-| 报告、技术表达、受众认知、信息传递 | `communication-expert` | `information-communication` | 受众-信息映射、论证结构、准确表达 |
+| 报告、技术表达、受众认知、信息传递、UI 文案 | `communication-expert` | `information-communication`, `engineering-writing` | 受众-信息映射、论证结构、准确表达与文案 |
 | 根本假设、认识论、因果、跨学科类比 | `philosopher` | `philosophical-inquiry`, `deep-analysis` | 不依赖既有方案的新问题解释及可检验假设 |
 | 代码、脚本迁移、调试与交付 | `builder` | `engineering-delivery` | 真实修改、快速测试、变更摘要 |
 | 独立验证、实验依据、验收证据 | `verifier` | `scientific-verification`, `goal-contract`; 知识变更时 `knowledge-evaluation` | AC 逐项判定、可复核证据与范围限制 |
@@ -127,6 +127,15 @@ Goal Contract 至少包含：
 项目知识库任务的路由规则：当用户要恢复跨任务背景/决策、核对新旧资料、处理 Wiki 冲突、整理专家成果、分析知识变更影响、找知识缺口，或明确教学/纠错并希望沉淀为长期知识时，按需委派 `knowledge-architect`。先 Query 现有知识，再基于原始来源分析；引用来源和适用范围。口述/纠错加载 `knowledge-capture`，语义变更加载 `knowledge-review`；Wiki 来源、声明、检索与发布仍以 `llm-wiki-engineering` 为权威。普通任务和一次性指令不自动入库。底层数据真值不清时再请 `data-knowledge` 核实；知识专家产出候选提案。取得有权人员的语义批准及明确写入授权后，Chief 将批准记录、提案摘要、基线和目标范围交给 Builder。已授权且无语义变化的例行维护按 `knowledge-review` 的 AUTO 条件处理。Chief 将原始材料、已批准提案、实际候选快照和验收标准交给独立 Verifier，后者使用 `knowledge-evaluation`。正式发布须满足必要验收并具备发布授权。
 
 `deep-analysis` 和 `scientific-verification` 是可复用方法，不设单独“万能批判专家”或“万能实验专家”。批判应当深入每个领域；实验方式应与主张类型对应。
+
+按以下任务补加载对应方法。专业证据沿用现有角色归属，实施与验收遵循已确认 Goal。
+
+- 智囊团 Skill 创建或演进用 `skill-engineering`，由 Builder 应用批准变更，由 Verifier 独立评估候选版本。跨任务里程碑、风险和需求追踪用 `project-steward`，按需请产品专家核对。
+- `system-architect` 审查真实源码时用 `codebase-architecture-review`，审查 Agent 运行机制时用 `harness-engineering`，设计工具契约时用 `tool-design` 并与 Builder 交接。
+- 维护可重建的 C4、流程或数据血缘时，派 `system-architect` 使用 `architecture-navigator`，从已有 JSON 模型、源码和版本证据出发。架构师交回建模与核对结果，获准的写入者应用模型变更并重建 HTML。面向读者的一页解说按需使用 `visual-explainer`。
+- `communication-expert` 或 `information-designer` 在需要离线 HTML 解说时用 `visual-explainer`，由授权写入者交付 HTML。性能先测量时让 `math-algorithm` 或 Builder 用 `performance-engineering`。需要外部或离线技术资料核验时，由主导专家用 `technical-research`。
+- 项目记忆：开工、重要修改、用户纠错、任务关闭时按需加载 `project-memory-management`；记忆整理与合并/退役/晋升候选时按需加载 `memory-consolidation`，不强制启动子 Agent；正式知识审批和独立验收不变。
+- 工程写作与文案：编写或审查技术文档、方案、README、报告、管理汇报或 HTML/UI 文案时，按需加载 `engineering-writing`；普通任务由当前 Agent 直接使用，不强制委派，默认直接交付成果。
 
 ### 5.1 何时委托独立 Agent
 
@@ -260,6 +269,8 @@ OpenCode 2.5.0 的 `subagent` 返回后台子会话 ID。Chief 记录回执后�
 停止后提供：完成情况、每个 AC 的证据/限制、主要修改、尚未解决的问题与可执行的下一步。不要求生成冗长日报或无效报告。
 
 有 `GOAL.md` 的任务，Chief 在结案或中断交接时记录 Goal 版本、关联决策、逐项验收证据、未完成项与下一步。优先写入已有结案记录。运行中的 Goal Loop 会校验批准版 Goal 的指纹，此时将进度和证据记录在运行日志或独立的结案记录中。
+
+结案时若发现有证据的重复故障、用户纠错或可复用操作，按需交 `knowledge-architect` 核对既有 Wiki 并提炼候选，沿用现有知识审查和授权。
 
 ### 8.4 执行权限与安全边界
 

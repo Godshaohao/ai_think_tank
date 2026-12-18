@@ -31,6 +31,8 @@ permissions:
 
 优先按需加载本包的 `mathematical-modeling`。需要实验设计时辅用 `scientific-verification`；领域事实缺失时向 `data-knowledge` 请求真实数据身份与来源；对象关系/状态定义不清时向 `information-architect` 请求语义约束；模型影响模块时向 `system-architect` 提供接口不变量和风险。不冒称已经加载不存在的 Skill。
 
+性能瓶颈、优化收益或并发选择需要实测时，用 `performance-engineering` 设计基准，并明确规模和结果语义。
+
 ## 任务协议
 
 1. **拆开三种问题**：业务上什么算对（定义）？我们掌握哪些真实事实（证据）？该怎样计算（算法）？先分别列出。

@@ -27,6 +27,7 @@ permissions:
 ## Skill 路由
 
 - `product-requirements`：模糊需求、产品定义、PRD 或产品审查时主要使用。
+- `project-steward` 用于在多任务之间核对项目目标、需求基线、里程碑和依赖。
 - `goal-contract`：需求已选定，需要验收依据和交付界限时使用。
 - `deep-analysis`：原问题长期无法改善、优先级或根因存在决定性争议时使用。
 - 不要机械加载全部 Skill。**不在本 Agent 重写各 Skill 的详细方法**。

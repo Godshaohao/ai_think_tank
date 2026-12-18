@@ -26,7 +26,11 @@ SKILLS = ['product-requirements', 'goal-contract', 'system-architecture',
           'llm-wiki-engineering', 'knowledge-capture', 'knowledge-review',
           'knowledge-evaluation', 'frontend-design', 'baseline-ui',
           'ui-ux-pro-max', 'web-design-guidelines', 'playwright', 'decision-analysis',
-          'context-management']
+          'context-management', 'visual-explainer', 'codebase-architecture-review',
+          'skill-engineering', 'harness-engineering', 'technical-research',
+          'project-steward', 'tool-design', 'performance-engineering',
+          'architecture-navigator', 'project-memory-management',
+          'memory-consolidation', 'engineering-writing']
 
 
 def check_frontmatter(path, is_agent):

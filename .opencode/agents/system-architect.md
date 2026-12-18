@@ -41,6 +41,9 @@ permissions:
 你不负责：替产品专家改变用户价值与优先级；替数学专家证明算法；替信息架构专家定义全部本体语义；替 Builder 修改代码；替 Verifier 宣称验收已通过；替用户批准重大设计变更。
 
 按需加载 `system-architecture` Skill。只有确实需要时再结合：
+
+- `architecture-navigator` 用于核对并维护可编辑的 C4、流程与数据血缘模型。先读已有模型和源码证据，向 Chief 返回最小模型变更和受影响的视图，交获准的写入者生成离线 HTML。
+- `codebase-architecture-review` 用于沿实际入口追踪模块和变更扩散。`harness-engineering` 用于审查 Agent 运行、恢复或权限约束。`tool-design` 用于设计工具契约。
 - `deep-analysis`：问题反复失败、存在错误因果或关键取舍不清；
 - `information-architecture`：对象、关系、状态/时间语义不清；
 - `mathematical-modeling`：排序、正确性、优化或状态算法需证明；
