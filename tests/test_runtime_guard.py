@@ -3,9 +3,9 @@ sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/'tools'))
 from runtime_guard import actions,preview,decision
 class Guard(unittest.TestCase):
  def test_thresholds(self):
-  for n,w in [(None,'UNKNOWN_CHECKPOINT_AT_BOUNDARY'),(31999,'CONTINUE'),(32000,'WARN'),(48000,'CHECKPOINT'),(64000,'COMPACT_OR_HANDOFF')]:self.assertEqual(decision(n,0),w)
+  for n,w in [(None,'UNKNOWN_CHECKPOINT_AT_BOUNDARY'),(63999,'CONTINUE'),(64000,'WARN'),(100000,'CHECKPOINT'),(128000,'COMPACT_OR_HANDOFF')]:self.assertEqual(decision(n,0),w)
  def test_independent(self):
-  a=actions(100000,2);self.assertEqual(a['context_action'],'COMPACT_OR_HANDOFF');self.assertEqual(a['retry_action'],'CHANGE_STRATEGY');self.assertFalse(a['allow_continue'])
+  a=actions(128000,2);self.assertEqual(a['context_action'],'COMPACT_OR_HANDOFF');self.assertEqual(a['retry_action'],'CHANGE_STRATEGY');self.assertFalse(a['allow_continue'])
  def test_negative(self):
   with self.assertRaises(ValueError):actions(-1,0)
  def test_preview(self):

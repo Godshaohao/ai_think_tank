@@ -72,8 +72,14 @@ class Controller:
             improved=bool(prev and not regression and any(v=='PASS' and prev.get(k)!='PASS' for k,v in required.items()))
             stall=0 if improved or prev is None else self.s['stall']+1
             self.save('EVALUATED',verification=result,previous=required,stall=stall,regression=regression)
+            if not self.intact():return self.stop('BLOCKED','protected inputs changed')
             if 'BLOCKED' in required.values():return self.stop('BLOCKED','verifier error')
-            if all(v=='PASS' for v in required.values()):return self.stop('PASS','all required AC passed')
+            if all(v=='PASS' for v in required.values()):
+                usage=self.a.recorded_input(self.s['sessions'])
+                elapsed=time.time()-self.s['started']
+                budget_status=('UNKNOWN' if type(usage) is not int or usage<0 else 'EXCEEDED' if usage>b['max_recorded_input'] or elapsed>b['max_seconds'] else 'WITHIN')
+                self.save('EVALUATED',functional_status='PASS',budget_status=budget_status,recorded_input=usage,elapsed_seconds=elapsed)
+                return self.stop('PASS' if budget_status=='WITHIN' else 'BUDGET_LIMIT' if budget_status=='EXCEEDED' else 'BLOCKED','functional acceptance passed; budget '+budget_status)
             if 'FAIL' not in required.values():return self.stop('USER_REVIEW','human AC pending')
             if self.s['round']>=b['max_rounds']:return self.stop('BUDGET_LIMIT','rounds')
             if stall>=b['stall_rounds']:return self.stop('STALLED','no required AC improvement; decision review')
@@ -93,6 +99,9 @@ class Controller:
             if not isinstance(chief,str) or not chief or not isinstance(children,list) or not all(isinstance(x,str) and x for x in children) or not isinstance(builders,list) or len(set(children))!=len(children) or chief in children or not set(builders)<=set(children):raise RuntimeError('invalid receipt')
             sessions=list(dict.fromkeys(self.s['sessions']+[chief]+children)); self.save('WAITING',chief=chief,sessions=sessions,receipt=receipt)
             outcome=self.a.wait(receipt,max(0,b['max_seconds']-(time.time()-self.s['started'])))
+            children=receipt['children']; builders=receipt['builders']
+            if not isinstance(children,list) or not all(isinstance(x,str) and x for x in children) or chief in children or not isinstance(builders,list) or not set(builders)<=set(children):raise RuntimeError('invalid final receipt')
+            sessions=list(dict.fromkeys(sessions+children)); self.save('WAITING',sessions=sessions,receipt=receipt)
             if outcome not in ('COMPLETED','RETHINK','BLOCKED'):return self.stop('BLOCKED','completion unknown')
             if self.a.quiescent(sessions) is not True:return self.stop('BLOCKED','active writers')
             if outcome!='COMPLETED':return self.stop(outcome,'chief decision')

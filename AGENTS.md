@@ -16,7 +16,7 @@
 - 已授权的多文件实现、完整 HTML、长报告由 Chief 委派 Builder；简单修改可直接执行。Builder 不可用时报告原因，不静默接管大型任务。
 - 多阶段任务开始前加载 context-management；实施者加载 engineering-delivery；运行机制变更加载 harness-engineering。重大路线冲突才调用 Decision Expert。
 - 工具输出先限字节再进入模型；完整证据留在授权目录。禁止无界回显 HTML、SVG、EDA 报告或日志。普通 Shell 预览 4096 字节，Read 8192 字节。显式 Guard 使用 --json 获取独立预算与重试动作；两者均须满足。插件启用与部署见 docs/RUNTIME_PHASE2.md。
-- 32K 提醒、48K 保存检查点、64K 暂停扩展并压缩或换会话（初始试验预算，不是模型容量）。无 token 观测时使用保守的阶段边界，不声称精确预算。
+- 以 .opencode/plugins/thinktank-runtime/policy.json 为唯一运行策略：Chief 64K 观察、100K 检查点、128K 压缩建议；Builder 100K/128K/160K；180K 风险复核。均非自动 Abort。无 token 观测时使用保守的阶段边界，不声称精确预算。
 - 同类传输失败连续两次须检查状态和改变策略，第三次停止原策略。先核对磁盘副作用；不得无限重试。
 - 任务状态与 Wiki 分离；只向主控返回结论、证据路径和未决项。运行控制未安装或不可用时明确降级。
 

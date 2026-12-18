@@ -41,3 +41,6 @@ python3 tools/test_goal_loop.py
 - 内网部署按 OpenCode 2.5.0 配置。Agent 使用原生 V2 权限数组，模型和 Provider 沿用目标环境配置。
 - Goal/正式验收脚本必须独立保存；Builder 不得修改它们制造假通过。
 - tmux 可视化属于后续增强，不能由本包单独保证。
+
+
+V2 运行入口及 Goal 适配候选见 `docs/RUNTIME_V2_INTEGRATION.md`。旧插件不得与统一入口同时加载；Goal 未经明确批准不得自动启动。

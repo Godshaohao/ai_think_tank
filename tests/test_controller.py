@@ -18,6 +18,11 @@ class Tests(unittest.TestCase):
   self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup); p=Path(self.tmp.name);self.root=p/'work';self.root.mkdir();g=p/'GOAL.md';g.write_text('approved');self.path=p/'contract.json';self.c={'status':'APPROVED','goal_id':'G1','version':1,'goal_file':str(g),'verify_assets':[],'acceptance':[{'id':'AC1','required':True,'kind':'command','argv':[sys.executable,'-c','import pathlib,sys;sys.exit(0 if pathlib.Path("ok").exists() else 1)']}],'budget':{'max_rounds':3,'max_seconds':60,'max_recorded_input':100,'stall_rounds':2,'verify_timeout':5}};self.a=Fake(self.root)
  def runloop(self):self.path.write_text(json.dumps(self.c));return Controller(self.root,self.path,self.a).run()
  def test_pass(self):self.assertEqual(self.runloop(),'PASS');self.assertEqual(self.a.calls,1);self.assertEqual(self.runloop(),'PASS');self.assertEqual(self.a.calls,1)
+ def test_final_budget(self):
+  orig=self.a.wait
+  self.a.wait=lambda r,t:(setattr(self.a,'usage',101),orig(r,t))[1]
+  self.assertEqual(self.runloop(),'BUDGET_LIMIT')
+  state=json.loads((self.root/'.thinktank/goal-runtime/state.json').read_text());self.assertEqual(state['functional_status'],'PASS');self.assertEqual(state['budget_status'],'EXCEEDED')
  def test_stall(self):self.a.fix=False;self.assertEqual(self.runloop(),'STALLED');self.assertEqual(self.a.calls,2)
  def test_unknown_usage(self):self.a.usage=None;self.assertEqual(self.runloop(),'BLOCKED');self.assertEqual(self.a.calls,0)
  def test_budget(self):self.a.usage=100;self.assertEqual(self.runloop(),'BUDGET_LIMIT')

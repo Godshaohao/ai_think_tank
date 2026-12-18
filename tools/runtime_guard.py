@@ -3,7 +3,10 @@ import argparse, json, os, subprocess, sys, signal
 
 def actions(tokens, failures):
     if failures < 0 or (tokens is not None and tokens < 0): raise ValueError('negative counters')
-    context = ('UNKNOWN_CHECKPOINT_AT_BOUNDARY' if tokens is None else 'COMPACT_OR_HANDOFF' if tokens >= 64000 else 'CHECKPOINT' if tokens >= 48000 else 'WARN' if tokens >= 32000 else 'CONTINUE')
+    from pathlib import Path
+    p=json.loads((Path(__file__).resolve().parents[1]/'.opencode/plugins/thinktank-runtime/policy.json').read_text())['context']
+    w,k,c=p['profiles']['chief']
+    context = ('UNKNOWN_CHECKPOINT_AT_BOUNDARY' if tokens is None else 'COMPACT_OR_HANDOFF' if tokens >= c else 'CHECKPOINT' if tokens >= k else 'WARN' if tokens >= w else 'CONTINUE')
     retry = 'STOP' if failures >= 3 else 'CHANGE_STRATEGY' if failures >= 2 else 'CONTINUE'
     return dict(context_action=context,retry_action=retry,allow_continue=context in ('CONTINUE','WARN') and retry=='CONTINUE')
 

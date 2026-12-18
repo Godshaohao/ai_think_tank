@@ -124,3 +124,7 @@
 ## Patch 03 V2
 
 Standalone Node tests passed in patch build environment. Repository regression and real OpenCode hook validation pending.
+
+## Runtime V2 integration candidate
+
+Local synthetic hook tests and controller regression passed. Real OpenCode 2.5.0, full repository regression, HTTP adapter schema and recovery remain NOT_TESTED.
