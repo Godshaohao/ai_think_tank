@@ -1,5 +1,4 @@
-# Patch 03 — Generation guard (446c262)
-
-独立候选插件，不覆盖 Phase 2，不修改权限。Node/Bun 标准库。先运行 `node tests/test-generation-guard.mjs`。确认内网版本支持 legacy `tool.execute.before`、`input.tool`、`output.args` 和抛错阻止执行的语义后，将 `tools/generation-guard.mjs` 复制为隔离项目 `.opencode/plugins/generation-guard.ts`。tcsh: `setenv THINKTANK_GENERATION_MODE observe`（bash: `export THINKTANK_GENERATION_MODE=observe`）；重启。观察终端诊断（宿主可能重定向 stderr），确认后才改 `enforce`。测试使用无敏感内容，要求模型分别调用短写入、超过 4096 字节写入、`edit`、`apply_patch`、shell heredoc；核对磁盘确认超限操作未执行，短操作成功。若宿主吞掉异常或参数结构不符，不启用。回退 `unsetenv THINKTANK_GENERATION_MODE`（bash: `unset THINKTANK_GENERATION_MODE`），删除复制的插件并重启。
-
-预算是整个 JSON 参数的 UTF-8 字节数，适用于所有会话，不仅 Builder；可能误拦合法长命令，4096 是试验值。不会限制工具调用次数、模型生成 token 或工具调用之前的网络传输；无法防止脚本读取已有文件并生成大型产物（这是允许的确定性处理）。不自动拆分代码，不修改原有文件，不保证阻止模型重试。禁止通过换语言或编码绕过预算。大产物采用短脚本+模板+数据，按逻辑单元验收。真实环境未测试。此包不是完整仓库 git diff；手动安装独立候选插件。
+# Patch 03 V2 — Generation guard (9799102)
+替换旧模块，不并行加载 V1。默认禁用；先 observe，验证真实 legacy tool.execute.before 参数及异常语义后才考虑 enforce。阈值单位 KiB (1024 bytes)，分别为观察/建议拆分/候选硬上限：Write/Edit 8/16/32，Apply Patch 16/32/64，Shell/Bash 4/8/16。THINKTANK_GENERATION_POLICY 可传 JSON，如 {"write":[8,16,32]}。硬上限针对完整 JSON UTF-8 参数，等于上限允许；contentBytes/oldBytes 仅为已知字段的观测值，未知为 null。日志仅元数据，不记录正文。observe 不拒绝，enforce 仅超硬上限拒绝。建议拆分不是自动拆分。不得换语言或编码规避限制。
+41,046 字符的历史 grep 返回属于 Patch02 输出预算，不是写入限制。此 hook 在模型生成参数后运行，不能防止生成期间 ECONNRESET，也不能测量生成耗时。生成前由 Chief/Builder 按逻辑单元拆分，模板与数据分离；不限制确定性脚本产生的大文件。阈值是实验值，不是实测 Provider 极限。
+安装：先移除旧复制插件，确认宿主 loader 后将 tools/generation-guard.mjs 复制到隔离项目 .opencode/plugins/generation-guard.ts。tcsh: setenv THINKTANK_GENERATION_MODE observe；重启，核对 loaded 和真实工具事件。测试短写入、5KiB、16KiB、32KiB以上、中文、Edit 双文本、shell。核对磁盘和失败恢复。回退 unsetenv THINKTANK_GENERATION_MODE，删除复制插件并重启。真实宿主未测试。

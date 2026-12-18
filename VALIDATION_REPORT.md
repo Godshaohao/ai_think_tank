@@ -120,3 +120,7 @@
 | 白名单外二级委派 | PASS | 系统架构师尝试委派 Builder，OpenCode 拒绝且 Builder 未运行。 |
 
 以上结果验证了 OpenCode 2.5.0 的会话与权限机制。调度动作由模拟模型按预设场景触发。内网模型自主执行恢复规则、真实网关挤兑和大文件写入故障仍待验证。
+
+## Patch 03 V2
+
+Standalone Node tests passed in patch build environment. Repository regression and real OpenCode hook validation pending.
