@@ -1,5 +1,14 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2026-12-18 Patch 04 & Patch 05 — Context Controller 与 Failure Breaker 候选插件
+
+- 基于 `195db68` 新增两个独立 opt-in legacy event 候选插件（不修改既有 Agent、Skill、权限与数据库）：
+  - **Patch 04**：`tools/context-controller.mjs`（观测 `message.updated` 的 `tokens.input`，32K WARN / 48K CHECKPOINT / 64K PAUSE，支持 `observe`/`enforce` 与单次 `session.abort` 请求）、`tests/test-context-controller.mjs`、`docs/RUNTIME_PATCH04.md`。
+  - **Patch 05**：`tools/failure-breaker.mjs`（按会话统计连续传输故障 `ECONNRESET` 等，1 次 CHECK_STATE / 2 次 CHANGE_STRATEGY / 3 次 STOP，支持 `observe`/`enforce` 与成功复位）、`tests/test-failure-breaker.mjs`、`docs/RUNTIME_PATCH05.md`。
+- 同步更新 `SHA256SUMS.txt`（256 → 262 条）。
+- `node tests/test-context-controller.mjs`、`node tests/test-failure-breaker.mjs`、`node tests/test-generation-guard.mjs`、`node tests/test-runtime-guard.mjs`（Node v22.22.1）、`python3 -B tests/test_runtime_guard.py`（6/6）、`python3 -B tools/validate_package.py`（13 agents / 35 skills）、`python3 -B tools/test_goal_loop.py`（8/8）、`sha256sum -c SHA256SUMS.txt`（262/262）与 `git diff --check` 全部通过。
+- 边界声明：两份插件均为未挂载候选（本地测试仅覆盖合成事件），内网 OpenCode 2.5.0 真实事件结构、`client.session.abort` 签名以及双 abort 插件交互尚未实测（`NOT_TESTED`）；不得在未完成交互验证前同时启用两者的 `enforce` 模式。
+
 ## 2026-12-18 Patch 03 — Generation guard 候选插件
 
 - 基于 `446c262` 新增独立候选插件 `tools/generation-guard.mjs`（`tool.execute.before` 参数 UTF-8 字节预算守卫，支持 `observe` / `enforce`，不覆盖 Phase 2、不修改既有角色或权限）、`tests/test-generation-guard.mjs` 与 `docs/RUNTIME_PATCH03.md`，同步更新 `SHA256SUMS.txt`（253 → 256 条）。
