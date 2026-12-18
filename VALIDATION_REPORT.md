@@ -1,5 +1,14 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2026-12-18 Goal Loop V2 控制器候选合入
+
+- 基于 `47146ae` 新增 Goal Loop V2 独立控制器候选（不覆盖旧 `tools/goal_loop.py`，不新增 Agent/Skill）：
+  - `tools/goal_loop_v2/__init__.py`、`tools/goal_loop_v2/__main__.py`、`tools/goal_loop_v2/controller.py`（独占 `flock`、原子 `state.json`、`events.jsonl`、受保护输入 SHA-256 篡改检测、回归/停滞检测、预算与 Patch04 V2 边界检查、权威 Builder 完成证据核对）。
+  - `tests/test_controller.py`（10 项单测）、`docs/GOAL_LOOP_V2.md`、`templates/GOAL_LOOP_V2_CONTRACT.example.json`。
+- 同步更新 `SHA256SUMS.txt`（269 → 275 条）。
+- 全量测试全部通过：`python3 -B -m unittest discover -s tests -p test_controller.py -v`（10/10）、`python3 -B tests/test_runtime_guard.py`（6/6）、6 项 Node 插件/控制器测试（`test-runtime-guard` / `test-generation-guard` / `test-context-controller` / `test-failure-breaker` / `test-retry-policy` / `test-recovery`）、`python3 -B tools/validate_package.py`（13 agents / 35 skills）、`python3 -B tools/test_goal_loop.py`（8/8）、`sha256sum -c SHA256SUMS.txt`（275/275）与 `git diff --check`。
+- 边界声明：Goal Loop V2 本地仅以模拟 adapter 验证状态机与安全不变量；生产循环依赖经独立验证的受信任宿主 `adapter.py`，内网 OpenCode 2.5.0 真实子孙会话追踪、usage/cache 汇总、原生 compaction 与共享文件系统 `flock` 均为 `NOT_TESTED`。
+
 ## 2026-12-18 Patch 04 v2、Patch 06 与 Patch 07 候选模块合入
 
 - 基于 `008d97c` 更新/新增三组独立运行时候选模块（不自动修改既有 Agent、Skill、权限与数据库）：
