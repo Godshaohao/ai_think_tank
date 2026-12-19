@@ -43,6 +43,7 @@ def offline_suites(with_graphviz=False):
         *PYTHON, 'tools/skill_eval.py', 'validate', '--cases', 'tests/skill_eval/cases.json']
     yield 'skill-eval', [*PYTHON, 'tests/test_skill_eval.py']
     yield 'project-verification', [*PYTHON, 'tests/test_project_verification.py']
+    yield 'context-walk', [*PYTHON, 'tests/test_context_walk.py']
     yield 'domain-glossary', [*PYTHON, 'tests/test_domain_glossary.py']
     yield 'wiki-scripts', [*PYTHON, '.opencode/skills/llm-wiki-engineering/tests/test_scripts.py']
     if with_graphviz:
