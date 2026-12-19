@@ -44,4 +44,4 @@
 
 
 ### 跨工具生成预算
-正常逻辑分段允许；禁止换工具或编码重复超限内容。POLICY_REJECTION 与传输错误分开；第二次复核，第三次交 Chief 重新规划。无关成功不清零。可信操作者登记任务与新会话，批准新计划后恢复。短命令生成大型产物不受累计写盘配额限制。详见 docs/TASK_GUARD.md。
+Task Guard 默认 `unbound_policy: "auto_session"`（普通交互会话自动登记独立任务，不因未绑定拦短命令；严格任务按需启用 `reject` 并在派发前预绑定）。区分 Goal ID、Task ID、Session ID 与 Plan Version：父子共享 Goal，独立 Builder/Verifier 各自独立 Task ID。保留参数预算、不设累计写盘配额；跨工具拒绝依次为 `SPLIT_REQUIRED` → `REVIEW_REQUIRED` → `REPLAN_REQUIRED`，暂停写入但不阻断 Chief、独立 Verifier、其他 Builder 或只读诊断，且与 `UNBOUND`、`STATE_UNAVAILABLE`、`PROVIDER_TRANSPORT_ERROR` 严格分离。无关成功、换工具、重启或同任务换 Session 不清零；模型不得自改状态文件，恢复须经可信 `admin.mjs approve`。详见 `docs/TASK_GUARD.md`。

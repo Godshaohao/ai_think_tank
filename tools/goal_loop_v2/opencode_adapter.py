@@ -11,6 +11,23 @@ class Adapter:
         if config.get('usage_mode') not in ('inclusive','exclusive'): raise ValueError('verify usage mode first')
         self.opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
         self.known=set(); self.before={}; self.latest={}
+        self.admin_cli=Path(__file__).resolve().parents[2]/'.opencode/plugins/thinktank-runtime/admin.mjs'
+    def bind_session_task(self,session_id,task_id,goal_id=None,agent=None,parent_session_id=None):
+        """Trusted pre-binding hook for strict reject mode; never inferred from model input."""
+        argv=['node',str(self.admin_cli),str(self.root),'bind',session_id,task_id]
+        if goal_id: argv+=['--goal',str(goal_id)]
+        if agent: argv+=['--agent',str(agent)]
+        if parent_session_id: argv+=['--parent',str(parent_session_id)]
+        r=subprocess.run(argv,cwd=self.root,timeout=10,capture_output=True,text=True)
+        if r.returncode!=0: raise RuntimeError('task guard bind failed: '+(r.stderr or r.stdout).strip())
+        return json.loads(r.stdout)
+    def task_guard_status(self,task_id=None):
+        """Read-only inspection of runtime-v2 task-guard ledger."""
+        argv=['node',str(self.admin_cli),str(self.root),'status']
+        if task_id: argv.append(str(task_id))
+        r=subprocess.run(argv,cwd=self.root,timeout=10,capture_output=True,text=True)
+        if r.returncode!=0: raise RuntimeError('task guard status failed: '+(r.stderr or r.stdout).strip())
+        return json.loads(r.stdout)
     def call(self,path,body=None):
         headers={'Content-Type':'application/json'}
         if os.getenv('THINKTANK_HOST_AUTH'): headers['Authorization']=os.environ['THINKTANK_HOST_AUTH']
@@ -83,6 +100,8 @@ class Adapter:
             chief=self.call('/api/session',{'title':'ThinkTank '+packet['goal_id'],'agent':'chief'})['id']
         info=self.call(self.path(chief))
         if info.get('agent')!='chief':raise RuntimeError('Chief not confirmed')
+        if self.c.get('task_guard_strict') is True:
+            self.bind_session_task(chief,f"{packet['goal_id']}_chief",goal_id=packet['goal_id'],agent='chief')
         self.before={s:self.call(self.path(s)).get('time') for s in self.tree([chief]) if s!=chief}
         # Admission is not completion. Never retry this POST on timeout.
         self.call(self.path(chief)+'/prompt',{'text':'Follow approved Goal. Delegate implementation to Builder; return RETHINK if strategy invalid. '+json.dumps(packet,ensure_ascii=False)})

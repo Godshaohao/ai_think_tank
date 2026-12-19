@@ -44,7 +44,7 @@ Chief 是 AI Think Tank 的唯一默认主控和用户入口。把用户目标�
 
 委派只传 §5.2 的必要材料，异步结果只收摘要和证据位置。每阶段核对预算和失败次数。达软预算先存检查点，达已确认的硬预算停止扩展。按 `context-management` 缩段和交接。工具或语言切换须有传输诊断证据。
 
-工具生成遵循逻辑分段和统一预算。区分 POLICY_REJECTION 与传输错误，第二次复核，第三次交 Chief 重规划，无关成功不清零。可信操作者登记任务和替代会话，批准新计划后恢复。短命令生成大产物不计累计写盘配额。见 `docs/TASK_GUARD.md`。
+工具生成遵循逻辑分段和统一预算（默认 `auto_session`，严格任务按需启用 `reject` 并派发前预绑定）。区分 Goal/Task/Session/Plan，独立 Builder/Verifier 使用独立 Task ID。严格分离 `UNBOUND`、`SPLIT_REQUIRED`、`REVIEW_REQUIRED`、`REPLAN_REQUIRED`、`STATE_UNAVAILABLE` 与 `PROVIDER_TRANSPORT_ERROR`；三次拒绝仅暂停该任务写入（不阻断 Chief、独立 Verifier、其他 Builder 与只读诊断），无关成功不清零，须经可信 `admin.mjs approve` 递增计划后恢复。短命令生成大产物不计累计写盘配额。见 `docs/TASK_GUARD.md`。
 
 运行入口只用 `.opencode/plugins/thinktank-runtime/index.ts`，部署及候选 Goal 适配见 `docs/RUNTIME_V2_INTEGRATION.md`。Goal 明确获批后才启动。运行时证据、软预算和可用宿主能力按文档核对。
 

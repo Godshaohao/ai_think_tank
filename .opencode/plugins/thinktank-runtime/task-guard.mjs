@@ -1,27 +1,532 @@
-// Task identity is supplied by a trusted operator, never inferred from model arguments.
-import {readFileSync,writeFileSync,renameSync,mkdirSync,rmdirSync,lstatSync} from 'node:fs';
+// Task Guard ledger: supports auto_session (default) and explicit reject modes.
+// Separates Goal ID, Task ID, Session ID, and Plan Version with atomic persistence and locking.
+import {
+  closeSync,
+  fsyncSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmdirSync,
+  writeSync,
+} from 'node:fs';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
-export function classifyCommand(tool,args){
- if(!['shell','bash'].includes(tool))return 'direct';
- const s=args?.command??'';
- return /<<|write_text|write_bytes|base64|\b(?:echo|printf|tee)\b|(?:^|\s)python\S*\s+-c/.test(s)?'possible_inline_write':'unknown_or_execution';
+
+const VALID_UNBOUND = new Set(['auto_session', 'reject']);
+const MAX_SEEN_EVENTS = 2000;
+const READONLY_BINS = new Set([
+  'ls', 'pwd', 'cat', 'head', 'tail', 'wc', 'stat', 'file', 'which', 'uname',
+  'grep', 'egrep', 'fgrep', 'rg', 'sha256sum', 'md5sum', 'dirname', 'basename',
+  'realpath', 'readlink', 'date', 'id', 'whoami', 'echo', 'printf',
+]);
+const READONLY_GIT = new Set([
+  'status', 'diff', 'log', 'show', 'rev-parse', 'branch', 'ls-files', 'describe',
+]);
+const WRITE_SIGNAL = /<<|>>|(?<!2)>|\b(?:tee|mv|cp|rm|mkdir|rmdir|touch|chmod|chown|ln|dd|truncate|install|patch)\b|write_text|write_bytes|base64|\bsed\b[^\n]*\s-i\b|\bperl\b[^\n]*\s-i\b|\bpython\S*\s+-c\b|\bnode\s+-e\b|\bgit\s+(?:add|commit|push|checkout|switch|reset|rebase|merge|cherry-pick|clean|stash|rm|mv|restore)\b|\bfind\b[^\n]*(?:-exec|-delete|-ok)\b/;
+
+function sleepMs(ms) {
+  const arr = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(arr, 0, 0, ms);
 }
-export function ledger(dir,policy={review_after:2,stop_after:3}){
- const file=join(dir,'task-guard.json'),lock=join(dir,'task-guard.lock');
- function transaction(fn){
-  mkdirSync(lock,{mode:0o700}); // fail closed on contention/crash; never silently reset
-  try{
-   let s;try{const st=lstatSync(file);if(!st.isFile()||st.isSymbolicLink()||st.uid!==process.getuid()||(st.mode&0o077))throw Error('unsafe ledger');s=JSON.parse(readFileSync(file,'utf8'));}catch(e){if(e.code!=='ENOENT')throw e;s={version:1,tasks:{},sessions:{}};}
-   if(s.version!==1||!s.tasks||!s.sessions)throw Error('invalid ledger');
-   const r=fn(s),tmp=file+'.'+randomUUID();writeFileSync(tmp,JSON.stringify(s),{flag:'wx',mode:0o600});renameSync(tmp,file);return r;
-  }finally{rmdirSync(lock);}
- }
- const key=x=>{if(typeof x!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(x)||['__proto__','constructor','prototype'].includes(x))throw Error('invalid identity');return x;};
- return {
-  bind(session,task){session=key(session);task=key(task);return transaction(s=>{if(Object.hasOwn(s.sessions,session)&&s.sessions[session]!==task)throw Error('session already bound');s.sessions[session]=task;if(!Object.hasOwn(s.tasks,task))s.tasks[task]={plan:1,rejections:0,attempts:0,bytes:0,totalRejections:0,started:Date.now(),progress:0};});},
-  approve(task,plan,evidence){task=key(task);if(typeof evidence!=='string'||!evidence.trim())throw Error('approval evidence required');return transaction(s=>{const t=s.tasks[task];if(!t||plan!==t.plan+1)throw Error('invalid plan version');t.plan=plan;t.rejections=0;t.approval=evidence.slice(0,512);});},
-  progress(task,evidence){task=key(task);if(typeof evidence!=='string'||!evidence.trim())throw Error('verification evidence required');return transaction(s=>{const t=s.tasks[task];if(!t)throw Error('unknown task');t.progress++;t.lastEvidence=evidence.slice(0,512);});},
-  check(session,r,{enforce=false}={}){return transaction(s=>{const task=typeof session==='string'&&Object.hasOwn(s.sessions,session)?s.sessions[session]:null;if(!task)return {action:'UNBOUND',blocked:enforce,task:null};const t=s.tasks[task];t.attempts++;t.bytes+=r.bytes;const paused=t.rejections>=policy.stop_after;if(!r.allowed){t.rejections++;t.totalRejections++;}const action=t.rejections>=policy.stop_after?'REPLAN_REQUIRED':t.rejections>=policy.review_after?'REVIEW_REQUIRED':!r.allowed?'SPLIT_REQUIRED':'CONTINUE';return {task,plan:t.plan,rejections:t.rejections,totalRejections:t.totalRejections,attempts:t.attempts,generatedArgumentBytes:t.bytes,elapsedMs:Date.now()-t.started,progress:t.progress,action,blocked:enforce&&(paused||!r.allowed||action==='REPLAN_REQUIRED')};});}
- };
+
+function isSingleReadonlySegment(seg) {
+  const trimmed = seg.trim();
+  if (!trimmed) return false;
+  // Strip harmless 2>/dev/null or 2>&1 stderr redirects before checking tokens
+  const cleaned = trimmed.replace(/\b2>(?:\/dev\/null|&1)\b/g, '').trim();
+  if (!cleaned) return false;
+  if (/[><`]|(\$\()/.test(cleaned)) return false;
+  const tokens = cleaned.split(/\s+/);
+  // Skip leading VAR=val env assignments
+  let idx = 0;
+  while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) idx++;
+  const bin = tokens[idx];
+  if (!bin) return false;
+  if (READONLY_BINS.has(bin)) return true;
+  if (bin === 'find') return !tokens.some(t => ['-exec', '-execdir', '-delete', '-ok', '-okdir'].includes(t));
+  if (bin === 'git') {
+    let subIdx = idx + 1;
+    while (subIdx < tokens.length && (tokens[subIdx] === '-C' || tokens[subIdx] === '-c')) subIdx += 2;
+    return READONLY_GIT.has(tokens[subIdx] ?? '');
+  }
+  if ((bin === 'python3' || bin === 'python' || bin === 'node') && tokens.slice(idx + 1).every(t => t === '--version' || t === '-V')) {
+    return true;
+  }
+  return false;
+}
+
+export function classifyCommand(tool, args) {
+  if (!['shell', 'bash'].includes(tool)) return 'direct';
+  const s = typeof args?.command === 'string' ? args.command.trim() : '';
+  if (!s) return 'unknown_or_execution';
+  if (WRITE_SIGNAL.test(s)) return 'possible_inline_write';
+  // Split by ;, &&, ||, | (outside quotes heuristic: reject commands containing newlines or subshells)
+  if (/\n|`|\$\(/.test(s)) return 'unknown_or_execution';
+  const segments = s.split(/(?:&&|\|\||;|\|)/);
+  if (segments.length > 0 && segments.every(isSingleReadonlySegment)) {
+    return 'readonly_diagnostic';
+  }
+  return 'unknown_or_execution';
+}
+
+export class TaskGuardStateError extends Error {
+  constructor(message, detail = {}) {
+    super(message);
+    this.name = 'TaskGuardStateError';
+    this.code = 'STATE_UNAVAILABLE';
+    this.detail = detail;
+  }
+}
+
+export function normalizePolicy(raw = {}) {
+  const unbound_policy = raw.unbound_policy ?? 'auto_session';
+  if (!VALID_UNBOUND.has(unbound_policy)) {
+    throw new Error(`invalid task_guard.unbound_policy: ${unbound_policy}`);
+  }
+  const review_after = raw.review_after ?? 2;
+  const stop_after = raw.stop_after ?? 3;
+  if (!Number.isSafeInteger(review_after) || !Number.isSafeInteger(stop_after) || review_after < 1 || stop_after < review_after) {
+    throw new Error('invalid task_guard thresholds');
+  }
+  return {unbound_policy, review_after, stop_after};
+}
+
+function key(x, label = 'identity') {
+  if (typeof x !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(x) || ['__proto__', 'constructor', 'prototype'].includes(x)) {
+    throw new Error(`invalid ${label}`);
+  }
+  return x;
+}
+
+function optionalKey(x, label) {
+  if (x === undefined || x === null || x === '') return null;
+  return key(x, label);
+}
+
+function defaultTask(taskId, {goalId = null, bindingKind = 'explicit', agent = 'unknown'} = {}) {
+  return {
+    task_id: taskId,
+    goal_id: goalId,
+    binding_kind: bindingKind,
+    agent,
+    plan: 1,
+    rejections: 0,
+    total_rejections: 0,
+    observe_rejections: 0,
+    attempts: 0,
+    observe_attempts: 0,
+    bytes: 0,
+    started: Date.now(),
+    progress: 0,
+    approval: null,
+    last_evidence: null,
+  };
+}
+
+function upgradeState(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new TaskGuardStateError('invalid ledger root object');
+  }
+  if (raw.version === 2) {
+    if (!raw.tasks || typeof raw.tasks !== 'object' || !raw.sessions || typeof raw.sessions !== 'object') {
+      throw new TaskGuardStateError('corrupted v2 ledger structure');
+    }
+    if (!Array.isArray(raw.seen_events)) raw.seen_events = [];
+    return raw;
+  }
+  if (raw.version === 1 && raw.tasks && raw.sessions) {
+    const tasks = {};
+    for (const [tid, t] of Object.entries(raw.tasks)) {
+      tasks[tid] = {
+        ...defaultTask(tid),
+        plan: Number.isSafeInteger(t.plan) ? t.plan : 1,
+        rejections: Number.isSafeInteger(t.rejections) ? t.rejections : 0,
+        total_rejections: Number.isSafeInteger(t.totalRejections) ? t.totalRejections : (t.rejections ?? 0),
+        attempts: Number.isSafeInteger(t.attempts) ? t.attempts : 0,
+        bytes: Number.isSafeInteger(t.bytes) ? t.bytes : 0,
+        started: Number.isSafeInteger(t.started) ? t.started : Date.now(),
+        progress: Number.isSafeInteger(t.progress) ? t.progress : 0,
+        approval: t.approval ?? null,
+        last_evidence: t.lastEvidence ?? null,
+      };
+    }
+    const sessions = {};
+    for (const [sid, tid] of Object.entries(raw.sessions)) {
+      if (typeof tid !== 'string') throw new TaskGuardStateError('corrupted v1 session map');
+      sessions[sid] = {
+        session_id: sid,
+        task_id: tid,
+        goal_id: null,
+        parent_session_id: null,
+        agent: 'unknown',
+        binding_kind: 'explicit',
+      };
+    }
+    return {version: 2, tasks, sessions, seen_events: []};
+  }
+  throw new TaskGuardStateError('unsupported ledger version');
+}
+
+function recordSeen(state, eventId) {
+  if (!eventId) return false;
+  if (state.seen_events.includes(eventId)) return true;
+  state.seen_events.push(eventId);
+  if (state.seen_events.length > MAX_SEEN_EVENTS) {
+    state.seen_events.splice(0, state.seen_events.length - MAX_SEEN_EVENTS);
+  }
+  return false;
+}
+
+export function ledger(dir, rawPolicy = {}, {lockRetries = 40, lockWaitMs = 10} = {}) {
+  const policy = normalizePolicy(rawPolicy);
+  const file = join(dir, 'task-guard.json');
+  const lock = join(dir, 'task-guard.lock');
+
+  function acquireLock() {
+    for (let attempt = 0; attempt <= lockRetries; attempt++) {
+      try {
+        mkdirSync(lock, {mode: 0o700});
+        return;
+      } catch (e) {
+        if (e.code !== 'EEXIST') {
+          throw new TaskGuardStateError(`unable to create ledger lock: ${e.code ?? e.message}`, {reason: 'lock_io_error'});
+        }
+        if (attempt === lockRetries) {
+          throw new TaskGuardStateError('ledger lock contention or stale lock detected', {reason: 'lock_timeout'});
+        }
+        sleepMs(lockWaitMs + Math.floor(Math.random() * 6));
+      }
+    }
+  }
+
+  function atomicWrite(state) {
+    const tmp = `${file}.${randomUUID()}`;
+    const payload = Buffer.from(JSON.stringify(state, null, 2) + '\n', 'utf8');
+    let fd;
+    try {
+      fd = openSync(tmp, 'wx', 0o600);
+      writeSync(fd, payload, 0, payload.length);
+      fsyncSync(fd);
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+    renameSync(tmp, file);
+  }
+
+  function loadState() {
+    let st;
+    try {
+      st = lstatSync(file);
+    } catch (e) {
+      if (e.code === 'ENOENT') return {version: 2, tasks: {}, sessions: {}, seen_events: []};
+      throw new TaskGuardStateError(`cannot stat ledger: ${e.code ?? e.message}`, {reason: 'stat_failed'});
+    }
+    if (!st.isFile() || st.isSymbolicLink() || st.uid !== process.getuid() || (st.mode & 0o077)) {
+      throw new TaskGuardStateError('unsafe ledger permissions or symlink', {reason: 'unsafe_ledger'});
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (e) {
+      throw new TaskGuardStateError(`corrupted ledger JSON: ${e.message}`, {reason: 'corrupted_json'});
+    }
+    return upgradeState(parsed);
+  }
+
+  function transaction(fn, {write = true} = {}) {
+    acquireLock();
+    try {
+      const state = loadState();
+      const result = fn(state);
+      if (write) atomicWrite(state);
+      return result;
+    } catch (e) {
+      if (e instanceof TaskGuardStateError) throw e;
+      if (e instanceof SyntaxError) throw new TaskGuardStateError(e.message, {reason: 'corrupted_json'});
+      throw e;
+    } finally {
+      try {
+        rmdirSync(lock);
+      } catch {
+        // Ignore only if lock was already removed unexpectedly
+      }
+    }
+  }
+
+  function ensureAutoSession(state, session, {parentID = null, agent = 'unknown', goalID = null} = {}) {
+    const parentRec = parentID && Object.hasOwn(state.sessions, parentID) ? state.sessions[parentID] : null;
+    const inheritedGoal = goalID ?? parentRec?.goal_id ?? null;
+    if (Object.hasOwn(state.sessions, session)) {
+      const rec = state.sessions[session];
+      if (!rec.parent_session_id && parentID) rec.parent_session_id = parentID;
+      if ((!rec.agent || rec.agent === 'unknown') && agent && agent !== 'unknown') rec.agent = agent;
+      if (!rec.goal_id && inheritedGoal) rec.goal_id = inheritedGoal;
+      const t = state.tasks[rec.task_id];
+      if (t) {
+        if (!t.goal_id && rec.goal_id) t.goal_id = rec.goal_id;
+        if ((!t.agent || t.agent === 'unknown') && rec.agent !== 'unknown') t.agent = rec.agent;
+      }
+      return rec;
+    }
+    // Independent task ID per auto-registered session (inherits Goal ID only, never parent Task ID)
+    const taskId = `auto_${session}`;
+    if (!Object.hasOwn(state.tasks, taskId)) {
+      state.tasks[taskId] = defaultTask(taskId, {
+        goalId: inheritedGoal,
+        bindingKind: 'auto_session',
+        agent,
+      });
+    }
+    const rec = {
+      session_id: session,
+      task_id: taskId,
+      goal_id: inheritedGoal,
+      parent_session_id: parentID,
+      agent,
+      binding_kind: 'auto_session',
+    };
+    state.sessions[session] = rec;
+    return rec;
+  }
+
+  return {
+    policy,
+    bind(session, task, {goalId = null, agent = 'unknown', parentSessionId = null} = {}) {
+      session = key(session, 'session');
+      task = key(task, 'task');
+      goalId = optionalKey(goalId, 'goal');
+      parentSessionId = optionalKey(parentSessionId, 'parentSession');
+      agent = optionalKey(agent, 'agent') ?? 'unknown';
+      return transaction(s => {
+        if (Object.hasOwn(s.sessions, session)) {
+          const existing = s.sessions[session];
+          if (existing.binding_kind === 'explicit' && existing.task_id !== task) {
+            throw new Error('session already explicitly bound to another task');
+          }
+        }
+        const parentGoal = parentSessionId && Object.hasOwn(s.sessions, parentSessionId)
+          ? s.sessions[parentSessionId].goal_id
+          : null;
+        const resolvedGoal = goalId ?? parentGoal ?? (Object.hasOwn(s.tasks, task) ? s.tasks[task].goal_id : null);
+        if (!Object.hasOwn(s.tasks, task)) {
+          s.tasks[task] = defaultTask(task, {goalId: resolvedGoal, bindingKind: 'explicit', agent});
+        } else {
+          if (!s.tasks[task].goal_id && resolvedGoal) s.tasks[task].goal_id = resolvedGoal;
+          if (s.tasks[task].agent === 'unknown' && agent !== 'unknown') s.tasks[task].agent = agent;
+        }
+        s.sessions[session] = {
+          session_id: session,
+          task_id: task,
+          goal_id: resolvedGoal,
+          parent_session_id: parentSessionId,
+          agent,
+          binding_kind: 'explicit',
+        };
+        return {session, task, goal_id: resolvedGoal, plan: s.tasks[task].plan};
+      });
+    },
+
+    registerSession(session, {parentID = null, agent = 'unknown', goalID = null, eventID = null} = {}) {
+      session = key(session, 'session');
+      parentID = optionalKey(parentID, 'parentSession');
+      goalID = optionalKey(goalID, 'goal');
+      agent = optionalKey(agent, 'agent') ?? 'unknown';
+      return transaction(s => {
+        if (recordSeen(s, eventID)) return {duplicate: true, session};
+        if (Object.hasOwn(s.sessions, session)) {
+          const rec = ensureAutoSession(s, session, {parentID, agent, goalID});
+          return {duplicate: false, session, task: rec.task_id, goal_id: rec.goal_id, binding_kind: rec.binding_kind};
+        }
+        if (policy.unbound_policy === 'auto_session') {
+          const rec = ensureAutoSession(s, session, {parentID, agent, goalID});
+          return {duplicate: false, session, task: rec.task_id, goal_id: rec.goal_id, binding_kind: rec.binding_kind};
+        }
+        return {duplicate: false, session, task: null, goal_id: goalID, binding_kind: 'unbound'};
+      });
+    },
+
+    approve(task, plan, evidence) {
+      task = key(task, 'task');
+      if (typeof evidence !== 'string' || !evidence.trim()) throw new Error('approval evidence required');
+      return transaction(s => {
+        const t = s.tasks[task];
+        if (!t || plan !== t.plan + 1) throw new Error('invalid plan version');
+        t.plan = plan;
+        t.rejections = 0;
+        t.approval = evidence.slice(0, 512);
+        return {task, plan: t.plan, rejections: t.rejections};
+      });
+    },
+
+    progress(task, evidence) {
+      task = key(task, 'task');
+      if (typeof evidence !== 'string' || !evidence.trim()) throw new Error('verification evidence required');
+      return transaction(s => {
+        const t = s.tasks[task];
+        if (!t) throw new Error('unknown task');
+        t.progress++;
+        t.last_evidence = evidence.slice(0, 512);
+        return {task, progress: t.progress};
+      });
+    },
+
+    status(taskId = null) {
+      return transaction(s => {
+        if (taskId) {
+          taskId = key(taskId, 'task');
+          return s.tasks[taskId] ?? null;
+        }
+        return {version: s.version, policy, tasks: s.tasks, sessions: s.sessions};
+      }, {write: false});
+    },
+
+    check(session, r, {enforce = false, tool = null, args = null, agent = null, eventID = null} = {}) {
+      return transaction(s => {
+        if (eventID && recordSeen(s, eventID)) {
+          return {duplicate: true, action: 'DUPLICATE_EVENT', code: 'DUPLICATE_EVENT', blocked: false};
+        }
+        const classification = tool ? classifyCommand(tool, args) : 'direct';
+        const validSession = typeof session === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(session) && !['__proto__', 'constructor', 'prototype'].includes(session);
+        let rec = validSession && Object.hasOwn(s.sessions, session) ? s.sessions[session] : null;
+        if (!rec && validSession && policy.unbound_policy === 'auto_session') {
+          rec = ensureAutoSession(s, session, {agent: optionalKey(agent, 'agent') ?? 'unknown'});
+        }
+        if (!rec) {
+          return {
+            code: 'UNBOUND',
+            action: 'UNBOUND',
+            mode: enforce ? 'enforce' : 'observe',
+            unbound_policy: policy.unbound_policy,
+            blocked: enforce,
+            would_block: true,
+            task: null,
+            goal_id: null,
+            plan: null,
+            classification,
+          };
+        }
+        const t = s.tasks[rec.task_id];
+        if (!t) {
+          throw new TaskGuardStateError(`dangling session binding to missing task ${rec.task_id}`, {reason: 'dangling_task'});
+        }
+        const isReadonlyDiag = classification === 'readonly_diagnostic';
+        const alreadyPaused = t.rejections >= policy.stop_after;
+
+        if (!enforce) {
+          // Observe mode: NEVER mutate enforced rejection state or block tools.
+          t.observe_attempts++;
+          if (!r.allowed) t.observe_rejections++;
+          const projected = !r.allowed ? t.rejections + 1 : t.rejections;
+          const observed_action = alreadyPaused
+            ? (isReadonlyDiag && r.allowed ? 'REPLAN_REQUIRED_READONLY_ALLOWED' : 'REPLAN_REQUIRED')
+            : !r.allowed
+              ? (projected >= policy.stop_after ? 'REPLAN_REQUIRED' : projected >= policy.review_after ? 'REVIEW_REQUIRED' : 'SPLIT_REQUIRED')
+              : 'CONTINUE';
+          return {
+            code: observed_action,
+            action: observed_action,
+            mode: 'observe',
+            unbound_policy: policy.unbound_policy,
+            binding_kind: rec.binding_kind,
+            task: t.task_id,
+            goal_id: t.goal_id,
+            plan: t.plan,
+            rejections: t.rejections,
+            totalRejections: t.total_rejections,
+            observeRejections: t.observe_rejections,
+            attempts: t.attempts,
+            observeAttempts: t.observe_attempts,
+            generatedArgumentBytes: t.bytes,
+            elapsedMs: Date.now() - t.started,
+            progress: t.progress,
+            classification,
+            blocked: false,
+            would_block: !r.allowed || (alreadyPaused && !isReadonlyDiag),
+          };
+        }
+
+        // Enforce mode
+        t.attempts++;
+        t.bytes += r.bytes;
+        if (alreadyPaused) {
+          if (isReadonlyDiag && r.allowed) {
+            return {
+              code: 'REPLAN_REQUIRED_READONLY_ALLOWED',
+              action: 'REPLAN_REQUIRED_READONLY_ALLOWED',
+              mode: 'enforce',
+              unbound_policy: policy.unbound_policy,
+              binding_kind: rec.binding_kind,
+              task: t.task_id,
+              goal_id: t.goal_id,
+              plan: t.plan,
+              rejections: t.rejections,
+              totalRejections: t.total_rejections,
+              observeRejections: t.observe_rejections,
+              attempts: t.attempts,
+              generatedArgumentBytes: t.bytes,
+              elapsedMs: Date.now() - t.started,
+              progress: t.progress,
+              classification,
+              paused: true,
+              blocked: false,
+            };
+          }
+          return {
+            code: 'REPLAN_REQUIRED',
+            action: 'REPLAN_REQUIRED',
+            mode: 'enforce',
+            unbound_policy: policy.unbound_policy,
+            binding_kind: rec.binding_kind,
+            task: t.task_id,
+            goal_id: t.goal_id,
+            plan: t.plan,
+            rejections: t.rejections,
+            totalRejections: t.total_rejections,
+            observeRejections: t.observe_rejections,
+            attempts: t.attempts,
+            generatedArgumentBytes: t.bytes,
+            elapsedMs: Date.now() - t.started,
+            progress: t.progress,
+            classification,
+            paused: true,
+            blocked: true,
+          };
+        }
+
+        if (!r.allowed) {
+          t.rejections++;
+          t.total_rejections++;
+        }
+        const action = !r.allowed
+          ? (t.rejections >= policy.stop_after
+            ? 'REPLAN_REQUIRED'
+            : t.rejections >= policy.review_after
+              ? 'REVIEW_REQUIRED'
+              : 'SPLIT_REQUIRED')
+          : 'CONTINUE';
+        return {
+          code: action,
+          action,
+          mode: 'enforce',
+          unbound_policy: policy.unbound_policy,
+          binding_kind: rec.binding_kind,
+          task: t.task_id,
+          goal_id: t.goal_id,
+          plan: t.plan,
+          rejections: t.rejections,
+          totalRejections: t.total_rejections,
+          observeRejections: t.observe_rejections,
+          attempts: t.attempts,
+          generatedArgumentBytes: t.bytes,
+          elapsedMs: Date.now() - t.started,
+          progress: t.progress,
+          classification,
+          paused: t.rejections >= policy.stop_after,
+          blocked: !r.allowed || t.rejections >= policy.stop_after,
+        };
+      });
+    },
+  };
 }

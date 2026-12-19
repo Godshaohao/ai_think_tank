@@ -22,4 +22,4 @@ description: "设计或审查 Agent 的运行约束、状态恢复、权限、�
 
 
 ### 跨工具生成预算
-正常逻辑分段允许；禁止换工具或编码重复超限内容。POLICY_REJECTION 与传输错误分开；第二次复核，第三次交 Chief 重新规划。无关成功不清零。可信操作者登记任务与新会话，批准新计划后恢复。短命令生成大型产物不受累计写盘配额限制。详见 docs/TASK_GUARD.md。
+验收 Task Guard 时须分别核对 `auto_session` 默认绑定与 `reject` 严格预绑定、Goal/Task/Session/Plan 四元隔离、六类错误分离（`UNBOUND` / `SPLIT_REQUIRED` / `REVIEW_REQUIRED` / `REPLAN_REQUIRED` / `STATE_UNAVAILABLE` / `PROVIDER_TRANSPORT_ERROR`）、暂停态只读诊断放行、Observe 与 Enforce 计数隔离、并发锁与原子持久化，以及真实宿主 `session.created` 与 `execute.before` 时序（离线模拟不等于宿主验收）。详见 `docs/TASK_GUARD.md`。

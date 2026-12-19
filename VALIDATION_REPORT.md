@@ -1,5 +1,12 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2026-12-19 Task Guard UNBOUND 死锁修复与隔离加固
+
+- 基于 `1ecbeb7` 升级 `.opencode/plugins/thinktank-runtime/`（`policy.json`、`task-guard.mjs`、`runtime.mjs`、`admin.mjs`）、`tools/goal_loop_v2/opencode_adapter.py`、相关 Agent/Skill 规则与 `docs/TASK_GUARD.md` / `docs/RUNTIME_V2_INTEGRATION.md`（不新增 Agent、Skill 或独立插件）。
+- 核心修复：新增 `task_guard.unbound_policy`（默认 `auto_session`，保留显式 `reject` 严格模式）；区分 Goal ID / Task ID / Session ID / Plan Version（父子继承 Goal，独立 Builder/Verifier 独立 Task ID）；`REPLAN_REQUIRED` 仅暂停该任务写入而不阻断 Chief、独立 Verifier、其他 Builder 与只读诊断；拦截模型直接改写 `.thinktank/runtime-v2/` 状态文件；严格分离 6 类状态/错误码（`UNBOUND` / `SPLIT_REQUIRED` / `REVIEW_REQUIRED` / `REPLAN_REQUIRED` / `STATE_UNAVAILABLE` / `PROVIDER_TRANSPORT_ERROR`）与 Observe/Enforce 计数；加入锁退避重试、`fsync` 原子落盘与事件去重。
+- 离线验证通过：`python3 -B tools/run_all_tests.py`（15/15 套件全 PASS，含新会话短命令、乱序 `session.created`、独立 Builder 隔离、跨 Session 恢复、严格模式预绑定、3 次跨工具拒绝、暂停后只读诊断、6 进程并发更新、插件重启、状态损坏与 Observe 隔离单测）与 `git diff --check`。
+- **NOT_TESTED**：真实 OpenCode 2.5.0 V2 宿主验证（插件加载、真实事件字段、工具抛错拒绝语义、父子会话关系及同 UID 权限隔离），不得将离线模拟测试视为真实宿主验收通过。
+
 ## Wave 0 · 统一离线回归与运行底座
 
 - 上游基线 `beb70308e46b1c6a5040c9cfaf432539f92ec229`。包内 13 个 Agent、35 个 Skill，SHA-256 清单从 290 条增至 294 条。Chief 从 34,748 字节减至 15,895 字节，保留原权限、路由行及委派契约。长文档、恢复和反馈方法移至相应 Skill，Library 走读保存到 `examples/`。

@@ -101,4 +101,4 @@ permissions:
 
 
 ### 跨工具生成预算
-正常逻辑分段允许；禁止换工具或编码重复超限内容。POLICY_REJECTION 与传输错误分开；第二次复核，第三次交 Chief 重新规划。无关成功不清零。可信操作者登记任务与新会话，批准新计划后恢复。短命令生成大型产物不受累计写盘配额限制。详见 docs/TASK_GUARD.md。
+正常逻辑分段允许；默认 `auto_session` 自动登记独立任务，严格任务须由可信操作者/Adapter 派发前预绑定。区分 `UNBOUND`、`SPLIT_REQUIRED`、`REVIEW_REQUIRED`、`REPLAN_REQUIRED`、`STATE_UNAVAILABLE` 与 `PROVIDER_TRANSPORT_ERROR`；三次超限暂停本任务写入（只读诊断仍允许，不连带其他独立 Builder），无关成功、换工具、重启或换 Session 不清零；禁止自改 `.thinktank/runtime-v2/` 状态文件，须经可信 `admin.mjs approve` 后恢复。短命令生成大产物不受累计写盘配额限制。详见 `docs/TASK_GUARD.md`。

@@ -75,6 +75,7 @@
     "max_retries": 1
   },
   "task_guard": {
+    "unbound_policy": "auto_session",
     "review_after": 2,
     "stop_after": 3
   }

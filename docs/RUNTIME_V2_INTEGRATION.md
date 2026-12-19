@@ -23,3 +23,7 @@ OpenCode 2.5.0 的 `subagent` 返回后台子会话 ID。Chief 记录回执后�
 ## 超长输出与证据保存
 
 `enforce` 达到单次运行的 64 MiB 证据配额或证据文件写入失败时，默认仍按各工具的 UTF-8 字节预算截断首尾，标注 `evidence_not_saved: quota_exceeded` 或 `write_failed`。完整证据只有成功写入才提供路径。`output_overflow_policy: "passthrough"` 明确选择在这两种失败时保留原始输出。`observe` 只报告超限，不修改输出。
+
+## Task Guard 绑定与错误隔离
+
+Task Guard 默认 `task_guard.unbound_policy: "auto_session"`，新会话首次调用受管工具自动登记独立会话任务，不因未预绑定而拦截正常短命令；严格任务按需启用 `reject` 并在派发前经 `admin.mjs` 或 `opencode_adapter.py`（`"task_guard_strict": true`）预绑定。六类错误 `UNBOUND`、`SPLIT_REQUIRED`、`REVIEW_REQUIRED`、`REPLAN_REQUIRED`、`STATE_UNAVAILABLE` 与 `PROVIDER_TRANSPORT_ERROR` 严格分离；`REPLAN_REQUIRED` 仅暂停该任务写入，不阻断只读诊断、Chief 或其他独立 Builder/Verifier。详见 `docs/TASK_GUARD.md`。
