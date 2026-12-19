@@ -360,3 +360,7 @@ OpenCode 2.5.0 的 `subagent` 返回后台子会话 ID。Chief 记录回执后�
 
 
 V2 运行入口及 Goal 适配候选见 `docs/RUNTIME_V2_INTEGRATION.md`。旧插件不得与统一入口同时加载；Goal 未经明确批准不得自动启动。
+
+
+### 跨工具生成预算
+正常逻辑分段允许；禁止换工具或编码重复超限内容。POLICY_REJECTION 与传输错误分开；第二次复核，第三次交 Chief 重新规划。无关成功不清零。可信操作者登记任务与新会话，批准新计划后恢复。短命令生成大型产物不受累计写盘配额限制。详见 docs/TASK_GUARD.md。

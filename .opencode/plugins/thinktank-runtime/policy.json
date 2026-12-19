@@ -1,1 +1,80 @@
-{"generation":{"write":[8,16,32],"edit":[8,16,32],"apply_patch":[16,32,64],"shell":[4,8,16],"bash":[4,8,16]},"output":{"shell":4096,"bash":4096,"read":8192,"grep":4096,"glob":4096},"context":{"capacity":600000,"reserve":32000,"risk":180000,"usageMode":"unverified","profiles":{"chief":[64000,100000,128000],"builder":[100000,128000,160000],"decision-expert":[64000,80000,100000],"verifier":[64000,100000,128000],"default":[100000,128000,160000]}},"failure":{"review_after":2,"stop_after":3},"retry":{"max_retries":1}}
+{
+  "generation": {
+    "write": [
+      8,
+      16,
+      32
+    ],
+    "edit": [
+      8,
+      16,
+      32
+    ],
+    "apply_patch": [
+      16,
+      32,
+      64
+    ],
+    "shell": [
+      4,
+      8,
+      16
+    ],
+    "bash": [
+      4,
+      8,
+      16
+    ]
+  },
+  "output": {
+    "shell": 4096,
+    "bash": 4096,
+    "read": 8192,
+    "grep": 4096,
+    "glob": 4096
+  },
+  "context": {
+    "capacity": 600000,
+    "reserve": 32000,
+    "risk": 180000,
+    "usageMode": "unverified",
+    "profiles": {
+      "chief": [
+        64000,
+        100000,
+        128000
+      ],
+      "builder": [
+        100000,
+        128000,
+        160000
+      ],
+      "decision-expert": [
+        64000,
+        80000,
+        100000
+      ],
+      "verifier": [
+        64000,
+        100000,
+        128000
+      ],
+      "default": [
+        100000,
+        128000,
+        160000
+      ]
+    }
+  },
+  "failure": {
+    "review_after": 2,
+    "stop_after": 3
+  },
+  "retry": {
+    "max_retries": 1
+  },
+  "task_guard": {
+    "review_after": 2,
+    "stop_after": 3
+  }
+}

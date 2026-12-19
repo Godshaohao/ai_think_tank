@@ -128,3 +128,6 @@ Standalone Node tests passed in patch build environment. Repository regression a
 ## Runtime V2 integration candidate
 
 Local synthetic hook tests and controller regression passed. Real OpenCode 2.5.0, full repository regression, HTTP adapter schema and recovery remain NOT_TESTED.
+
+## Task guard candidate
+Standalone synthetic tests PASS; actual V2 session identity, operator isolation, Goal Loop integration NOT_TESTED.
