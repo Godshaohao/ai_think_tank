@@ -18,6 +18,10 @@ NESTED_AGENTS = {
     'information-designer': ('information-architect', 'communication-expert'),
     'knowledge-architect': ('data-knowledge',),
 }
+CHIEF_READONLY_SHELL = (
+    'ls *', 'find *', 'cat *', 'head *', 'tail *', 'wc *', 'grep *', 'pwd',
+    'git status *', 'git log *', 'git diff *',
+)
 SKILLS = ['product-requirements', 'goal-contract', 'system-architecture',
           'mathematical-modeling', 'data-knowledge-engineering',
           'information-architecture', 'information-design',
@@ -100,6 +104,8 @@ def check_frontmatter(path, is_agent):
             ('shell', '*'): 'deny' if path.stem == 'decision-expert' else 'ask',
         }
         expected_rules.update((('subagent', agent), 'allow') for agent in NESTED_AGENTS.get(path.stem, ()))
+        if path.stem == 'chief':
+            expected_rules.update((('shell', cmd), 'allow') for cmd in CHIEF_READONLY_SHELL)
     try:
         import yaml
     except ImportError:
@@ -122,7 +128,7 @@ def check_frontmatter(path, is_agent):
             assert re.search(r'^mode:\s*'+expected_mode+r'\s*$',block,re.M)
             permissions = re.search(r'^permissions:\n((?:  - [^\n]+(?:\n|$))+)', block, re.M)
             assert permissions and not re.search(r'^permission:', block, re.M), path
-            rules = re.findall(r'^  - \{action: (\w+), resource: "([\w*-]+)", effect: (\w+)\}$', permissions[1], re.M)
+            rules = re.findall(r'^  - \{action: (\w+), resource: "([\w *-]+)", effect: (\w+)\}$', permissions[1], re.M)
             assert len(permissions[1].splitlines()) == len(rules), path
         else:
             check_skill_yaml_subset(block, path)
@@ -130,6 +136,8 @@ def check_frontmatter(path, is_agent):
         assert len(rules) == len(expected_rules) and {(a, r): e for a, r, e in rules} == expected_rules, path
         subagent_resources = [r for a, r, _ in rules if a == 'subagent']
         assert subagent_resources[0] == '*', f'Broad V2 rule must come before exceptions: {path}'
+        shell_resources = [r for a, r, _ in rules if a == 'shell']
+        assert shell_resources[0] == '*', f'Broad V2 shell rule must come before exceptions: {path}'
     assert len(text) >= 700, f'Suspiciously shallow content: {path}'
     return text
 

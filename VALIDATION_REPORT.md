@@ -1,5 +1,12 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2026-12-19 Runtime V2 轻量护栏核精简（Step 1：默认关闭跨会话持久锁）
+
+- 基于 `d818f8a` 按批准的精简路线完成 Step 1 落地：
+  - `runtime.mjs`：默认 `THINKTANK_RUNTIME_MODE=enforce` 仅启用 **4 项无状态/轻状态核心能力**（4 次瞬时退避重试、单次参数超预算 `SPLIT_REQUIRED` 不累计停写、超长纯文本输出截断预览+原文落盘、Context 观测与脱敏 `events.jsonl` 含 `dispatch_intent` 仅审计不阻断）；将 `ownership.mjs` 所有权拦截、`task-guard.json` 累计停写、`dispatch-state.json` 派发阻断与 `recovery-executor.mjs` 外部桥统一收口至显式实验开关 `THINKTANK_STRICT_ORCHESTRATION=1`（一行环境变量可随时回退）。即便磁盘遗留历史 `task-guard.json` 或悬空 `dispatch-state.json`，默认 `enforce` 亦不再读取阻断。
+  - `.opencode/agents/chief.md` 与 `tools/validate_package.py`：在 Chief 的 OpenCode V2 原生 `permissions` 中补充常用只读 `shell` 命令（`ls *`、`find *`、`cat *`、`head *`、`tail *`、`wc *`、`grep *`、`pwd`、`git status *`、`git log *`、`git diff *`）的 `allow` 规则，交由宿主原生权限层统一放行。
+- **离线验证（PASS）**：`python3 -B tools/run_all_tests.py --with-graphviz` **27/27** 套件全绿（0 FAIL）；强锁用例在 `strictOrchestration: true` 下保持全部通过；新增默认轻量 `enforce` 回归测试验证 Chief 带管道/参数的 `ls`/`find`/`wc`/`tail`、编辑 `docs/GOAL_M1.md` 与 `docs/M1_DISPATCH.md`、连续 3 次超限写入后第 4 次正常写入放行、以及无 `callID` 连续派发均零误拦；`SHA256SUMS.txt` 344/344 通过。
+
 ## 2026-12-19 Runtime V2 并发抢锁、派发终态回填与重试上限收敛（4 次）
 
 - 基于 `ee8c120` 修复内网 OpenCode 2.5.0 现场实测暴露的两个高危运行时缺陷并调整重试上限：

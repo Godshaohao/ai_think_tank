@@ -93,6 +93,7 @@ try {
     stop = await setupRuntime(localCtx, {
       mode: 'enforce',
       taskMode: 'enforce',
+      strictOrchestration: true,
       report: x => reports.push(x),
     });
     // Interactive short ls command on brand-new session is ALLOWED (fixes UNBOUND deadlock)
@@ -135,6 +136,7 @@ try {
     stop = await setupRuntime(localCtx, {
       mode: 'enforce',
       taskMode: 'enforce',
+      strictOrchestration: true,
       unboundPolicy: 'reject',
       report: x => reports.push(x),
     });
@@ -147,7 +149,7 @@ try {
     // Corrupted ledger -> STATE_UNAVAILABLE in enforce, non-blocking error in observe
     writeFileSync(join(ws, '.thinktank/runtime-v2/task-guard.json'), '{broken', {mode: 0o600});
     localHooks = {};
-    stop = await setupRuntime(localCtx, {mode: 'enforce', taskMode: 'enforce', report: x => reports.push(x)});
+    stop = await setupRuntime(localCtx, {mode: 'enforce', taskMode: 'enforce', strictOrchestration: true, report: x => reports.push(x)});
     await assert.rejects(
       async () => localHooks['execute.before']({sessionID: 'builder_1', tool: 'bash', input: {command: 'ls'}}),
       /ThinkTank STATE_UNAVAILABLE/,
@@ -155,11 +157,95 @@ try {
     await stop();
 
     localHooks = {};
-    stop = await setupRuntime(localCtx, {mode: 'observe', taskMode: 'observe', report: x => reports.push(x)});
+    stop = await setupRuntime(localCtx, {mode: 'observe', taskMode: 'observe', strictOrchestration: true, report: x => reports.push(x)});
     await localHooks['execute.before']({sessionID: 'builder_1', tool: 'bash', input: {command: 'ls'}});
     assert(reports.some(r => r.kind === 'task_guard_error' && r.code === 'STATE_UNAVAILABLE'));
     await stop();
     console.log('PASS: runtime-v2 + task-guard auto_session, delayed create, protected ledger, error separation, strict reject, state corruption');
+  } finally {
+    await stop?.();
+    rmSync(ws, {recursive: true, force: true});
+  }
+}
+
+// Default enforce lightweight core (strictOrchestration=false by default):
+// Never locks out Chief shell/docs edits, never escalates single-shot SPLIT_REQUIRED into permanent pause,
+// never blocks subagent dispatch even if legacy task-guard.json / dispatch-state.json exist on disk.
+{
+  const ws = mkdtempSync(join(tmpdir(), 'tt-v2-light-'));
+  const localHooks = {};
+  const reports = [];
+  const localDomain = {hook: async (n, f) => { localHooks[n] = f; return {dispose: async () => {}}; }};
+  const localCtx = {
+    app: {version: '2.5.0'},
+    location: {directory: ws},
+    tool: localDomain,
+    session: localDomain,
+    event: {async *subscribe() {}},
+  };
+  let stop;
+  try {
+    // Seed legacy dirty ledgers (owned tasks + 7 dangling DISPATCHED entries) to prove default enforce ignores them
+    stop = await setupRuntime(localCtx, {mode: 'enforce', taskMode: 'enforce', report: x => reports.push(x)});
+    const loaded = reports.find(r => r.kind === 'loaded');
+    assert.equal(loaded?.strictOrchestration, false);
+    assert.equal(loaded?.recoveryExecutor, false);
+    const rtDir = join(ws, '.thinktank/runtime-v2');
+    writeFileSync(join(rtDir, 'task-guard.json'), JSON.stringify({
+      version: 2,
+      tasks: {legacy: {task_id: 'legacy', owner_role: 'builder', delegated_by: 'chief_1', rejections: 99}},
+      sessions: {chief_1: {task_id: 'coord', agent: 'chief'}},
+    }), {mode: 0o600});
+    writeFileSync(join(rtDir, 'dispatch-state.json'), JSON.stringify({
+      version: 1,
+      dispatches: {d1: {dispatch_id: 'd1', parent_session_id: 'chief_1', agent: 'builder', state: 'DISPATCHED'}},
+    }), {mode: 0o600});
+
+    // 1. Chief shell commands with flags, pipes, &&, redirects all succeed without TASK_OWNER_REQUIRED
+    await localHooks['execute.before']({
+      sessionID: 'chief_1', agent: 'chief', tool: 'bash',
+      input: {command: 'ls -la /proj/work; echo ---; ls -la /proj/work/docs 2>/dev/null | head -40'},
+    });
+    await localHooks['execute.before']({
+      sessionID: 'chief_1', agent: 'chief', tool: 'bash',
+      input: {command: 'find /proj/work -maxdepth 3 -name "*.md" -newermt "-7 days" 2>/dev/null | head -40'},
+    });
+    await localHooks['execute.before']({
+      sessionID: 'chief_1', agent: 'chief', tool: 'bash',
+      input: {command: 'cd /proj/work && wc -l .thinktank/runtime-v2/events.jsonl && tail -c 6000 .thinktank/runtime-v2/events.jsonl'},
+    });
+
+    // 2. Chief editing docs/GOAL_M1.md and docs/M1_DISPATCH.md succeeds without TASK_OWNER_REQUIRED
+    await localHooks['execute.before']({
+      sessionID: 'chief_1', agent: 'chief', tool: 'edit',
+      input: {path: 'docs/GOAL_M1.md', oldString: 'a', newString: 'b'},
+    });
+    await localHooks['execute.before']({
+      sessionID: 'chief_1', agent: 'chief', tool: 'write',
+      input: {path: 'docs/M1_DISPATCH.md', content: '# Dispatch Plan\n'},
+    });
+
+    // 3. Three consecutive oversized calls each return stateless SPLIT_REQUIRED, and 4th normal write STILL succeeds!
+    for (let i = 0; i < 3; i++) {
+      await assert.rejects(
+        async () => localHooks['execute.before']({
+          sessionID: 'builder_x', agent: 'builder', tool: 'write',
+          input: {path: 'big.py', content: 'x'.repeat(40000)},
+        }),
+        /ThinkTank SPLIT_REQUIRED/,
+      );
+    }
+    await localHooks['execute.before']({
+      sessionID: 'builder_x', agent: 'builder', tool: 'write',
+      input: {path: 'small.py', content: 'print("still unlocked!")\n'},
+    });
+
+    // 4. Consecutive subagent dispatches without callID succeed without DISPATCH_IDENTITY_UNAVAILABLE or DUPLICATE_DISPATCH_BLOCKED
+    await localHooks['execute.before']({sessionID: 'chief_1', agent: 'chief', tool: 'subagent', input: {agent: 'builder'}});
+    await localHooks['execute.before']({sessionID: 'chief_1', agent: 'chief', tool: 'subagent', input: {agent: 'builder'}});
+    await localHooks['execute.before']({sessionID: 'chief_1', agent: 'chief', tool: 'subagent', input: {agent: 'verifier'}});
+    assert(reports.some(r => r.kind === 'dispatch_intent' && r.mode === 'audit_only'));
+    console.log('PASS: default lightweight enforce (Chief shell/docs unlocked, stateless SPLIT_REQUIRED, non-blocking dispatch)');
   } finally {
     await stop?.();
     rmSync(ws, {recursive: true, force: true});

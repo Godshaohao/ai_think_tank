@@ -18,7 +18,7 @@ const ctx = {
 };
 let cleanup;
 try {
-  cleanup = await setupRuntime(ctx, {mode: 'enforce', taskMode: 'enforce', report: () => {}});
+  cleanup = await setupRuntime(ctx, {mode: 'enforce', taskMode: 'enforce', strictOrchestration: true, report: () => {}});
   const stateDir = join(root, '.thinktank', 'runtime-v2');
   const tasks = ledger(stateDir);
   const dispatches = dispatchLedger(stateDir);

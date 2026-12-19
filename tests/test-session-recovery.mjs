@@ -313,7 +313,7 @@ print(json.dumps(response))
   const started = new Promise(resolve => {succeeded = resolve;});
   const events = [];
   const cleanup = await setupRuntime(ctx, {
-    mode: 'enforce', taskMode: 'enforce', now: () => initial.started + 5,
+    mode: 'enforce', taskMode: 'enforce', strictOrchestration: true, now: () => initial.started + 5,
     report(event) {
       events.push(event);
       if (event.kind === 'recovery_evidence' && event.phase === 'STARTED') succeeded(event);

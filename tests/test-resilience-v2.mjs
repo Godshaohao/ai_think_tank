@@ -130,6 +130,7 @@ function readEvents(root) {
     stop = await setupRuntime(ctx, {
       mode: 'enforce',
       taskMode: 'enforce',
+      strictOrchestration: true,
       random: () => 0.5,
       report: info => runtimeEvents.push(info),
       recoveryAdapter: null,
@@ -230,7 +231,7 @@ function readEvents(root) {
   };
   let stop;
   try {
-    stop = await setupRuntime(ctx, {mode: 'enforce', taskMode: 'enforce', report: () => {}});
+    stop = await setupRuntime(ctx, {mode: 'enforce', taskMode: 'enforce', strictOrchestration: true, report: () => {}});
     const dir = join(ws, '.thinktank/runtime-v2');
     const dl = dispatchLedger(dir);
     const tg = taskGuardLedger(dir);
@@ -353,7 +354,7 @@ function readEvents(root) {
   };
   let stop;
   try {
-    stop = await setupRuntime(ctx, {mode: 'enforce', taskMode: 'enforce', report: () => {}});
+    stop = await setupRuntime(ctx, {mode: 'enforce', taskMode: 'enforce', strictOrchestration: true, report: () => {}});
     const dir = join(ws, '.thinktank/runtime-v2');
     const dl = dispatchLedger(dir);
     const tg = taskGuardLedger(dir);

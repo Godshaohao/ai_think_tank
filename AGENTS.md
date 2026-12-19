@@ -44,5 +44,5 @@
 此文件是协作指导而不是操作系统级安全策略。
 
 
-### 跨工具生成预算
-Task Guard 默认 `unbound_policy: "auto_session"`（普通交互会话自动登记独立任务，不因未绑定拦短命令；严格任务按需启用 `reject` 并在派发前预绑定）。区分 Goal ID、Task ID、Session ID 与 Plan Version：父子共享 Goal，独立 Builder/Verifier 各自独立 Task ID。保留参数预算、不设累计写盘配额；跨工具拒绝依次为 `SPLIT_REQUIRED` → `REVIEW_REQUIRED` → `REPLAN_REQUIRED`，暂停写入但不阻断 Chief、独立 Verifier、其他 Builder 或只读诊断，且与 `UNBOUND`、`STATE_UNAVAILABLE`、`PROVIDER_TRANSPORT_ERROR` 严格分离。无关成功、换工具、重启或同任务换 Session 不清零；模型不得自改状态文件，恢复须经可信 `admin.mjs approve`。详见 `docs/TASK_GUARD.md`。
+### 跨工具生成预算与轻量护栏核
+默认 `THINKTANK_RUNTIME_MODE=enforce` 采用**零死锁轻量护栏核**：仅执行 4 次瞬时退避重试、单次参数超预算提示拆分（`SPLIT_REQUIRED`，不累计锁死会话）、超长输出截断落盘与脱敏 `events.jsonl` 观测；角色权限依赖 OpenCode 原生 `permissions`，并行写入优先使用 `git worktree`，验收依赖 `goal_loop_v2 verify`。跨会话持久锁（Task Guard 累计 `REPLAN_REQUIRED`、`ownership.mjs` 所有权拦截、7 态派发阻断与自动恢复桥）默认全部关闭，仅在显式设置 `THINKTANK_STRICT_ORCHESTRATION=1` 实验模式下启用。详见 `docs/RUNTIME_V2_INTEGRATION.md` 与 `docs/TASK_GUARD.md`。

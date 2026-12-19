@@ -1,5 +1,7 @@
 # Runtime V2 Task Guard（任务级生成预算与绑定契约）
 
+> **默认状态说明（Step 1 精简落地）**：默认 `THINKTANK_RUNTIME_MODE=enforce` 下，插件仅执行无状态单次参数预算检查（超限单次返回 `SPLIT_REQUIRED`，不累计锁死会话、不启用 `ownership.mjs` 跨会话所有权拦截）。本文档描述的跨会话持久化账本（`task-guard.json` / `ownership.mjs`）现仅在显式设置 **`THINKTANK_STRICT_ORCHESTRATION=1`** 时启用。
+
 本模块内嵌于统一 V2 入口 `.opencode/plugins/thinktank-runtime/`（非独立插件，不新增 Agent/Skill），策略真值位于 `.opencode/plugins/thinktank-runtime/policy.json`。
 
 ## 一、任务绑定与四元身份模型

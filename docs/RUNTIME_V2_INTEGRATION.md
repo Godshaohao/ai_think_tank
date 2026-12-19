@@ -24,7 +24,13 @@ OpenCode 2.5.0 的 `subagent` 返回后台子会话 ID。Chief 记录回执后�
 
 `enforce` 达到单次运行的 64 MiB 证据配额或证据文件写入失败时，默认仍按各工具的 UTF-8 字节预算截断首尾，标注 `evidence_not_saved: quota_exceeded` 或 `write_failed`。完整证据只有成功写入才提供路径。`output_overflow_policy: "passthrough"` 明确选择在这两种失败时保留原始输出。`observe` 只报告超限，不修改输出。
 
-## Task Guard 绑定与错误隔离
+## 默认轻量护栏核 vs 实验性严格编排锁（`THINKTANK_STRICT_ORCHESTRATION`）
+
+遵循“插件只做无状态/单次软拦截与观测，不做跨会话持久锁”原则：
+- **默认模式（`THINKTANK_RUNTIME_MODE=enforce`，未设 `THINKTANK_STRICT_ORCHESTRATION=1`）**：仅启用 **4 项零死锁核心能力**——① 瞬时网络 4 次退避重试（`retry.mjs`）；② 单次参数超预算拒绝并提示拆分（`generation.mjs`，纯单次 `SPLIT_REQUIRED`，不累计停写）；③ 超长纯文本工具输出截断预览与原文落盘；④ Context 观测与脱敏 `events.jsonl` 审计留痕（含 `dispatch_intent` 仅审计不阻断）。角色权限交由 OpenCode 原生 `permissions`（Chief 已原生放行常用只读 `shell` 命令），并行写隔离建议采用 `git worktree`，完成判定交由外部 `goal_loop_v2 verify`。
+- **实验性严格编排锁（需显式设 `THINKTANK_STRICT_ORCHESTRATION=1`）**：仅在专项实验或受控自动循环联调时开启 `ownership.mjs` 所有权拦截、`task-guard.json` 跨工具累计停写、`dispatch-state.json` 派发互斥与 `recovery-executor.mjs` 外部桥。
+
+## Task Guard 绑定与错误隔离（需 `THINKTANK_STRICT_ORCHESTRATION=1`）
 
 Task Guard 默认 `task_guard.unbound_policy: "auto_session"`，新会话首次调用受管工具自动登记独立会话任务，不因未预绑定而拦截正常短命令；严格任务按需启用 `reject` 并在派发前经 `admin.mjs` 或 `opencode_adapter.py`（`"task_guard_strict": true`）预绑定。六类错误 `UNBOUND`、`SPLIT_REQUIRED`、`REVIEW_REQUIRED`、`REPLAN_REQUIRED`、`STATE_UNAVAILABLE` 与 `PROVIDER_TRANSPORT_ERROR` 严格分离；`REPLAN_REQUIRED` 仅暂停该任务写入，不阻断只读诊断、Chief 或其他独立 Builder/Verifier。详见 `docs/TASK_GUARD.md`。
 

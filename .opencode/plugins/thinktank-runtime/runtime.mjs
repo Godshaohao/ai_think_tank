@@ -52,6 +52,7 @@ export async function setupRuntime(ctx,{
  mode=process.env.THINKTANK_RUNTIME_MODE??'disabled',
  taskMode=process.env.THINKTANK_TASK_GUARD_MODE??'disabled',
  unboundPolicy=process.env.THINKTANK_TASK_UNBOUND_POLICY,
+ strictOrchestration=/^(?:1|true)$/i.test(String(process.env.THINKTANK_STRICT_ORCHESTRATION??'')),
  report=x=>console.error('[thinktank-v2]',JSON.stringify(x)),
  config=base, quota=64*1024*1024, writeEvidence=writeFileSync,
  persistEvents=true, random=Math.random, now=Date.now,
@@ -60,6 +61,7 @@ export async function setupRuntime(ctx,{
 }={}){
  if(mode==='disabled')return;
  if(!['observe','enforce'].includes(mode))throw Error('invalid runtime mode');
+ const strict=Boolean(strictOrchestration);
  const hostVersion=ctx.app?.version;
  const supported=hostVersion?.startsWith('2.5.')||
   (hostVersion==='2.6.4'&&(mode==='observe'||verifiedHostVersion===hostVersion));
@@ -69,15 +71,17 @@ export async function setupRuntime(ctx,{
  if(!Number.isSafeInteger(quota)||quota<0)throw Error('invalid evidence quota');
  const gp=generationPolicy(config.generation),cp=contextPolicy(config.context),rp=normalizeRetryPolicy(config.retry);
  if(!['disabled','observe','enforce'].includes(taskMode))throw Error('invalid task guard mode');
- if(taskMode==='enforce'&&mode!=='enforce')throw Error('task enforcement requires runtime enforcement');
+ if(strict&&taskMode==='enforce'&&mode!=='enforce')throw Error('task enforcement requires runtime enforcement');
  const taskPolicy={...(config.task_guard??{}),...(unboundPolicy?{unbound_policy:unboundPolicy}:{})};
  const recoveryPolicy={...(config.recovery??{})};
  const workspaceRoot=realpathSync(ctx.location.directory);
- const dir=mode==='enforce'||taskMode!=='disabled'||persistEvents?privateDir(workspaceRoot):null;
- const ownership=dir?ledger(dir,taskPolicy):null;
- const tasks=taskMode==='disabled'?null:ownership;
- const dispatches=dir?dispatchLedger(dir):null;
- const recovery=mode==='enforce'&&ownership?createRecoveryExecutor({
+ const dir=mode==='enforce'||(strict&&taskMode!=='disabled')||persistEvents?privateDir(workspaceRoot):null;
+ // Default lightweight core: persistent cross-session locks (ownership, cumulative task-guard pause,
+ // dispatch blocking, and recovery-executor bridge) stay OFF unless THINKTANK_STRICT_ORCHESTRATION=1.
+ const ownership=strict&&dir?ledger(dir,taskPolicy):null;
+ const tasks=strict&&taskMode!=='disabled'?ownership:null;
+ const dispatches=strict&&dir?dispatchLedger(dir):null;
+ const recovery=strict&&mode==='enforce'&&ownership?createRecoveryExecutor({
   directory:dir,workspace:workspaceRoot,taskLedger:ownership,policy:recoveryPolicy,adapter:recoveryAdapter,now,
  }):null;
  const registrations=[],abort=new AbortController(),seen=new Set(),failures=new Map();
@@ -184,6 +188,14 @@ export async function setupRuntime(ctx,{
    if(t.blocked)throw Error(formatTaskError(t,r));
   }
   if(mode==='enforce'&&!r.allowed)throw Error(`ThinkTank SPLIT_REQUIRED ${JSON.stringify({code:'SPLIT_REQUIRED',tool:r.tool,actual_bytes:r.bytes,limit:r.limit})}: split operation by logical unit; do not repeat identical arguments.`);
+  }
+  if(!dispatches&&['subagent','task'].includes(e.tool)){
+   emit({
+    kind:'dispatch_intent',
+    session:e.sessionID??null,
+    agent:e.input?.agent??e.input?.subagent_type??e.input?.role??null,
+    mode:'audit_only',
+   });
   }
   if(dispatches&&['subagent','task'].includes(e.tool)){
    const parentSessionId=e.sessionID;
@@ -397,7 +409,8 @@ export async function setupRuntime(ctx,{
   finally{streamHealthy=false;}
  })();
  startupReconcile=enqueueRecovery('reconcile',{});
- emit({kind:'loaded',mode,taskMode,unboundPolicy:tasks?.policy.unbound_policy??'disabled',
+ emit({kind:'loaded',mode,taskMode:strict?taskMode:'disabled',strictOrchestration:strict,
+  unboundPolicy:tasks?.policy.unbound_policy??'disabled',
   maxRetries:rp.max_retries,version:ctx.app.version,recoveryExecutor:recovery?.available===true});
  return cleanup;
  }catch(e){await cleanup();throw e;}

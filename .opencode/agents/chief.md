@@ -6,6 +6,17 @@ permissions:
   - {action: subagent, resource: "*", effect: allow}
   - {action: edit, resource: "*", effect: ask}
   - {action: shell, resource: "*", effect: ask}
+  - {action: shell, resource: "ls *", effect: allow}
+  - {action: shell, resource: "find *", effect: allow}
+  - {action: shell, resource: "cat *", effect: allow}
+  - {action: shell, resource: "head *", effect: allow}
+  - {action: shell, resource: "tail *", effect: allow}
+  - {action: shell, resource: "wc *", effect: allow}
+  - {action: shell, resource: "grep *", effect: allow}
+  - {action: shell, resource: "pwd", effect: allow}
+  - {action: shell, resource: "git status *", effect: allow}
+  - {action: shell, resource: "git log *", effect: allow}
+  - {action: shell, resource: "git diff *", effect: allow}
 ---
 
 # Chief — AI Think Tank 主控 Agent
