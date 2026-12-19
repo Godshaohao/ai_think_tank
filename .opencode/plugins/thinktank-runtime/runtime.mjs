@@ -1,5 +1,5 @@
 import {readFileSync,mkdirSync,lstatSync,writeFileSync,realpathSync} from 'node:fs';
-import {join,resolve,relative,isAbsolute} from 'node:path';
+import {join,resolve,relative,isAbsolute,dirname,basename} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {assess,policy as generationPolicy} from './generation.mjs';
 import {classify,policy as contextPolicy,usage} from './context.mjs';
@@ -9,15 +9,38 @@ import {appendRuntimeEvent,dispatchLedger} from './dispatch.mjs';
 import {createRecoveryExecutor} from './recovery-executor.mjs';
 const base=JSON.parse(readFileSync(new URL('./policy.json',import.meta.url),'utf8'));
 const bytes=s=>Buffer.byteLength(s,'utf8');
+const MAX_SEEN_EVENTS=50000;
+function makeMarker(ref,saved){
+ return saved?`\n[omitted; evidence ${ref}]\n`:`\n[omitted; evidence_not_saved: ${ref}]\n`;
+}
 export function preview(s,limit,ref,{saved=true}={}){
- const b=Buffer.from(s), marker=saved
-  ? `\n[omitted; evidence ${ref}]\n`
-  : `\n[omitted; evidence_not_saved: ${ref}]\n`;
+ const b=Buffer.from(s);
+ // If full ref path is too long for limit, degrade gracefully to basename / short label so preview never crashes execute.after.
+ let marker=makeMarker(ref,saved);
+ if(Math.floor((limit-bytes(marker)-8)/2)<1){
+  const shortRef=saved?basename(String(ref)):String(ref).slice(0,32);
+  marker=makeMarker(shortRef,saved);
+  if(Math.floor((limit-bytes(marker)-8)/2)<1)marker=saved?'\n[omitted]\n':'\n[omitted; unsaved]\n';
+ }
  const n=Math.floor((limit-bytes(marker)-8)/2);
  if(n<1)throw Error('preview budget too small');
  return b.subarray(0,n).toString('utf8')+marker+b.subarray(-n).toString('utf8');
 }
 export function privateDir(root){let p=realpathSync(root);for(const part of ['.thinktank','runtime-v2']){p=join(p,part);try{mkdirSync(p,{mode:0o700})}catch(e){if(e.code!=='EEXIST')throw e;}const st=lstatSync(p);if(!st.isDirectory()||st.isSymbolicLink()||st.uid!==process.getuid()||(st.mode&0o077))throw Error('runtime directory must be private and owned');}return p;}
+function resolveRealPath(target){
+ // Resolve symlinks even when the leaf file does not exist yet by walking up to the nearest existing ancestor.
+ const tail=[];
+ let cur=target;
+ while(true){
+  try{return tail.length?join(realpathSync(cur),...tail.reverse()):realpathSync(cur);}catch(e){
+   if(e.code!=='ENOENT'&&e.code!=='ENOTDIR')return target;
+   const parent=dirname(cur);
+   if(parent===cur)return target;
+   tail.push(basename(cur));
+   cur=parent;
+  }
+ }
+}
 function targetsProtectedState(tool,input,root,dir){
  if(!dir||!['write','edit','apply_patch'].includes(tool))return false;
  const candidates=[];
@@ -25,11 +48,15 @@ function targetsProtectedState(tool,input,root,dir){
  if(tool==='apply_patch'&&typeof input?.patchText==='string'){
   for(const m of input.patchText.matchAll(/^\*\*\* (?:(?:Update|Add|Delete) File|Move to): (.+)$/gm))candidates.push(m[1].trim());
  }
+ const protectedPaths=[dir,resolveRealPath(join(root,'.thinktank','goal-runtime'))];
  for(const c of candidates){
-  const full=resolve(root,c);
-  for(const protectedPath of [dir,join(root,'.thinktank','goal-runtime')]){
-   const rel=relative(protectedPath,full);
-   if(rel===''||(!isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('../')))return true;
+  const lexical=resolve(root,c);
+  const real=resolveRealPath(lexical);
+  for(const checkPath of [lexical,real]){
+   for(const protectedPath of protectedPaths){
+    const rel=relative(protectedPath,checkPath);
+    if(rel===''||(!isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('../')))return true;
+   }
   }
  }
  return false;
@@ -69,6 +96,7 @@ export async function setupRuntime(ctx,{
  const overflowPolicy=config.output_overflow_policy??'truncate_without_evidence';
  if(!['truncate_without_evidence','passthrough'].includes(overflowPolicy))throw Error('invalid output overflow policy');
  if(!Number.isSafeInteger(quota)||quota<0)throw Error('invalid evidence quota');
+ for(const [t,lim] of Object.entries(config.output??{})){if(!Number.isSafeInteger(lim)||lim<128)throw Error('invalid output limit '+t);}
  const gp=generationPolicy(config.generation),cp=contextPolicy(config.context),rp=normalizeRetryPolicy(config.retry);
  if(!['disabled','observe','enforce'].includes(taskMode))throw Error('invalid task guard mode');
  if(strict&&taskMode==='enforce'&&mode!=='enforce')throw Error('task enforcement requires runtime enforcement');
@@ -271,49 +299,68 @@ export async function setupRuntime(ctx,{
   }
   if(e.status!=='completed'||!Object.hasOwn(config.output,e.tool))return;
   const limit=config.output[e.tool], c=e.result?.content;
-  const texts=typeof c==='string'?[c]:Array.isArray(c)
-   &&c.every(x=>x?.type==='text'&&typeof x.text==='string')?c.map(x=>x.text):null;
+  const isPureTextArr=Array.isArray(c)&&c.every(x=>x?.type==='text'&&typeof x.text==='string');
+  const hasAnyTextArr=Array.isArray(c)&&c.some(x=>x?.type==='text'&&typeof x.text==='string');
+  const texts=typeof c==='string'?[c]:(isPureTextArr||hasAnyTextArr)
+   ?c.filter(x=>x?.type==='text'&&typeof x.text==='string').map(x=>x.text):null;
   if(!texts){emit({kind:'output_unsupported',tool:e.tool});return;}
   const s=texts.join('\n'), size=bytes(s);
   if(size<=limit)return;
   emit({kind:'output_oversize',tool:e.tool,bytes:size,limit});
   if(mode!=='enforce')return;
-  const raw=JSON.stringify(c), rawSize=bytes(raw);
   let ref, missingEvidence;
-  if(stored+rawSize>quota){
+  // Short-circuit BEFORE JSON.stringify when quota is already exhausted or plain text alone exceeds remaining quota.
+  if(stored>=quota||stored+size>quota){
    missingEvidence='quota_exceeded';
    emit({kind:'quota_exceeded',tool:e.tool});
   }else{
-   ref=join(dir,randomUUID()+'.json');
-   try{
-    writeEvidence(ref,raw,{flag:'wx',mode:0o600});
-    stored+=rawSize;
-   }catch{
-    missingEvidence='write_failed';
-    emit({kind:'output_preservation_failed',tool:e.tool,reason:missingEvidence});
+   const raw=JSON.stringify(c), rawSize=bytes(raw);
+   if(stored+rawSize>quota){
+    missingEvidence='quota_exceeded';
+    emit({kind:'quota_exceeded',tool:e.tool});
+   }else{
+    ref=join(dir,randomUUID()+'.json');
+    try{
+     writeEvidence(ref,raw,{flag:'wx',mode:0o600});
+     stored+=rawSize;
+    }catch{
+     missingEvidence='write_failed';
+     emit({kind:'output_preservation_failed',tool:e.tool,reason:missingEvidence});
+    }
    }
   }
   if(missingEvidence&&overflowPolicy==='passthrough')return;
   const clipped=preview(s,limit,missingEvidence??ref,{saved:!missingEvidence});
   if(bytes(clipped)>limit)throw Error('preview exceeds limit');
-  e.result={...e.result,content:typeof c==='string'?clipped:[{type:'text',text:clipped}]};
+  if(typeof c==='string'){
+   e.result={...e.result,content:clipped};
+  }else if(isPureTextArr){
+   e.result={...e.result,content:[{type:'text',text:clipped}]};
+  }else{
+   // Mixed array (e.g. huge text + image): clip text blocks while preserving non-text blocks intact.
+   const nonText=c.filter(x=>!(x?.type==='text'&&typeof x.text==='string'));
+   e.result={...e.result,content:[{type:'text',text:clipped},...nonText]};
+  }
  });
  await hook(ctx.session,'context',e=>{emit({kind:'context_preflight',session:e.sessionID,agent:e.agent,serializedBytes:bytes(JSON.stringify([e.system,e.messages,e.tools])),unit:'bytes_not_tokens'});if(mode==='enforce'&&streamHealthy)e.system.push({type:'text',text:'Use bounded logical write units; delegate substantial implementation to Builder; read only relevant evidence. Do not repeat identical failed operations.'});});
  await hook(ctx.session,'compaction',e=>emit({kind:'compaction_request',session:e.sessionID}));
  await hook(ctx.session,'prompt',e=>emit({kind:'prompt_admission',session:e.sessionID}));
  await hook(ctx.session,'model.request',e=>{
-  const sid=e.sessionID??'unknown';
-  const count=(requestAttempts.get(sid)??0)+1;
-  requestAttempts.set(sid,count);
-  emit({kind:'model_request',session:sid,requestKind:e.kind,actualAttempts:count});
+  const sid=typeof e.sessionID==='string'&&e.sessionID?e.sessionID:null;
+  let count=null;
+  if(sid){
+   count=(requestAttempts.get(sid)??0)+1;
+   requestAttempts.set(sid,count);
+  }
+  emit({kind:'model_request',session:sid??'unknown',requestKind:e.kind,actualAttempts:count});
  });
  await hook(ctx.session,'retry',async e=>{
-  const sid=e.sessionID??'unknown';
-  const observed=requestAttempts.get(sid)??0;
+  const sid=typeof e.sessionID==='string'&&e.sessionID?e.sessionID:null;
+  const observed=sid?(requestAttempts.get(sid)??0):0;
   const r=decide(e,rp,{random,now,actualAttempts:observed||null});
   emit({
    kind:'retry',
-   session:sid,
+   session:sid??'unknown',
    attempt:e.attempt,
    actualAttempts:r.actualAttempts??observed,
    action:r.action,
@@ -326,9 +373,9 @@ export async function setupRuntime(ctx,{
   });
   if(mode==='enforce'&&r.decision)e.decision=r.decision;
   if(r.retryExhausted){
-   emit({kind:'session_recovery_triggered',session:sid,category:r.category,
+   emit({kind:'session_recovery_triggered',session:sid??'unknown',category:r.category,
     actualAttempts:r.actualAttempts??observed,mode});
-   if(mode==='enforce'){
+   if(mode==='enforce'&&sid){
     await enqueueRecovery('request',{
      session:sid,reason:r.reason,category:r.category,actualAttempts:r.actualAttempts??observed,
     });
@@ -337,7 +384,8 @@ export async function setupRuntime(ctx,{
    }
   }
  });
- const types=['session.step.ended','session.step.failed','session.execution.started','session.execution.succeeded','session.execution.failed','session.execution.interrupted','session.created','session.deleted','session.compaction.ended','session.compaction.failed','session.usage.updated'];
+ // Omit unconsumed high-frequency session.usage.updated to keep event stream lean.
+ const types=['session.step.ended','session.step.failed','session.execution.started','session.execution.succeeded','session.execution.failed','session.execution.interrupted','session.created','session.deleted','session.compaction.ended','session.compaction.failed'];
  const stream=ctx.event.subscribe({types,signal:abort.signal});
  void (async()=>{
   try{
@@ -345,7 +393,7 @@ export async function setupRuntime(ctx,{
     if(abort.signal.aborted)break;
     if(typeof e.id!=='string'||seen.has(e.id))continue;
     seen.add(e.id);
-    if(seen.size>100000){streamHealthy=false;emit({kind:'event_capacity_exceeded'});break;}
+    if(seen.size>MAX_SEEN_EVENTS){seen.delete(seen.values().next().value);}
     const d=e.data??{},session=d.sessionID??d.info?.id;
     if(typeof session!=='string'){emit({kind:'event_schema_unknown',type:e.type,keys:Object.keys(d)});continue;}
     emit({kind:'host_event',type:e.type,session,id:e.id});
@@ -370,6 +418,7 @@ export async function setupRuntime(ctx,{
     }
     if(e.type==='session.execution.failed'||e.type==='session.execution.interrupted'){
      terminalEvents.set(session,e.id);
+     requestAttempts.set(session,0);
      failedSessions.add(session);completedSessions.delete(session);
      // Backfill dispatch ledger when session fails and no automatic recovery is active
      if(!recovery?.available)syncDispatchLifecycle(session,'DISPATCH_FAILED',e.type);
@@ -384,6 +433,7 @@ export async function setupRuntime(ctx,{
     }
     if(e.type==='session.execution.succeeded'){
      terminalEvents.delete(session);
+     requestAttempts.set(session,0);
      completedSessions.add(session);failedSessions.delete(session);
      syncDispatchLifecycle(session,'COMPLETED',e.type);
      enqueueRecovery('reconcile',{session});
@@ -394,14 +444,19 @@ export async function setupRuntime(ctx,{
      failures.set(session,0);
      requestAttempts.set(session,0);
     }
-    if(e.type==='session.step.failed'&&d.error?.type==='provider.transport'){
-     const n=(failures.get(session)??0)+1;
-     failures.set(session,n);
-     emit({kind:'failure',code:'PROVIDER_TRANSPORT_ERROR',session,count:n,
-      action:n>=config.failure.stop_after?'STOP_REVIEW':n>=config.failure.review_after?'CHANGE_STRATEGY':'CHECK_STATE'});
+    if(e.type==='session.step.failed'){
+     // Always reset per-step attempt counter so a failed step never poisons the next turn into 0-retry exhaustion.
+     requestAttempts.set(session,0);
+     if(d.error?.type==='provider.transport'){
+      const n=(failures.get(session)??0)+1;
+      failures.set(session,n);
+      emit({kind:'failure',code:'PROVIDER_TRANSPORT_ERROR',session,count:n,
+       action:n>=config.failure.stop_after?'STOP_REVIEW':n>=config.failure.review_after?'CHANGE_STRATEGY':'CHECK_STATE'});
+     }
     }
     if(e.type==='session.deleted'){
      failures.delete(session);requestAttempts.delete(session);terminalEvents.delete(session);
+     completedSessions.delete(session);failedSessions.delete(session);
      syncDispatchLifecycle(session,'DISPATCH_FAILED',e.type);
     }
    }

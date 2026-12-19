@@ -7,9 +7,17 @@ export function policy(raw={}){
  for(const [k,v] of Object.entries(defaults)){const a=raw[k]??v;if(!Array.isArray(a)||a.length!==3||!a.every(n=>Number.isSafeInteger(n)&&n>0&&n<=1024)||!(a[0]<a[1]&&a[1]<a[2]))throw Error('invalid budget '+k);p[k]=a.map(n=>n*KiB);}return p;
 }
 const size=s=>typeof s==='string'?Buffer.byteLength(s,'utf8'):null;
+function safeSerializeBytes(args){
+ try{
+  const serialized=JSON.stringify(args??{});
+  return typeof serialized==='string'?Buffer.byteLength(serialized,'utf8'):0;
+ }catch{
+  return Buffer.byteLength(String(args),'utf8');
+ }
+}
 export function assess(tool,args,p=policy()){
  if(!Object.hasOwn(p,tool))return null;
- const bytes=Buffer.byteLength(JSON.stringify(args??{}),'utf8');
+ const bytes=safeSerializeBytes(args);
  const [observe,split,limit]=p[tool];
  const contentBytes=size(tool==='write'?args?.content:tool==='edit'?args?.newString:tool==='apply_patch'?args?.patchText:args?.command);
  return {tool,bytes,contentBytes,oldBytes:tool==='edit'?size(args?.oldString):null,observe,split,limit,allowed:bytes<=limit,action:bytes>limit?'BLOCK':bytes>=split?'SPLIT_RECOMMENDED':bytes>=observe?'OBSERVE':'CONTINUE'};

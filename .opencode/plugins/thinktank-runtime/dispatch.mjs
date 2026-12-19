@@ -36,30 +36,46 @@ const TRANSITIONS = Object.freeze({
   COMPLETED: new Set([]),
 });
 
-const SECRET_KEY_RE = /(?:^|[_-])(auth|authorization|secret|password|passwd|cookie|api[_-]?key|bearer|credential|private[_-]?key|access[_-]?token|refresh[_-]?token)(?:$|[_-])/i;
+const SECRET_KEY_RE = /^(?:token|secret|password|passwd|cookie|authorization|auth|bearer|credential|apikey|api_key|private_key)$|(?:^|[_-])(?:auth|authorization|secret|password|passwd|cookie|api[_-]?key|bearer|credential|private[_-]?key|access[_-]?token|refresh[_-]?token|token)(?:$|[_-])|[a-z](?:Secret|Token|ApiKey|Password|Passwd|PrivateKey|Credential|Auth)$/i;
+const SECRET_VALUE_RE = /\b(?:Bearer|Basic)\s+\S+|\b(?:ghp_|gho_|ghs_|github_pat_|sk-|AKIA|ASIA|AIza|xox[baprs]-)[A-Za-z0-9_-]{8,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\b|-----BEGIN [A-Z ]*PRIVATE KEY-----/i;
 const BODY_KEY_RE = /^(?:content|newString|oldString|patchText|command|stdout|stderr|messages|system|rawBody|sourceCode)$/i;
 
-export function sanitizeForEventLog(value, depth = 0) {
+function isSecretKey(k) {
+  if (k === 'tokens') return false; // numeric token usage counter {input, output, cache}
+  return SECRET_KEY_RE.test(k);
+}
+
+export function sanitizeForEventLog(value, depth = 0, state = {seen: new WeakSet(), nodes: 0}) {
   if (depth > 6) return '[TRUNCATED_DEPTH]';
+  if (state.nodes >= 2000) return '[TRUNCATED_NODES]';
+  state.nodes++;
   if (value === null || value === undefined) return value;
   if (typeof value === 'string') {
-    if (/^(?:Bearer|Basic|Token)\s+\S+/i.test(value) || /\b(?:gho_|ghp_|sk-|AKIA)[A-Za-z0-9_-]{8,}/.test(value)) {
+    if (SECRET_VALUE_RE.test(value)) {
       return '[REDACTED]';
     }
     return value.length > 512 ? value.slice(0, 512) + '…' : value;
   }
   if (typeof value !== 'object') return value;
+  if (state.seen.has(value)) return '[SHARED_OR_CIRCULAR]';
+  state.seen.add(value);
   if (Array.isArray(value)) {
-    return value.slice(0, 50).map(v => sanitizeForEventLog(v, depth + 1));
+    return value.slice(0, 50).map(v => sanitizeForEventLog(v, depth + 1, state));
   }
   const out = {};
+  let count = 0;
   for (const [k, v] of Object.entries(value)) {
-    if (SECRET_KEY_RE.test(k)) {
+    if (count >= 100) {
+      out._truncatedKeys = true;
+      break;
+    }
+    count++;
+    if (isSecretKey(k)) {
       out[k] = '[REDACTED]';
     } else if (BODY_KEY_RE.test(k)) {
       out[k] = typeof v === 'string' ? `[OMITTED:${Buffer.byteLength(v, 'utf8')}B]` : '[OMITTED]';
     } else {
-      out[k] = sanitizeForEventLog(v, depth + 1);
+      out[k] = sanitizeForEventLog(v, depth + 1, state);
     }
   }
   return out;

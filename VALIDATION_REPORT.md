@@ -1,5 +1,14 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2026-12-19 轻量护栏核算法形式化审计与 P0/P1 反例修复
+
+- 基于 `0be6166` 由 `math-algorithm` 对 4 项轻量核心（`retry.mjs` / `generation.mjs` / Output Guard / `context.mjs` + `runtime.mjs` / `dispatch.mjs` 脱敏）做形式化不变量检查与最小反例构造，并一次性修复全部 P0/P1 缺陷（不新增任何锁或状态机）：
+  - `retry.mjs`：支持数字字符串状态码；补齐 Anthropic `529 Overloaded` 与 Cloudflare `520–524`；将 `429` 提前至上下文文本正则之前（修复 TPM `token limit` 429 误杀）；策略/认证词边界收紧且明确 5xx 不被文本误杀；`hostDelay` 上界收敛至 300s；`503` 同样遵循 `Retry-After`；`Retry-After: 0` 回退指数退避；抖动结果严格 `<= max_delay_ms`。
+  - `runtime.mjs`：`session.step.failed` 与执行终态同步清零 `requestAttempts`、无 `sessionID` 不进全局桶（防后续轮次 0 重试即死）；`seen` 改为 50,000 条有界滑动窗口并移除未消费的 `session.usage.updated`；`session.deleted` 清理 `completedSessions`/`failedSessions`；`preview()` 长 `ref` 优雅降级不炸 `execute.after`；配额耗尽提前短路 `JSON.stringify`；混合图文输出裁剪超长文本同时保留非文本块；`targetsProtectedState` 逐级 `realpathSync` 拦截符号链接穿越。
+  - `context.mjs` / `generation.mjs` / `dispatch.mjs`：`Object.hasOwn(p.profiles, agent)` 防原型属性名崩事件流、`policy()` 单调性校验、`exclusive` 模式支持 `input=0`+`cache.read`；`assess()` 安全捕获不可序列化参数；`sanitizeForEventLog` 补齐驼峰密钥/行内 `Bearer`/JWT/`github_pat_`/`AIza`/`ASIA` 脱敏与 `WeakSet` 防 DAG 爆炸。
+- **离线验证（PASS）**：新增 `tests/test-core-invariants.mjs`（覆盖全部 P0/P1 反例 + 250 轮随机 UTF-8 Fuzz + `+8B` 紧上界验证），全量 `python3 -B tools/run_all_tests.py --with-graphviz` **28/28** 套件 PASS（0 FAIL），`SHA256SUMS.txt` 345/345 通过。
+- **仍需内网实测确认（`UNKNOWN`）**：真实 OpenCode 2.5.0 `retry` hook 的 `attempt` 起始值（`1` 或 `2`）与 `session.step.ended` 的 `tokens.input` 缓存口径（`inclusive` 或 `exclusive`）。
+
 ## 2026-12-19 Runtime V2 轻量护栏核精简（Step 1：默认关闭跨会话持久锁）
 
 - 基于 `d818f8a` 按批准的精简路线完成 Step 1 落地：

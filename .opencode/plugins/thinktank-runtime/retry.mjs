@@ -76,41 +76,57 @@ export function parseRetryAfterMs(error, nowMs = Date.now()) {
   return null;
 }
 
+const TRANSIENT_HTTP_STATUSES = new Set([408, 500, 502, 503, 504, 520, 521, 522, 523, 524, 529]);
+
+function parseStatus(error) {
+  const raw = error?.status ?? error?.statusCode ?? error?.data?.status ?? null;
+  if (raw === null || raw === undefined || raw === '') return null;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 100 && n <= 599 ? n : null;
+}
+
 export function classifyError(error) {
-  const status = error?.status ?? error?.statusCode ?? error?.data?.status ?? null;
+  const status = parseStatus(error);
   const type = String(error?.type ?? error?.name ?? '');
   const code = String(error?.code ?? error?.data?.code ?? '');
   const msg = String(error?.message ?? error?.data?.message ?? '');
   const combined = `${type} ${code} ${msg}`;
 
-  // 1. Policy rejections NEVER enter network retry
-  if (/POLICY_REJECTION|UNBOUND|SPLIT_REQUIRED|REVIEW_REQUIRED|REPLAN_REQUIRED|PROTECTED_STATE_WRITE|STATE_UNAVAILABLE|TASK_OWNER_[A-Z_]+|DISPATCH_(?:IDENTITY|OWNERSHIP)_[A-Z_]+|DUPLICATE_DISPATCH_BLOCKED/i.test(combined)) {
+  // 1. Policy rejections NEVER enter network retry (strict word boundaries prevent "unbounded" false matches)
+  if (/\b(?:POLICY_REJECTION|UNBOUND|SPLIT_REQUIRED|REVIEW_REQUIRED|REPLAN_REQUIRED|PROTECTED_STATE_WRITE|STATE_UNAVAILABLE|TASK_OWNER_[A-Z_]+|DISPATCH_(?:IDENTITY|OWNERSHIP)_[A-Z_]+|DUPLICATE_DISPATCH_BLOCKED)\b/i.test(combined)) {
     return {retryable: false, category: 'NON_RETRYABLE_POLICY', status};
   }
-  // 2. Auth / permission errors NEVER enter network retry
-  if (status === 401 || status === 403 || /unauthorized|forbidden|invalid[_ ]api[_ ]key|authentication|auth[_ ]failed|permission denied/i.test(combined)) {
+  // 2. Auth / permission errors NEVER enter network retry (explicit 401/403 or non-transient auth error text)
+  const isTransientHttp = status !== null && (status === 429 || TRANSIENT_HTTP_STATUSES.has(status));
+  if (
+    status === 401 || status === 403
+    || (!isTransientHttp && /\b(?:unauthorized|forbidden|invalid[_ ]api[_ ]key|authentication[_ ]failed|auth[_ ]failed|permission denied)\b/i.test(combined))
+  ) {
     return {retryable: false, category: 'NON_RETRYABLE_AUTH', status};
   }
-  // 3. Context / token length overflow NEVER enters network retry
-  if (status === 413 || /context[_ ]length|maximum context|context window|token limit|prompt is too long|too many tokens|input_too_long/i.test(combined)) {
-    return {retryable: false, category: 'NON_RETRYABLE_CONTEXT', status};
-  }
-  // 4. Rate limit (429) -> transient, honors Retry-After
+  // 3. Rate limit (429) -> transient, honors Retry-After (MUST precede context-length regex so TPM "token limit" 429s are never misclassified)
   if (status === 429) {
     return {retryable: true, category: 'TRANSIENT_RATE_LIMIT', status};
   }
-  // 5. Transient HTTP gateway/server errors
-  if ([408, 500, 502, 503, 504].includes(status)) {
+  // 4. Context / token length overflow NEVER enters network retry
+  if (
+    status === 413
+    || /\b(?:context[_ ]length|maximum context|context window|prompt is too long|input_too_long)\b|(?:exceeds?|exceeded|over|reached)\s+(?:the\s+)?(?:maximum\s+)?(?:context|token)\s+limit|\btoken limit\b|\btoo many tokens\b/i.test(combined)
+  ) {
+    return {retryable: false, category: 'NON_RETRYABLE_CONTEXT', status};
+  }
+  // 5. Transient HTTP gateway/server/overload errors (including Anthropic 529 & Cloudflare 520-524)
+  if (status !== null && TRANSIENT_HTTP_STATUSES.has(status)) {
     return {retryable: true, category: 'TRANSIENT_HTTP', status};
   }
   // 6. Client 4xx (other than 408/429) are non-retryable
-  if (typeof status === 'number' && status >= 400 && status < 500) {
+  if (status !== null && status >= 400 && status < 500) {
     return {retryable: false, category: 'NON_RETRYABLE_CLIENT', status};
   }
-  // 7. Transport/socket transient failures
+  // 7. Transport/socket/overload transient failures
   if (
-    /^(?:provider\.transport)$/i.test(type)
-    || /ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|EAI_AGAIN|ENOTFOUND|socket connection was closed|connection lost|premature close|fetch failed|gateway timeout|timeout/i.test(combined)
+    /^(?:provider\.transport|overloaded_error)$/i.test(type)
+    || /\b(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|EAI_AGAIN|ENOTFOUND|overloaded_error)\b|socket connection was closed|connection lost|premature close|fetch failed|gateway timeout|\btimeout\b/i.test(combined)
   ) {
     return {retryable: true, category: 'TRANSIENT_NETWORK', status};
   }
@@ -122,7 +138,7 @@ export function computeBackoffMs(retryIndex, policy, {random = Math.random} = {}
   const capped = Math.min(policy.max_delay_ms, exp);
   const spread = capped * policy.jitter_ratio;
   const r = Math.min(1, Math.max(0, Number(random())));
-  return Math.max(0, Math.round(capped - spread + 2 * spread * r));
+  return Math.min(policy.max_delay_ms, Math.max(0, Math.round(capped - spread + 2 * spread * r)));
 }
 
 export function decide(event, rawPolicy = DEFAULT_RETRY_POLICY, {random = Math.random, now = Date.now, actualAttempts = null} = {}) {
@@ -133,7 +149,10 @@ export function decide(event, rawPolicy = DEFAULT_RETRY_POLICY, {random = Math.r
     return {action: 'UNSUPPORTED', reason: 'invalid_retry_event', retryExhausted: false};
   }
   const cls = classifyError(error);
-  const hostDelay = Number.isFinite(decision.delay) && decision.delay >= 0 ? decision.delay : 0;
+  // Clamp hostDelay to MAX_RETRY_AFTER_MS so total backoff always has a finite mathematical upper bound.
+  const hostDelay = Number.isFinite(decision.delay) && decision.delay >= 0
+    ? Math.min(Math.round(decision.delay), MAX_RETRY_AFTER_MS)
+    : 0;
   // With attempt_base=2: attempt=2 is retry #1 (initial request was attempt=1).
   // With attempt_base=1: attempt=1 is retry #1 (0-indexed retry host convention).
   const retryIndex = attempt - base + 1;
@@ -188,11 +207,12 @@ export function decide(event, rawPolicy = DEFAULT_RETRY_POLICY, {random = Math.r
 
   let delay = computeBackoffMs(retryIndex, policy, {random});
   let retryAfterMs = null;
-  if (cls.category === 'TRANSIENT_RATE_LIMIT' && policy.respect_retry_after) {
+  if ((cls.category === 'TRANSIENT_RATE_LIMIT' || cls.status === 503) && policy.respect_retry_after) {
     retryAfterMs = parseRetryAfterMs(error, now());
-    if (retryAfterMs !== null) {
+    if (retryAfterMs !== null && retryAfterMs > 0) {
       delay = Math.max(hostDelay, retryAfterMs);
     } else {
+      // Retry-After: 0 (or clock skew) falls back to exponential backoff floor to prevent tight-loop hammering.
       delay = Math.max(delay, hostDelay);
     }
   } else {
@@ -201,7 +221,7 @@ export function decide(event, rawPolicy = DEFAULT_RETRY_POLICY, {random = Math.r
 
   return {
     action: 'BACKOFF',
-    reason: retryAfterMs !== null ? 'retry_after_honored' : 'exponential_backoff_jitter',
+    reason: retryAfterMs !== null && retryAfterMs > 0 ? 'retry_after_honored' : 'exponential_backoff_jitter',
     category: cls.category,
     retryIndex,
     maxRetries: policy.max_retries,
