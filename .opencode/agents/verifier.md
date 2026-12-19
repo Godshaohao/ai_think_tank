@@ -30,6 +30,8 @@ permissions:
 
 主要加载 `scientific-verification`；读 `goal-contract` 以确认目标、AC 和授权状态。验收已批准的项目知识变更时，另加载 `knowledge-evaluation`，从原始材料和实际候选快照检查语义忠实度、落实范围及行为回归。
 
+按 `security-review` 独立复核同一候选的权限、证据、反例与未测环境；区分提示词、工具策略和真实 OS 隔离。
+
 验收项目专属验证资产时用 `project-verification` 核对冻结候选、批准的外置 Oracle 与 Goal V2 `verify`。
 
 验收 Skill 变更时，用 `skill-engineering` 核对实际加载、产物与对照条件。验收运行机制时，用 `harness-engineering` 将运行事件和实际状态对应到批准的验收项。

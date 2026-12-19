@@ -1,5 +1,17 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## Wave 1 · 验证与安全
+
+基线 `a6c3a2831fbace887a66b9a58c833002628ebd9d`，14/14 原离线套件通过。阶段保留唯一 Goal V2 入口与原 Runtime，13 Agent、37 Skill，清单 326 条。Controller 枚举为 18 项，Adapter 为 6 项。补齐了原 Wiki 回归缺失的虚构夹具并注册 19 项测试。
+
+| 验收 | 结果与实际范围 |
+|---|---|
+| W1-01-A/B/C/D | PASS，`tests/test_skill_eval.py` 7/7。案例校验 6 条，合成同条件对照 1 对，识别触发与行为回归各 1 项；真实宿主样本为 0。 |
+| W1-02-A/B/C/D | PASS，`tests/test_project_verification.py` 6/6。两种合成项目实际调用 V2 verify，覆盖业务失败后复验、超时、受保护材料变化和人工待审。 |
+| W1-03-A/B/C | PASS（代码、合成回归与独立只读复核），同 UID 无法提供 OS 隔离，真实会话行为待核实。见 `.opencode/skills/security-review/examples/task-guard-review.md`。 |
+| W1-01-E / W1-02-E / W1-03-D / HOST-01–06 | BLOCKED / NOT_TESTED。缺授权真实 OpenCode 2.5.0 宿主、Provider 轨迹、独立账户和真实业务验收数据。 |
+| W1-GATE | 离线通过。逐项提交前 17/17、18/18、19/19（末项含 Graphviz）套件通过。架构浏览器检查 NOT_TESTED，需要 Playwright/Chromium。 |
+
 ## 2026-12-19 Goal Loop V2 全面迁移与 V1 退役
 
 - 基于 `1cb7a00` 彻底退役 Goal Loop V1：删除 `tools/goal_loop.py`（含 `--legacy-v1-loop` 与 V1 NDJSON 解析）及 `tools/test_goal_loop.py`，在 `tools/validate_package.py` 增加防回归断言禁止 V1 文件复活；不新增 Agent、Skill 或独立插件。

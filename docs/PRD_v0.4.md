@@ -27,7 +27,7 @@
 
 ### 本版交付状态
 
-软件包包含 13 个 Agent 和 35 个 Skill。离线回归与 CI 统一运行 `python3 -B tools/run_all_tests.py`，V2 插件从 `.opencode/plugins/thinktank-runtime/index.ts` 加载。
+软件包包含 13 个 Agent 和 37 个 Skill。项目专属验收、安全审查和 Skill 行为对照见 [验收计划](ACCEPTANCE_PLAN.md)。离线回归与 CI 统一运行 `python3 -B tools/run_all_tests.py`，V2 插件从 `.opencode/plugins/thinktank-runtime/index.ts` 加载。
 
 **已经提供：** 专家和 Skill 定义、专业案例、架构图源文件、Goal 模板、离线结构检查、可运行的轻量 Loop 原型与模拟测试。  
 **尚未证明：** 内网 OpenCode 实际加载、内网工具调用质量、后台多窗集成、真实业务案例的自动收敛、真实验收隔离。

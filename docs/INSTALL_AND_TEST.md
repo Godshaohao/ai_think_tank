@@ -14,6 +14,15 @@ python3 -B tools/run_all_tests.py
 - 架构浏览器检查另需 Playwright Python 与 Chromium，由操作者在批准的本地环境运行。基础 CI 不安装浏览器或 Graphviz。
 - 真实模型、OpenCode 2.5.0 宿主和 OS 权限隔离须在目标环境单独验证。
 
+项目含 13 个 Agent、37 个 Skill。Skill 评测先校验合成案例，再对已采集的观测记录评分。记录路径须由操作者授权。
+
+```bash
+python3 -B tools/skill_eval.py validate --cases tests/skill_eval/cases.json
+python3 -B tools/skill_eval.py evaluate --cases tests/skill_eval/cases.json --observations tests/skill_eval/synthetic-observations.jsonl
+```
+
+项目专属验证沿用本页 Goal V2 `verify`。安全审查方法见 [Security Review](../.opencode/skills/security-review/SKILL.md)，部署权限和真实宿主在授权环境单独核对。
+
 ## 2. 不覆盖你的现有模型配置
 
 在内网检查：

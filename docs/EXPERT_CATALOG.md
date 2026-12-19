@@ -41,6 +41,8 @@ Chief 每次调用专家必须传递：
 
 恢复、并行汇合及长文档续写按 `context-management` 执行。完整的 Library 分工示例见[任务走读](../examples/chief_library_walkthrough.md)。
 
+项目专属验收使用 `project-verification`，由架构师梳理入口、Builder 准备资产、Verifier 独立验收。工具、权限和部署的安全审查由架构师使用 `security-review`，再由 Verifier 复核。
+
 ## 同一任务的专业协作示例
 
 **示例 1：Library 最新/次新文件**。产品确认使用目标，数据专家区分 RAW 与正式 NL 来源；数学专家建模文件更新与不变量；信息架构专家定义最新/正式/有效的语义。哲学专家只在“最新”概念本身阻碍方案时独立进入；Builder 之后实施；Verifier 用跨交付黄金样例核验。

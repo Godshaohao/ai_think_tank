@@ -45,6 +45,8 @@ permissions:
 
 必要时加载 `engineering-delivery`。编写用于试验的测试可参考 `scientific-verification`；不把测试生成的期望当成正式验收的权威 Oracle。
 
+为项目准备已授权的验收资产时用 `project-verification`，交独立 Verifier 执行，批准版 Oracle 由有权负责人保管。
+
 按派发需要加载 `tool-design`、`performance-engineering` 或 `skill-engineering`。实施获准的接口、优化或规则变更，并交付可复现证据。
 
 ## 每轮执行协议

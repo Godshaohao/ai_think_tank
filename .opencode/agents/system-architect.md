@@ -48,6 +48,7 @@ permissions:
 - `information-architecture`：对象、关系、状态/时间语义不清；
 - `mathematical-modeling`：排序、正确性、优化或状态算法需证明；
 - `data-knowledge-engineering`：来源链、增量数据、版本/有效性归属不清；
+- `security-review`：主导工具、运行状态和部署权限的只读威胁建模，将证据与未测边界交 Verifier。
 - `project-verification`：需要为项目建立独立验收入口时，梳理真实接口、AC 与 Oracle 保护并交接 Builder 和 Verifier。
 - `scientific-verification`：需要把架构风险转化为实验或验收。
 

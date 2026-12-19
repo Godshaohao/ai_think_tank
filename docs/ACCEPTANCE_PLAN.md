@@ -37,3 +37,11 @@
 | W1-02-A/B | 使用合成项目与独立 Oracle 实际运行 Goal V2 `verify`，验证契约字段、业务失败、修正及复验。 |
 | W1-02-C/D | 库索引与文本转换分别检查业务语义、超时、验收文件变化与待人工裁决。运行 `tests/test_project_verification.py`。 |
 | W1-02-E | 在已授权真实项目由独立身份复核一条工作流，记录实际命令、资产权限、证据和结果。 |
+
+## Wave 1：安全审查与真实宿主
+
+| ID | 核验内容与证据 |
+|---|---|
+| W1-03-A/B | 对照 Task Guard、Goal V2 源码及现有 Runtime/Controller 合成用例，区分模型、工具和 OS。记录外部内容、账本、身份和真值边界。 |
+| W1-03-C | 独立复核同一版本的发现及反例。按 CONFIRMED、NEEDS_VALIDATION、REFUTED 记录证据范围。 |
+| W1-03-D / HOST-01–06 | 授权环境依序验证插件与事件加载、会话与任务隔离、独立权限与 Oracle、Provider 指标与重试、真实 Goal V2 循环和业务试点。准备环境与轨迹前保持 BLOCKED / NOT_TESTED。 |

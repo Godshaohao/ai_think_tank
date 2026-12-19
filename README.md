@@ -20,7 +20,8 @@
 - **5 个 UI 扩展 Skills**：`frontend-design`、`baseline-ui`、`ui-ux-pro-max`、`web-design-guidelines`、`playwright`。按任务用于视觉设计、实现、代码审查和浏览器验证。
 - **2 个协作 Skills**：`decision-analysis` 用于跨领域取舍和补证，`context-management` 用于依据 Goal 和任务记录恢复长任务。
 - **2 个项目记忆 Skills**：`project-memory-management` 用于开工、变更、纠错和任务关闭时的记忆检索、分类、路由与修正，`memory-consolidation` 用于去重、合并、退役、漂移检查和晋升候选；详见 `docs/MEMORY_ENGINEERING.md`。
-- **10 个按需工程与写作 Skills**，覆盖离线可视化、可维护架构模型、源码架构审查、Skill 工程、Agent 运行体系、技术调研、项目治理、工具设计、性能工程，以及工程文档与 HTML/UI 文案（`engineering-writing`）。全套共 35 个 Skills。
+- **10 个按需工程与写作 Skills**，覆盖离线可视化、可维护架构模型、源码架构审查、Skill 工程、Agent 运行体系、技术调研、项目治理、工具设计、性能工程，以及工程文档与 HTML/UI 文案（`engineering-writing`）。
+- **2 个审查与验收 Skills**：`project-verification` 构建项目专属独立验收，`security-review` 审查 Agent 信任边界。全套共 37 个 Skills。
 - **设计文档**：PRD、专家矩阵、测试计划、运行兼容与安全、安装说明。
 - **知识专家 v3 扩展**：新增口述采集、语义 Change Set 审查、独立行为验收及离线审查工具；集成说明与演示材料见 `docs/knowledge-expert-v3/`、`examples/knowledge_expert_v3/`。
 - **唯一 Goal V2 控制器**：`PYTHONPATH=tools python3 -B -m goal_loop_v2` 统一提供 `verify`（单次外部独立验收，不依赖模型/Adapter）、`run`、`status`、`resume`；旧版 V1 `tools/goal_loop.py` 已彻底退役，详见 `docs/GOAL_LOOP_V2.md`。
