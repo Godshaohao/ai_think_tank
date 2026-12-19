@@ -42,6 +42,7 @@ def offline_suites(with_graphviz=False):
     yield 'skill-eval-cases', [
         *PYTHON, 'tools/skill_eval.py', 'validate', '--cases', 'tests/skill_eval/cases.json']
     yield 'skill-eval', [*PYTHON, 'tests/test_skill_eval.py']
+    yield 'dispatch-prompt', [*PYTHON, 'tests/test_dispatch_prompt.py']
     yield 'project-verification', [*PYTHON, 'tests/test_project_verification.py']
     yield 'recovery-bridge', [*PYTHON, 'tests/test_recovery_bridge.py']
     yield 'codebase-index', [*PYTHON, 'tests/test_codebase_index.py']

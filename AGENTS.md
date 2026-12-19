@@ -1,6 +1,6 @@
 # AI Think Tank 项目协作协议
 
-本项目用于设计和验证通用专家能力。开始时先阅读 `docs/PRD_v0.4.md` 与 `docs/SKILL_MATRIX.md`；如果是试点工程，额外读取项目的真实材料和 `GOAL.md`。
+本项目用于设计和验证通用专家能力。先读与任务相关的项目材料。产品范围查 `docs/PRD_v0.4.md`，角色与方法查 `docs/SKILL_MATRIX.md`。试点工程核对实际项目和已确认的 `GOAL.md`。
 
 1. 以 Chief 作为主要用户接口，针对实际问题按需加载最少的 Skill / 调用子 Agent。
 2. 复杂设计时明确一个主导领域，其他专业只针对具体争议提供独立判断。
@@ -11,17 +11,16 @@
 7. 如发现需求或模型有误，返回 Think 请求确认，不用补丁掩盖。
 8. 避免无效冗长报告、重复专家和不必要抽象；核心以真实质量和完成结果衡量。
 
-## 运行规则（所有 Agent）
+## 协作与运行边界
 
-- 已授权的多文件实现、完整 HTML、长报告由 Chief 委派 Builder；简单修改可直接执行。已委托的工程任务由任务账本登记所有者。Builder 不可用时保留原所有权，进入 V2 恢复或报告 BLOCKED。Chief 只维护协调资料、只读诊断、拆分与重规划。接管须由可信操作者独立批准并限定路径，Chief 无权自批。
-- 多阶段任务开始前加载 context-management；实施者加载 engineering-delivery；运行机制变更加载 harness-engineering。重大路线冲突才调用 Decision Expert。
-- 工具输出先限字节再进入模型；完整证据留在授权目录。禁止无界回显 HTML、SVG、EDA 报告或日志。普通 Shell 预览 4096 字节，Read 8192 字节。显式 Guard 使用 --json 获取独立预算与重试动作；两者均须满足。插件启用与部署见 docs/RUNTIME_V2_INTEGRATION.md。
-- 以 .opencode/plugins/thinktank-runtime/policy.json 为唯一运行策略：Chief 64K 观察、100K 检查点、128K 压缩建议；Builder 100K/128K/160K；180K 风险复核。均非自动 Abort。无 token 观测时使用保守的阶段边界，不声称精确预算。
-- 瞬时网络故障（504/503/ECONNRESET/429）由 Runtime V2 Retry Hook 统一控权（最多 4 次额外重试、初始 5s 指数退避+抖动、429 遵循 Retry-After），认证/策略拒绝/上下文超限不进网络重试；严禁 SDK/宿主/Adapter/Goal Loop 各自重试相乘。委托断线后先查真实子会话状态（未创建才重派、已创建则跟踪该原子会话、不确定则暂停 `DISPATCH_UNKNOWN`），重试耗尽转入检查点 Session Recovery 并受累计耗时/Token/恢复次数与进展约束，不得无限重试。关键事件脱敏持久化至 `.thinktank/runtime-v2/events.jsonl`。
-- 任务状态与 Wiki 分离；只向主控返回结论、证据路径和未决项。运行控制未安装或不可用时明确降级。
-- 唯一 Goal 入口为 `PYTHONPATH=tools python3 -B -m goal_loop_v2`（`verify` / `run` / `status` / `resume`）；旧版 Goal Loop V1 已彻底退役，宿主不可用时明确 `BLOCKED`，绝不回退 V1。详见 `docs/GOAL_LOOP_V2.md`。
+- Chief 按 `.opencode/agents/chief.md` §5 选择协作方式。首轮委派正文以 `templates/EXPERT_TASK.md` 为准。专家只回传能影响决定的结论、证据定位、反例与未决项。任务进度沿用项目记录，正式 Wiki 单独审批。
+- 多阶段任务加载 `context-management`。获准的多文件实现、完整 HTML、长报告交 Builder，实施加载 `engineering-delivery`，运行机制变更加载 `harness-engineering`。简单改动可按授权直接处理。委托后 Chief 只协调、诊断和重规划。接管须可信操作者确认旧写入者停止并批准限定范围，禁止自批。
+- 同一工作区只保留一个写入者。并行写入先隔离工作区。回执未知先查证，不重复派发。运行时不可用时明确降级，依赖严格控制的任务保持阻塞。
+- Goal 明确获批后才启动。唯一入口为 `PYTHONPATH=tools python3 -B -m goal_loop_v2`，支持 `verify`、`run`、`status`、`resume`。外部单次验收可独立运行。需宿主的操作若缺能力则报告 BLOCKED，不回退 V1。
 
 ## 大文件操作
+
+工具预览先按 policy.json 的字节预算裁剪，禁止无界回显源码、HTML、SVG、EDA 报告或日志。完整证据留在授权位置。显式 Guard 用 `--json` 核对预算和重试动作，两者均须满足。
 
 处理超过 100 行的文件时，先用搜索定位，再按需读取具体行段。只有任务确实需要时才读取全文。
 
@@ -43,6 +42,8 @@
 
 此文件是协作指导而不是操作系统级安全策略。
 
+## 运行时能力
 
-### 跨工具生成预算与轻量护栏核
-默认 `THINKTANK_RUNTIME_MODE=enforce` 采用**零死锁轻量护栏核**：仅执行 4 次瞬时退避重试、单次参数超预算提示拆分（`SPLIT_REQUIRED`，不累计锁死会话）、超长输出截断落盘与脱敏 `events.jsonl` 观测；角色权限依赖 OpenCode 原生 `permissions`，并行写入优先使用 `git worktree`，验收依赖 `goal_loop_v2 verify`。跨会话持久锁（Task Guard 累计 `REPLAN_REQUIRED`、`ownership.mjs` 所有权拦截、7 态派发阻断与自动恢复桥）默认全部关闭，仅在显式设置 `THINKTANK_STRICT_ORCHESTRATION=1` 实验模式下启用。详见 `docs/RUNTIME_V2_INTEGRATION.md` 与 `docs/TASK_GUARD.md`。
+以 `.opencode/plugins/thinktank-runtime/policy.json` 为预算和重试策略来源。入口为同目录 `index.ts`。核对实际加载回执和宿主权限。未配置 `THINKTANK_RUNTIME_MODE` 时插件默认关闭，`observe` 用于观测。轻量 `enforce` 提供单次生成限制、工具输出裁剪、观测和瞬时重试，不保证跨会话互斥、累计停写或自动恢复。只有已启用的 Runtime 重试机制负责瞬时故障。禁止叠加多层重试，耗尽后核对进展、检查点和累计预算，无进展或超限则停止。上下文阈值为软提示，未知用量标未知。
+
+跨会话控制需显式开启 `THINKTANK_STRICT_ORCHESTRATION=1`，另核对 Task Guard 模式、绑定与恢复桥可用性。按 `docs/RUNTIME_V2_INTEGRATION.md` 与 `docs/TASK_GUARD.md` 处理故障。正式验收真值、运行状态及角色权限由受信环境保护。

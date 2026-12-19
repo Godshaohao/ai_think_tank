@@ -1,5 +1,13 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2026-12-19 多 Agent 派发契约与轻量/严格模式口径对齐
+
+- 基于 `36544a6` 合入多 Agent 派发与提示词精简补丁（未修改 Runtime 代码、Agent 权限与 Goal 控制器，维持 13 Agent / 37 Skill）：
+  - `chief.md`（精简至 16,183 B）、`builder.md`、`context-management/SKILL.md`、`AGENTS.md`、`templates/DISPATCH.md` 统一对齐轻量护栏核与 `THINKTANK_STRICT_ORCHESTRATION=1` 严格编排两套运行口径，消除旧提示词与默认轻量模式冲突。
+  - `templates/EXPERT_TASK.md` 与 `docs/EXPERT_HANDOFF.md` 明确七字段首轮纯正文派发契约（`task_id` / `objective` / `question` / `context` / `constraints` / `deliverable` / `done_when`）及两份可直接派发样例。
+  - 新增 `tests/skill_eval/dispatch.json`、`tests/skill_eval/dispatch.md`、`tests/test_dispatch_prompt.py` 并接入 `tools/run_all_tests.py`，覆盖 `DIRECT` / `LEAD` / `INDEPENDENT` / `CONFLICT` / `UNKNOWN` / `BUILD` 六类派发评测案例与离线回归。
+- **离线验证（PASS）**：`python3 -B tools/run_all_tests.py --with-graphviz` **29/29** 套件 PASS（0 FAIL），`SHA256SUMS.txt` 348/348 通过，`git diff --check` 无告警；真实模型派发行为与成本对照仍需按 `tests/skill_eval/dispatch.md` 在内网宿主中采样（`NOT_TESTED`）。
+
 ## 2026-12-19 轻量护栏核算法形式化审计与 P0/P1 反例修复
 
 - 基于 `0be6166` 由 `math-algorithm` 对 4 项轻量核心（`retry.mjs` / `generation.mjs` / Output Guard / `context.mjs` + `runtime.mjs` / `dispatch.mjs` 脱敏）做形式化不变量检查与最小反例构造，并一次性修复全部 P0/P1 缺陷（不新增任何锁或状态机）：

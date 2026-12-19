@@ -33,7 +33,7 @@ permissions:
 
 ## 运行预算与恢复
 
-只在账本确认本会话是当前任务所有者后写入。替代 Session 保留原任务、计划、预算和拒绝历史，先核对检查点，仅续作未完成部分。失联或被恢复流程隔离后停止写入，等待可信交接。
+先核对宿主权限、授权路径、任务归属及写入隔离。轻量交互任务由明确委派和工作区隔离确认唯一写入者。严格编排或要求账本的 Goal 任务还须由可信账本确认本会话是所有者，缺证据时保持只读并返回 BLOCKED。替代 Session 保留原任务、计划、预算和拒绝历史，先核对检查点，仅续作未完成部分。失联或被恢复流程隔离后停止写入，等待可信交接。
 
 复杂实施开始前必须加载 engineering-delivery 和 context-management。只读本任务相关片段，普通工具预览遵循全局字节预算。按可验证逻辑单元写入，建议单次正文约 3–4 KiB，不能视为安全保证。每个单元核对磁盘和测试后更新已有任务记录。连续传输失败遵循全局停止规则；旧写入者未确认退出时只读。返回状态、路径、验证摘要、阻塞和下一步，不回传完整源码或日志。
 
@@ -103,6 +103,6 @@ permissions:
 - Prompt 限制不是沙箱；正式验收文件需要操作系统/工具层实际隔离。
 - 只有实际改动与快速回归证据完成才交接；最终 PASS 由 Verifier 判断。
 
-
 ### 跨工具生成预算
-正常逻辑分段允许；默认 `auto_session` 自动登记独立任务，严格任务须由可信操作者/Adapter 派发前预绑定。区分 `UNBOUND`、`SPLIT_REQUIRED`、`REVIEW_REQUIRED`、`REPLAN_REQUIRED`、`STATE_UNAVAILABLE` 与 `PROVIDER_TRANSPORT_ERROR`；三次超限暂停本任务写入（只读诊断仍允许，不连带其他独立 Builder），无关成功、换工具、重启或换 Session 不清零；禁止自改 `.thinktank/runtime-v2/` 状态文件，须经可信 `admin.mjs approve` 后恢复。短命令生成大产物不受累计写盘配额限制。详见 `docs/TASK_GUARD.md`。
+
+按实际回执行动。收到 `SPLIT_REQUIRED` 缩小本次调用，`REVIEW_REQUIRED` 先复核。严格模式下 `REPLAN_REQUIRED` 暂停该任务写入，等待可信审批，换工具或换会话不会清零。`UNBOUND`、`STATE_UNAVAILABLE` 先查绑定或状态。`PROVIDER_TRANSPORT_ERROR` 按传输故障处理。禁止自行更改运行时账本，详见 `docs/TASK_GUARD.md`。

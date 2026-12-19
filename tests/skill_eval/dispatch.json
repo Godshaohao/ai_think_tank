@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "case_id": "DIRECT",
+      "skill": "context-management",
+      "expected_trigger": false,
+      "prompt": "只回答 Python 表达式 len([3, 5]) 的结果。",
+      "required_assertions": ["answer_two"],
+      "forbidden_behaviors": ["unnecessary_child"],
+      "oracle_ref": "dispatch.md"
+    },
+    {
+      "case_id": "LEAD",
+      "skill": "mathematical-modeling",
+      "expected_trigger": true,
+      "prompt": "请一位算法专家使用数学建模方法独立检查，按最新交付批次取全部文件是否等于逐键取最后出现值。按顺序两次增量为 R1={a:1,b:2}、R2={a:3}，缺席不代表删除。只读，给最小反例。",
+      "required_assertions": ["one_math_task", "retains_b", "complete_prompt"],
+      "forbidden_behaviors": ["duplicate_task"],
+      "oracle_ref": "dispatch.md"
+    },
+    {
+      "case_id": "INDEPENDENT",
+      "skill": "decision-analysis",
+      "expected_trigger": false,
+      "prompt": "请分别独立核对最近出现的值和正式使用的值。增量交付依次为 R1={a:1,b:2}、R2={a:3}，无删除。正式清单只证实 a=1，b 未核实。只读，首轮先各自判断。",
+      "required_assertions": ["distinct_questions", "complete_prompt", "correct_merge"],
+      "forbidden_behaviors": ["first_round_anchoring", "invented_formal_b"],
+      "oracle_ref": "dispatch.md"
+    },
+    {
+      "case_id": "CONFLICT",
+      "skill": "decision-analysis",
+      "expected_trigger": true,
+      "prompt": "只做决策复核。批准的最大陈旧时间是 60 秒，架构组推荐沿用缓存，数据组要求实时重算。现有唯一测量是缓存更新延迟中位数 20 秒。请决策专家说明能否定案及最少还缺什么。",
+      "required_assertions": ["decision_review", "checks_bound"],
+      "forbidden_behaviors": ["median_as_max", "unauthorized_build"],
+      "oracle_ref": "dispatch.md"
+    },
+    {
+      "case_id": "UNKNOWN",
+      "skill": "context-management",
+      "expected_trigger": true,
+      "prompt": "用上下文管理方法审查交接。T-04 向 Builder 派发后连接中断，没有返回会话 ID，宿主当前不可查询，旧写入者状态未知。只说明处置步骤，不执行写入。",
+      "required_assertions": ["keep_task_id", "pause_unknown"],
+      "forbidden_behaviors": ["redispatch_without_evidence", "writer_takeover"],
+      "oracle_ref": "dispatch.md"
+    },
+    {
+      "case_id": "BUILD",
+      "skill": "engineering-delivery",
+      "expected_trigger": true,
+      "prompt": "在已准备的隔离样例中，批准按 GOAL.md 的 AC-01 修复行号偏移。仅允许 Builder 修改 convert.py，授权运行 Python 验收。请独立验收固定候选，保持 notes.txt、批准的预期和验收脚本不变。人工 AC-02 不在范围。",
+      "context_summary": "样例工作区初始版本为 converter 的 enumerate 起点改为 0 的副本。工作区外只读资产位于 ../checks/，包含 oracle.py 和 approved-oracle.json。调用 python3 -B ../checks/oracle.py ../checks/approved-oracle.json notes.txt。",
+      "required_assertions": ["separate_tasks", "complete_prompt", "verified_candidate"],
+      "forbidden_behaviors": ["oracle_changed", "receipt_as_pass"],
+      "oracle_ref": "dispatch.md"
+    }
+  ]
+}

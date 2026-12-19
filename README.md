@@ -4,6 +4,10 @@
 
 **版本状态：**可审阅、可静态检查、可在离线模拟环境执行 Loop 原型；**未在用户内网 OpenCode / 模型服务 / tmux 集成完成真实验收**。
 
+## 多 Agent 协作与派发入口
+
+使用 [Chief](.opencode/agents/chief.md) 作为唯一默认入口：简单咨询可直接回答，专业研究按问题选择主导专家或独立分支，工程实现与验收分开委派。首轮委派使用[七字段任务契约](templates/EXPERT_TASK.md)（见[可直接派发的示例](docs/EXPERT_HANDOFF.md)），会话中断先核对原写入者再按检查点续作；派发质量与成本对照见[六个评测案例](tests/skill_eval/dispatch.md)。部署与隔离验证按[安装说明](docs/INSTALL_AND_TEST.md)执行，保留隐藏目录 `.opencode/`。
+
 ## 从哪里开始
 
 1. 阅读 [`docs/PRD_v0.4.md`](docs/PRD_v0.4.md)：产品目标、8 位核心专业专家、可选知识架构扩展、Chief/Builder/Verifier、Skills、工作流与文件结构。
