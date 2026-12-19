@@ -56,5 +56,5 @@ PYTHONPATH=tools python3 -B -m goal_loop_v2 resume \
 
 ## 四、测试与未验收边界
 
-- 离线测试：`python3 -B tools/run_all_tests.py`（覆盖 `tests/test_controller.py` 17 项 V2/迁移自 V1 回归用例、`tests/test_v2_adapter.py` 6 项适配器用例与全部 Runtime V2 测试）。
+- 离线测试：`python3 -B tools/run_all_tests.py`（覆盖 `tests/test_controller.py` 18 项 V2/迁移自 V1 回归用例、`tests/test_v2_adapter.py` 6 项适配器用例与全部 Runtime V2 测试）。
 - **`NOT_TESTED / BLOCKED`（环境受限）**：当前离线/外网环境未安装真实内网 OpenCode 2.5.0 二进制，真实宿主插件加载、父子 Session API、后台完成事件、Usage/Cache 实测口径、Compaction/Abort/Recovery 宿主接口、同 UID 权限隔离及真实工程端到端 Goal Loop 均尚未实测，禁止将模拟测试冒充真实宿主验收。

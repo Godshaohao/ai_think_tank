@@ -8,7 +8,11 @@
 python3 -B tools/run_all_tests.py
 ```
 
-预期全部离线套件 PASS（包含 `validate_package.py` 13 agents / 35 skills、`chief-compat`、`test_controller.py`、`test_v2_adapter.py`、全部 Python/Node Runtime 测试及 `SHA256SUMS.txt` 校验）。实际模型行为、OpenCode 2.5.0 宿主 API 与权限隔离需要在目标内网环境验证。
+基础套件需要 Python 3.11+、Node 22，覆盖包结构、Goal V2、Runtime、Skill 评测回归、Wiki 脚本与 SHA 清单。可用 `--json` 查看逐套件退出码以及可选检查状态。
+
+- 已预装 Graphviz `dot` 时，用 `python3 -B tools/run_all_tests.py --with-graphviz` 额外检查架构模型与 HTML 生成。未选用时结果显示 `NOT_TESTED`。
+- 架构浏览器检查另需 Playwright Python 与 Chromium，由操作者在批准的本地环境运行。基础 CI 不安装浏览器或 Graphviz。
+- 真实模型、OpenCode 2.5.0 宿主和 OS 权限隔离须在目标环境单独验证。
 
 ## 2. 不覆盖你的现有模型配置
 

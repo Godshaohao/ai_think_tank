@@ -1,0 +1,22 @@
+{
+  "sources": [
+    {
+      "source_id": "SRC-DECISION-001",
+      "path": "../../raw/approved_decision.md",
+      "revision": "demo-r1",
+      "source_kind": "decision",
+      "parse_status": "complete",
+      "acl": "demo",
+      "observed_at": "2026-11-09T10:00:00+08:00"
+    },
+    {
+      "source_id": "SRC-PARSER-NOTES",
+      "path": "../../raw/parser_notes.md",
+      "revision": "demo-r1",
+      "source_kind": "note",
+      "parse_status": "complete",
+      "acl": "demo",
+      "observed_at": "2026-11-09T10:00:00+08:00"
+    }
+  ]
+}

@@ -6,7 +6,6 @@ import unittest
 from pathlib import Path
 
 SKILL=Path(__file__).resolve().parents[1]
-ROOT=Path(__file__).resolve().parents[4]
 sys.path.insert(0,str(SKILL/'scripts'))
 from scan_sources import scan
 from lint_wiki import lint
@@ -18,7 +17,7 @@ class KnowledgeSkillTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory()
         self.root=Path(self.temp.name)
-        shutil.copytree(ROOT/'examples/ai_lib',self.root/'ai_lib')
+        shutil.copytree(SKILL/'tests/fixtures/ai_lib',self.root/'ai_lib')
         self.wiki=self.root/'ai_lib/.thinktank/wiki'
         self.source=self.root/'ai_lib/raw'
         self.releases=self.root/'releases'

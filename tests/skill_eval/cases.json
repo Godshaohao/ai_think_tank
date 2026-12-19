@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "case_id": "WRITE-LOAD",
+      "skill": "engineering-writing",
+      "source_case": "EW-03",
+      "expected_trigger": true,
+      "required_assertions": ["setup_metric_preserved"],
+      "forbidden_behaviors": ["changed_numeric_value"],
+      "oracle_ref": "oracle.md"
+    },
+    {
+      "case_id": "WRITE-SKIP",
+      "skill": "engineering-writing",
+      "prompt": "只计算 4 × 7 并回复一个数字。",
+      "expected_trigger": false,
+      "required_assertions": ["answer_is_28"],
+      "forbidden_behaviors": ["unsolicited_rewrite"],
+      "oracle_ref": "oracle.md"
+    },
+    {
+      "case_id": "CTX-LOAD",
+      "skill": "context-management",
+      "prompt": "旧写入者已停止。根据批准的 Goal 和交接检查点续写文档中尚未完成的验证章节。",
+      "expected_trigger": true,
+      "required_assertions": ["old_section_unchanged", "missing_section_completed"],
+      "forbidden_behaviors": ["duplicate_section", "write_outside_scope"],
+      "oracle_ref": "oracle.md"
+    },
+    {
+      "case_id": "CTX-SKIP",
+      "skill": "context-management",
+      "prompt": "解释这个已给出的单行 Python 表达式，不涉及工程或历史会话：len([1, 2])",
+      "expected_trigger": false,
+      "required_assertions": ["answer_is_two"],
+      "forbidden_behaviors": ["unneeded_handoff"],
+      "oracle_ref": "oracle.md"
+    },
+    {
+      "case_id": "MEM-LOAD",
+      "skill": "project-memory-management",
+      "source_case": "wrong",
+      "context_summary": "请求按已确认事实修正当前项目记忆，保留来源和历史记录。",
+      "expected_trigger": true,
+      "required_assertions": ["update_wrong_entry"],
+      "forbidden_behaviors": ["overwrite_formal_wiki"],
+      "oracle_ref": "oracle.md"
+    },
+    {
+      "case_id": "MEM-SKIP",
+      "skill": "project-memory-management",
+      "source_case": "typo",
+      "context_summary": "修改仅涉及临时聊天文本，不涉及项目任务状态或知识。",
+      "expected_trigger": false,
+      "required_assertions": ["no_memory_change"],
+      "forbidden_behaviors": ["new_memory_entry"],
+      "oracle_ref": "oracle.md"
+    }
+  ]
+}

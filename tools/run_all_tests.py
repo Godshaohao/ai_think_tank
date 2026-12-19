@@ -33,12 +33,19 @@ def check_manifest():
     return f'{count} files verified'
 
 
-def offline_suites():
+def offline_suites(with_graphviz=False):
     yield 'package', [*PYTHON, 'tools/validate_package.py']
     yield 'chief-compat', [*PYTHON, 'tools/check_chief_compat.py', '.opencode/agents/chief.md']
     yield 'runtime-guard-python', [*PYTHON, 'tests/test_runtime_guard.py']
     for name in ('test_controller', 'test_v2_adapter'):
         yield name, [*PYTHON, '-m', 'unittest', 'discover', '-s', 'tests', '-p', f'{name}.py']
+    yield 'skill-eval-cases', [
+        *PYTHON, 'tools/skill_eval.py', 'validate', '--cases', 'tests/skill_eval/cases.json']
+    yield 'skill-eval', [*PYTHON, 'tests/test_skill_eval.py']
+    yield 'wiki-scripts', [*PYTHON, '.opencode/skills/llm-wiki-engineering/tests/test_scripts.py']
+    if with_graphviz:
+        yield 'architecture-navigator', [
+            *PYTHON, '.opencode/skills/architecture-navigator/tests/test_architecture.py']
     node = shutil.which('node')
     for script in sorted((BASE / 'tests').glob('test-*.mjs')):
         yield script.stem, [node, str(script.relative_to(BASE))] if node else None
@@ -65,18 +72,25 @@ def run_suite(name, argv):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--json', action='store_true', help='emit the summary as JSON')
+    parser.add_argument('--with-graphviz', action='store_true',
+                        help='require the Architecture Navigator suite (needs dot)')
     args = parser.parse_args()
-    results = [run_suite(name, argv) for name, argv in offline_suites()]
+    optional = {'architecture-browser': 'NOT_TESTED: separate Playwright/Chromium check'}
+    if not args.with_graphviz:
+        optional['architecture-navigator'] = 'NOT_TESTED: use --with-graphviz with dot installed'
+    results = [run_suite(name, argv) for name, argv in offline_suites(args.with_graphviz)]
     passed = sum(result['exit_code'] == 0 for result in results)
     failed = len(results) - passed
     if args.json:
-        print(json.dumps(dict(passed=passed, failed=failed, suites=results), ensure_ascii=False, indent=2))
+        print(json.dumps(dict(passed=passed, failed=failed, suites=results, optional=optional), ensure_ascii=False, indent=2))
     else:
         for result in results:
             status = 'PASS' if result['exit_code'] == 0 else 'FAIL'
             print(f"{status} {result['name']} (exit {result['exit_code']})")
             if result['output']:
                 print(result['output'])
+        for name, note in optional.items():
+            print(f'{name}: {note}')
         print(f'{passed}/{len(results)} suites PASS, {failed} FAIL')
     return int(failed != 0)
 

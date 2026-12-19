@@ -53,7 +53,7 @@
 | `visual-explainer` | 表达专家、信息设计师 | 离线 HTML 规格与证据定位，授权写入者生成文件 |
 | `architecture-navigator` | 系统架构师 | 可校验 JSON 模型、C4、流程和数据血缘视图，授权写入者重建离线 HTML |
 | `codebase-architecture-review` | 系统架构师 | 真实运行入口、依赖路径、重构选择与保留行为 |
-| `skill-engineering` | Chief、Builder、Verifier | 触发对照、行为证据与回退版本 |
+| `skill-engineering` | Chief、Builder、Verifier | 固定案例的实际触发、独立行为断言、同条件质量与成本对照 |
 | `harness-engineering` | 系统架构师、Chief、Verifier | 状态所有者、失败轨迹及真实验收结果 |
 | `technical-research` | 主导专家 | 版本化来源、候选比较与待核验项 |
 | `project-steward` | Chief、产品专家 | 项目阶段、任务依赖、风险与决定 |

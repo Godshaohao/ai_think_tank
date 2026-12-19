@@ -1,0 +1,47 @@
+{
+  "claims": [
+    {
+      "id": "CLM-CHECK-POLICY",
+      "page_id": "PAGE-LIB-CHECK",
+      "kind": "decision",
+      "statement": "最新有效 LEF 与最新有效 Liberty 对应组合执行接口检查是演示中的设计要求",
+      "epistemic_status": "confirmed",
+      "lifecycle": "current",
+      "implementation_status": "accepted",
+      "scope": {
+        "project": "ai_lib_demo",
+        "view": "lef_liberty"
+      },
+      "observed_at": "2026-11-09T10:00:00+08:00",
+      "evidence": [
+        {
+          "source_id": "SRC-DECISION-001",
+          "locator": "#Conclusion",
+          "relation": "supports"
+        }
+      ],
+      "depends_on": []
+    },
+    {
+      "id": "CLM-RAW-FORMAL",
+      "page_id": "PAGE-RAW-FORMAL",
+      "kind": "concept",
+      "statement": "RAW 最新文件和 Formal NL 实际 link 文件不能直接等同",
+      "epistemic_status": "confirmed",
+      "lifecycle": "current",
+      "scope": {
+        "project": "ai_lib_demo",
+        "domain": "library"
+      },
+      "observed_at": "2026-11-09T10:00:00+08:00",
+      "evidence": [
+        {
+          "source_id": "SRC-PARSER-NOTES",
+          "locator": "#RAW 与 Formal",
+          "relation": "supports"
+        }
+      ],
+      "depends_on": []
+    }
+  ]
+}
