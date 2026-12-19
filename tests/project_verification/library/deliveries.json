@@ -1,0 +1,6 @@
+[
+  {"delivery": 1, "corner": "slow", "view": "lib", "raw": "raw/v1/lib_slow", "formal": true},
+  {"delivery": 1, "corner": "slow", "view": "lef", "raw": "raw/v1/lef_slow", "formal": true},
+  {"delivery": 2, "corner": "slow", "view": "lef", "raw": "raw/v2/lef_slow", "formal": false},
+  {"delivery": 2, "corner": "fast", "view": "lib", "raw": "raw/v2/lib_fast", "formal": false}
+]

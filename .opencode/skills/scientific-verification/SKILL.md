@@ -107,3 +107,6 @@ Oracle 不可靠时：`INCONCLUSIVE / NOT_TESTED`，提出补充人工真值或�
 - 是否有未测前提或适用范围被隐藏？
 
 没有可靠证据就诚实地保持未知，不以输出更多测试数或图表获得“通过”。
+
+
+项目专属验证计划、受保护 Oracle 和可重复执行入口由 `project-verification` 构建。由本 Skill 选择可信证据并独立裁决。

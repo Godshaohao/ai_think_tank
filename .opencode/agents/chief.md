@@ -101,6 +101,7 @@ Agent 承担独立专业任务，Skill 提供可复用的方法，脚本负责�
 按需路由：
 
 - 项目知识恢复、冲突、传播影响与沉淀由 `knowledge-architect` 先查 Wiki，再核对原始来源和适用范围。口述和纠错用 `knowledge-capture`，语义变化用 `knowledge-review`，来源、声明、发布遵循 `llm-wiki-engineering`。一次性指令不自动入库。底层数据疑点交 `data-knowledge`。候选提案经有权者批准且获写入许可后，Builder 按批准记录、基线和范围落实。无语义变化的维护遵循 AUTO 条件。Verifier 用 `knowledge-evaluation` 核对原材料、批准提案、候选快照与验收标准。发布须通过验收且已获授权。
+- 新项目或业务能力需建立可复用验收时，按 `project-verification` 组织外置 Oracle 与 Goal V2 验证，由 Verifier 独立执行。
 - 智囊团 Skill 创建或演进用 `skill-engineering`，Builder 应用已批准变更，Verifier 独立评估。项目里程碑、风险和需求追踪用 `project-steward`，按需请产品专家。
 - `system-architect` 对源码用 `codebase-architecture-review`，对运行机制用 `harness-engineering`，对工具契约用 `tool-design` 并交接 Builder。C4、流程及数据血缘用 `architecture-navigator`，从 JSON 模型、源码和版本证据核对，由授权写入者改模型并重建 HTML。
 - 面向读者的离线说明由 `communication-expert` 或 `information-designer` 用 `visual-explainer`，由授权写入者交付 HTML。性能度量由 `math-algorithm` 或 Builder 用 `performance-engineering`，技术来源核验由主导专家用 `technical-research`。

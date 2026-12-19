@@ -30,7 +30,7 @@ SKILLS = ['product-requirements', 'goal-contract', 'system-architecture',
           'skill-engineering', 'harness-engineering', 'technical-research',
           'project-steward', 'tool-design', 'performance-engineering',
           'architecture-navigator', 'project-memory-management',
-          'memory-consolidation', 'engineering-writing']
+          'memory-consolidation', 'engineering-writing', 'project-verification']
 
 
 def check_skill_yaml_subset(block, path):

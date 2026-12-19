@@ -1,0 +1,25 @@
+[
+  {
+    "id": "latest-delivery-misses-requested-view",
+    "argv": ["index.py", "--corner", "slow", "--view", "lib"],
+    "exit": 0,
+    "data": {"RAW": "raw/v1/lib_slow", "FORMAL": "raw/v1/lib_slow", "EFFECTIVE": "raw/v1/lib_slow"}
+  },
+  {
+    "id": "latest-raw-is-not-yet-formal",
+    "argv": ["index.py", "--corner", "slow", "--view", "lef"],
+    "exit": 0,
+    "data": {"RAW": "raw/v2/lef_slow", "FORMAL": "raw/v1/lef_slow", "EFFECTIVE": "raw/v1/lef_slow"}
+  },
+  {
+    "id": "no-formal-reference",
+    "argv": ["index.py", "--corner", "fast", "--view", "lib"],
+    "exit": 0,
+    "data": {"RAW": "raw/v2/lib_fast", "FORMAL": null, "EFFECTIVE": "raw/v2/lib_fast"}
+  },
+  {
+    "id": "no-matching-view",
+    "argv": ["index.py", "--corner", "fast", "--view", "lef"],
+    "exit": 3
+  }
+]

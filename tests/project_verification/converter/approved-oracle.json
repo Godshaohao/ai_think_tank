@@ -1,0 +1,8 @@
+[
+  {
+    "id": "conversion-preserves-line-identity",
+    "argv": ["convert.py"],
+    "exit": 0,
+    "data": [{"line": 1, "text": "alpha"}, {"line": 2, "text": ""}, {"line": 3, "text": "测试"}]
+  }
+]

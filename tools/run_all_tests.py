@@ -42,6 +42,7 @@ def offline_suites(with_graphviz=False):
     yield 'skill-eval-cases', [
         *PYTHON, 'tools/skill_eval.py', 'validate', '--cases', 'tests/skill_eval/cases.json']
     yield 'skill-eval', [*PYTHON, 'tests/test_skill_eval.py']
+    yield 'project-verification', [*PYTHON, 'tests/test_project_verification.py']
     yield 'wiki-scripts', [*PYTHON, '.opencode/skills/llm-wiki-engineering/tests/test_scripts.py']
     if with_graphviz:
         yield 'architecture-navigator', [
