@@ -36,7 +36,11 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(fields(template), FIELDS)
         chief = read(".opencode/agents/chief.md").split("### 5.2")[1].split("### 5.3")[0]
         self.assertIn("templates/EXPERT_TASK.md", chief)
-        self.assertEqual(re.findall(r"`([a-z_]+)`", chief), FIELDS)
+        self.assertIn("已有批准规格", chief)
+        self.assertIn("直接引用原文件", chief)
+        self.assertIn("七字段是可选", chief)
+        self.assertIn("无固定 Prompt 长度", chief)
+        self.assertNotIn("使用 `templates/EXPERT_TASK.md` 的七项正文", chief)
 
     def test_handoff_examples(self):
         examples = re.findall(r"### 发给 ([\w-]+)\s+```text\n(.*?)```",

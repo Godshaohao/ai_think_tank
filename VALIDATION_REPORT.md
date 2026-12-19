@@ -1,5 +1,13 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2026-12-19 Reference Dispatch 规则迁移（复用已有规格，不重复七字段）
+
+- 基于 `14069a3` 应用 `thinktank-reference-dispatch` 补丁并核对对齐全仓其余引用（不修改 Runtime、Goal Loop、Agent 权限、预算或重试逻辑，维持 13 Agent / 37 Skill）：
+  - `.opencode/agents/chief.md`（§5.2/§5.3）、`builder.md`、`verifier.md`、`AGENTS.md`、`templates/EXPERT_TASK.md`、`docs/EXPERT_HANDOFF.md`：明确已有批准规格、任务清单或验收合同时直接引用原文件及必要章节、仅补缺失信息，无需重复七字段、无需新建任务文件、无固定 Prompt 长度；`EXPERT_TASK.md` 降级为新任务可选完整性清单；续作复用原规格引用与执行参数，派发失败不得自行接管。
+  - 同步对齐 `README.md`、`.opencode/skills/context-management/SKILL.md` 及 `tests/skill_eval/dispatch.md`（`complete_prompt` 改按有效任务语义而非七字段数量验收），并更新 `tests/test_dispatch_prompt.py`。
+- **离线验证（PASS）**：`python3 -B tests/test_dispatch_prompt.py` 5/5 PASS，`python3 -B tools/run_all_tests.py --with-graphviz` **29/29** 套件 PASS（0 FAIL），`sha256sum -c SHA256SUMS.txt` 348/348 通过，`git diff --check` 无告警。
+- **仍为 `NOT_TESTED`**：真实 OpenCode 2.5.0 原生 `subagent` 直接引用规格派发对照（成功率/耗时/输入输出/60s 超时归因）及第二阶段确定性宿主派发适配器。
+
 ## 2026-12-19 轻量模式忽略遗留账本说明与内网 OpenCode 2.5.0 现场观测记录
 
 - 基于 `e760364` 补充轻量模式防自锁口径并记录内网真实 OpenCode 2.5.0 观测事实（不改 Runtime 代码、不改 Agent 权限与 Goal 控制器，维持 13 Agent / 37 Skill）：
@@ -253,3 +261,7 @@ Local synthetic hook tests and controller regression passed. Real OpenCode 2.5.0
 
 ## Task guard candidate
 Standalone synthetic tests PASS; actual V2 session identity, operator isolation, Goal Loop integration NOT_TESTED.
+
+## Reference dispatch migration
+
+Source rules and static tests updated; real host dispatch, timeout and deterministic adapter NOT_TESTED.

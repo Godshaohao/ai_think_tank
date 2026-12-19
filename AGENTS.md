@@ -13,7 +13,7 @@
 
 ## 协作与运行边界
 
-- Chief 按 `.opencode/agents/chief.md` §5 选择协作方式。首轮委派正文以 `templates/EXPERT_TASK.md` 为准。专家只回传能影响决定的结论、证据定位、反例与未决项。任务进度沿用项目记录，正式 Wiki 单独审批。
+- Chief 按 `.opencode/agents/chief.md` §5 选择协作方式。已有规格直接引用，仅补新增信息；无充分材料的新任务可参考 `templates/EXPERT_TASK.md`。专家只回传能影响决定的结论、证据定位、反例与未决项。任务进度沿用项目记录，正式 Wiki 单独审批。
 - 多阶段任务加载 `context-management`。获准的多文件实现、完整 HTML、长报告交 Builder，实施加载 `engineering-delivery`，运行机制变更加载 `harness-engineering`。简单改动可按授权直接处理。委托后 Chief 只协调、诊断和重规划。接管须可信操作者确认旧写入者停止并批准限定范围，禁止自批。
 - 同一工作区只保留一个写入者。并行写入先隔离工作区。回执未知先查证，不重复派发。运行时不可用时明确降级，依赖严格控制的任务保持阻塞。
 - Goal 明确获批后才启动。唯一入口为 `PYTHONPATH=tools python3 -B -m goal_loop_v2`，支持 `verify`、`run`、`status`、`resume`。外部单次验收可独立运行。需宿主的操作若缺能力则报告 BLOCKED，不回退 V1。
