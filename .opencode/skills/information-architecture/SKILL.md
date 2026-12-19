@@ -1,6 +1,6 @@
 ---
 name: information-architecture
-description: "需要梳理复杂系统的业务对象、身份、属性、关系方向/基数、事件/状态/变化、概念图谱及任务导航时加载；侧重信息意义与结构，不代替数据实现或视觉 UI。"
+description: "需要梳理复杂系统的业务对象、身份、属性、关系方向/基数、事件/状态/变化、领域术语消歧、概念图谱及任务导航时加载；侧重信息意义与结构，不代替数据实现或视觉 UI。"
 ---
 
 # Information Architecture — 对象、关系、状态与变化
@@ -60,6 +60,16 @@ description: "需要梳理复杂系统的业务对象、身份、属性、关系
 ### 6. 反例复核与最小化
 
 用至少一条正常路径和一条失败路径检查模型：同名跨 IP、同一 View 下多文件/多 Corner、角覆盖未知、Formal 滞后、时间无法全序、关系无来源。删除没有被任何用户问题使用、也不承担证据约束的节点与边。
+
+## 共享领域词汇与决定
+
+同一用词出现多种含义时，先用真实任务和反例确定范围、实体身份与时间语义。标出会改变用户结果或接口的差异。联合 `product-requirements` 核对用户目标和 AC，`data-knowledge-engineering` 对照身份与来源，`mathematical-modeling` 复核排序与反例。请项目 Owner 或已授权的领域负责人批准定义或语义变更。
+
+每个核心术语保留稳定 ID、名称和同义词、精确定义及反例、范围与有效时间、身份键和关系、来源、批准状态与决定引用。检查下游业务规则、接口、测试、界面和知识引用。同词不同义时显式限定范围。仅提问、讨论或设想保留为待确认事项。
+
+已有 Wiki 时，通过 `llm-wiki-engineering` 查找同一 Concept/Decision 的声明 ID 和已发布快照。共享表采用导航引用。定义变化走既有 Change Set，保留旧有效时间及稳定引用，由独立 `knowledge-evaluation` 复核后按批准流程发布。无 Wiki 时沿用现有权威定义位置；确有需要时，仅拟轻量导航或定义候选，取得 Owner 批准后再形成正式知识。
+
+详见 `references/domain-glossary.md`、`templates/DOMAIN_GLOSSARY.md` 与 `examples/domain-glossary-walkthrough.md`。
 
 ## 四、与其他专家的接口
 

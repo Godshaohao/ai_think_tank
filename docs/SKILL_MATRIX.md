@@ -31,7 +31,7 @@
 | `knowledge-capture` | 从口述/教学/纠错中保留原话、范围、例外与推断，映射到已有知识 ID | 把提问、临时安排或单个案例自动变成正式规则 |
 | `knowledge-review` | 统一 Change Set、来源覆盖、基线指纹、风险与目标审查；脚本只验证结构，不批准语义 | 把 JSON 提案当正式 Wiki，或把 Schema PASS 当业务正确 |
 | `knowledge-evaluation` | 来源/语义、静态结构、落实、行为回归四层独立验收 | 作者自评代替 Verifier，模拟样例冒充真实业务通过 |
-| `information-architecture` | 对象关系图谱、状态与事件、任务映射 | 信息模型仅是卡片导航 |
+| `information-architecture` | 对象关系图谱、状态与事件、任务映射、术语消歧及批准定义追踪 | 信息模型仅是卡片导航 |
 | `information-design` | Why/What/How、视觉编码、任务验证 | 页面漂亮但无法找关键结果 |
 | `information-communication` | 受众消息地图、误读测试 | 结论被不同受众误读 |
 | `philosophical-inquiry` | 从原始事实重构概念、因果、价值，类比必须可检验 | 只有哲学修辞，没有新假设 |
