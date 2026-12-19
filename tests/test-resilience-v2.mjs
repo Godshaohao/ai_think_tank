@@ -92,8 +92,8 @@ function readEvents(root) {
       assert.equal(d.retryExhausted, false);
     }
 
-    // 1f. Anti-multiplication: if SDK/host already fired 7 actual requests, even a reset attempt=2 MUST stop
-    for (let i = 0; i < 7; i++) {
+    // 1f. Anti-multiplication: if SDK/host already fired 5 actual requests (max_retries=4), even a reset attempt=2 MUST stop
+    for (let i = 0; i < 5; i++) {
       await hooks['model.request']({sessionID: 's_mult', kind: 'chat'});
     }
     const mult = {sessionID: 's_mult', attempt: 2, error: {status: 504}, decision: {retry: true, delay: 0}};
@@ -135,15 +135,15 @@ function readEvents(root) {
       recoveryAdapter: null,
     });
 
-    // Exhaust all 6 extra retries (attempts 2..7 retry; attempt 8 exhausts and triggers Session Recovery)
-    for (let attempt = 2; attempt <= 7; attempt++) {
+    // Exhaust all 4 extra retries (attempts 2..5 retry; attempt 6 exhausts and triggers Session Recovery)
+    for (let attempt = 2; attempt <= 5; attempt++) {
       await hooks['model.request']({sessionID: 's_ex', kind: 'chat'});
       const ev = {sessionID: 's_ex', attempt, error: {code: 'ECONNRESET'}, decision: {retry: true, delay: 0}};
       await hooks.retry(ev);
       assert.equal(ev.decision.retry, true, `attempt ${attempt} should retry`);
     }
     await hooks['model.request']({sessionID: 's_ex', kind: 'chat'});
-    const exhausted = {sessionID: 's_ex', attempt: 8, error: {code: 'ECONNRESET'}, decision: {retry: true, delay: 0}};
+    const exhausted = {sessionID: 's_ex', attempt: 6, error: {code: 'ECONNRESET'}, decision: {retry: true, delay: 0}};
     await hooks.retry(exhausted);
     assert.equal(exhausted.decision.retry, false);
     assert(runtimeEvents.some(info => info.kind === 'recovery_evidence' &&
@@ -316,13 +316,97 @@ function readEvents(root) {
 
 // 4. Configurable attempt_base=1 compatibility check (if real host uses 1-based retry index)
 {
-  const p = normalizeRetryPolicy({max_retries: 6, initial_delay_ms: 5000, attempt_base: 1});
+  const p = normalizeRetryPolicy({max_retries: 4, initial_delay_ms: 5000, attempt_base: 1});
   const first = decide({attempt: 1, error: {status: 504}, decision: {retry: true, delay: 0}}, p, {random: () => 0.5});
   assert.equal(first.action, 'BACKOFF');
   assert.equal(first.retryIndex, 1);
   assert.equal(first.decision.delay, 5000);
-  const seventh = decide({attempt: 7, error: {status: 504}, decision: {retry: true, delay: 0}}, p, {random: () => 0.5});
-  assert.equal(seventh.action, 'STOP');
-  assert.equal(seventh.retryExhausted, true);
+  const fifth = decide({attempt: 5, error: {status: 504}, decision: {retry: true, delay: 0}}, p, {random: () => 0.5});
+  assert.equal(fifth.action, 'STOP');
+  assert.equal(fifth.retryExhausted, true);
   console.log('PASS: attempt_base=1 configurable host retry convention');
+}
+
+// 5. Missing callID fallback, auto DISPATCHED -> RUNNING -> COMPLETED backfill unlocking P2 Builder, and admin.mjs dispatch CLI
+{
+  const {execFileSync} = await import('node:child_process');
+  const ws = mkdtempSync(join(tmpdir(), 'tt-res-backfill-'));
+  const hooks = {};
+  const eventQueue = [];
+  let wake = null;
+  let closed = false;
+  const push = ev => { eventQueue.push(ev); if (wake) { const w = wake; wake = null; w(); } };
+  const domain = {hook: async (n, f) => { hooks[n] = f; return {dispose: async () => {}}; }};
+  const ctx = {
+    app: {version: '2.5.0'},
+    location: {directory: ws},
+    tool: domain,
+    session: domain,
+    event: {
+      async *subscribe() {
+        while (!closed || eventQueue.length) {
+          if (!eventQueue.length) { await new Promise(r => { wake = r; }); continue; }
+          yield eventQueue.shift();
+        }
+      },
+    },
+  };
+  let stop;
+  try {
+    stop = await setupRuntime(ctx, {mode: 'enforce', taskMode: 'enforce', report: () => {}});
+    const dir = join(ws, '.thinktank/runtime-v2');
+    const dl = dispatchLedger(dir);
+    const tg = taskGuardLedger(dir);
+    tg.bind('chief_p', 'coord_p', {agent: 'chief'});
+
+    // 5a. Subagent dispatch WITHOUT callID (like real OpenCode 2.5.0) succeeds without DISPATCH_IDENTITY_UNAVAILABLE
+    await hooks['execute.before']({tool: 'subagent', sessionID: 'chief_p', agent: 'chief', input: {agent: 'builder'}});
+    await hooks['execute.after']({
+      tool: 'subagent', sessionID: 'chief_p', agent: 'chief', input: {agent: 'builder'},
+      status: 'completed', result: {metadata: {sessionID: 'child_p1'}},
+    });
+    assert.equal(dl.list().length, 1);
+    assert.equal(dl.list()[0].state, 'DISPATCHED');
+
+    // While child_p1 is still DISPATCHED, duplicate same-role dispatch is still blocked
+    await assert.rejects(
+      async () => hooks['execute.before']({tool: 'subagent', sessionID: 'chief_p', agent: 'chief', input: {agent: 'builder'}}),
+      /DUPLICATE_DISPATCH_BLOCKED/,
+    );
+
+    // 5b. Host emits started -> succeeded for child_p1 -> auto backfills RUNNING -> COMPLETED and unlocks P2 Builder!
+    push({id: 'ev-start-p1', type: 'session.execution.started', data: {sessionID: 'child_p1'}});
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(dl.list()[0].state, 'RUNNING');
+    push({id: 'ev-done-p1', type: 'session.execution.succeeded', data: {sessionID: 'child_p1'}});
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(dl.list()[0].state, 'COMPLETED');
+
+    // Now P2 Builder dispatch succeeds cleanly AND handles sync succeeded-before-execute.after ordering!
+    await hooks['execute.before']({tool: 'subagent', sessionID: 'chief_p', agent: 'chief', input: {agent: 'builder'}});
+    push({id: 'ev-done-p2-early', type: 'session.execution.succeeded', data: {sessionID: 'child_p2'}});
+    await new Promise(r => setTimeout(r, 30));
+    await hooks['execute.after']({
+      tool: 'subagent', sessionID: 'chief_p', agent: 'chief', input: {agent: 'builder'},
+      status: 'completed', result: {metadata: {sessionID: 'child_p2'}},
+    });
+    const p2Row = dl.list().find(r => r.child_session_id === 'child_p2');
+    assert.equal(p2Row?.state, 'COMPLETED');
+
+    // 5c. admin.mjs dispatch-status & dispatch-close-stale clean up legacy dangling DISPATCHED entries
+    dl.plan({dispatchId: 'disp_legacy', taskId: 'T_LEG', parentSessionId: 'chief_p', agent: 'builder'});
+    dl.transition('disp_legacy', 'DISPATCHING');
+    dl.transition('disp_legacy', 'DISPATCHED', {childSessionId: 'old_dangling'});
+    const {fileURLToPath} = await import('node:url');
+    const adminPath = fileURLToPath(new URL('../.opencode/plugins/thinktank-runtime/admin.mjs', import.meta.url));
+    const closedOut = JSON.parse(execFileSync('node', [adminPath, ws, 'dispatch-close-stale', 'COMPLETED', 'verified_finished'], {encoding: 'utf8'}));
+    assert.equal(closedOut.closed, 1);
+    assert.equal(dl.get('disp_legacy').state, 'COMPLETED');
+    console.log('PASS: missing callID fallback, auto DISPATCHED->RUNNING->COMPLETED backfill (async & sync), admin.mjs dispatch-close-stale');
+  } finally {
+    closed = true;
+    if (wake) wake();
+    await stop?.();
+    rmSync(ws, {recursive: true, force: true});
+  }
 }

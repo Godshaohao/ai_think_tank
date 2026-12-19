@@ -82,6 +82,7 @@ export async function setupRuntime(ctx,{
  }):null;
  const registrations=[],abort=new AbortController(),seen=new Set(),failures=new Map();
  const requestAttempts=new Map(),inflightDispatches=new Map(),terminalEvents=new Map();
+ const completedSessions=new Set(),failedSessions=new Set();
  let streamHealthy=true,stored=0;
  const emit=x=>{
   report(x);
@@ -90,25 +91,56 @@ export async function setupRuntime(ctx,{
   }
  };
  const hook=async(domain,name,fn)=>{const r=await domain.hook(name,fn);registrations.push(r);};
- const recoveryWork=new Set();
+ const recoveryWork=new Set(),recoveryQueues=new Map();
+ let startupReconcile=Promise.resolve();
  const cleanup=async()=>{
   abort.abort();
   for(const r of registrations.reverse())await r.dispose();
   await Promise.allSettled([...recoveryWork]);
  };
+ const syncDispatchLifecycle=(session,nextState,reason)=>{
+  if(!dispatches||typeof session!=='string'||!session)return;
+  try{
+   const taskId=ownership?.status?.()?.sessions?.[session]?.task_id??null;
+   for(const row of dispatches.list()){
+    const matches=row.child_session_id===session||(taskId&&row.task_id===taskId&&row.child_session_id);
+    if(!matches||row.state==='COMPLETED'||row.state===nextState)continue;
+    if(nextState==='RUNNING'&&['DISPATCHED','DISPATCH_UNKNOWN'].includes(row.state)){
+     dispatches.transition(row.dispatch_id,'RUNNING',{childSessionId:session,reason});
+    }else if(nextState==='COMPLETED'&&['DISPATCHED','RUNNING','DISPATCH_UNKNOWN'].includes(row.state)){
+     dispatches.transition(row.dispatch_id,'COMPLETED',{childSessionId:session,reason});
+    }else if(nextState==='DISPATCH_FAILED'&&['DISPATCHED','RUNNING','DISPATCH_UNKNOWN'].includes(row.state)){
+     dispatches.transition(row.dispatch_id,'DISPATCH_FAILED',{childSessionId:session,reason});
+    }
+   }
+  }catch{ /* do not crash event stream on dispatch backfill error */ }
+ };
  const observeRecovery=async (operation,input)=>{
   if(!recovery||abort.signal.aborted)return;
   try{
-   for(const item of await recovery[operation](input))emit({kind:'recovery_evidence',...item});
+   for(const item of await recovery[operation](input)){
+    emit({kind:'recovery_evidence',...item});
+    if(item?.phase==='SUCCEEDED'&&item?.newSession)syncDispatchLifecycle(item.newSession,'COMPLETED','recovery_succeeded');
+    else if(item?.phase==='STARTED'&&item?.newSession)syncDispatchLifecycle(item.newSession,'RUNNING','recovery_started');
+   }
   }catch{
    emit({kind:'recovery_evidence',session:input?.session??null,code:'RECOVERY_BLOCKED',reason:'execution_or_state_error'});
   }
  };
+ // Serialize recovery operations per session (and after one-shot startup reconcile) so
+ // same-task calls never collide on EEXIST lock, while keeping distinct sessions concurrent.
  const enqueueRecovery=(operation,input)=>{
-  if(!recovery||abort.signal.aborted)return;
-  const work=observeRecovery(operation,input);
+  if(!recovery||abort.signal.aborted)return Promise.resolve();
+  const key=typeof input?.session==='string'&&input.session?input.session:'__global__';
+  const prev=recoveryQueues.get(key)??(key==='__global__'?Promise.resolve():startupReconcile);
+  const work=prev.catch(()=>{}).then(()=>observeRecovery(operation,input));
+  recoveryQueues.set(key,work);
   recoveryWork.add(work);
-  void work.finally(()=>recoveryWork.delete(work));
+  void work.finally(()=>{
+   recoveryWork.delete(work);
+   if(recoveryQueues.get(key)===work)recoveryQueues.delete(key);
+  });
+  return work;
  };
 
  try{
@@ -155,13 +187,13 @@ export async function setupRuntime(ctx,{
   }
   if(dispatches&&['subagent','task'].includes(e.tool)){
    const parentSessionId=e.sessionID;
-   const targetAgent=e.input?.agent??e.input?.subagent_type;
-   const key=e.callID??e.input?.dispatch_id;
+   const targetAgent=e.input?.agent??e.input?.subagent_type??e.input?.role;
+   const rawKey=e.callID??e.callId??e.toolCallID??e.toolCallId??e.id??e.input?.dispatch_id??null;
    const reject=code=>{
     emit({kind:'dispatch_reconcile',code,session:parentSessionId??null});
     if(mode==='enforce')throw Error(`ThinkTank ${code}: reconcile delegation ownership before dispatch`);
    };
-   if(!parentSessionId||!targetAgent||!key){reject('DISPATCH_IDENTITY_UNAVAILABLE');return;}
+   if(!parentSessionId||!targetAgent){reject('DISPATCH_IDENTITY_UNAVAILABLE');return;}
    // A trusted Goal predeclares its task. A host tool need not accept extra Task ID fields.
    const owned=Object.values(ownership.status().tasks);
    const pending=owned.filter(t=>t.delegated_by===parentSessionId&&t.owner_role===targetAgent&&!t.owner_session);
@@ -169,16 +201,20 @@ export async function setupRuntime(ctx,{
    if(pending.length>1&&!requested){reject('DISPATCH_IDENTITY_AMBIGUOUS');return;}
    const prepared=requested?pending.find(t=>t.task_id===requested):pending[0];
    if(pending.length&&!prepared){reject('DISPATCH_IDENTITY_AMBIGUOUS');return;}
-   const dispatchId=prepared?.owner_dispatch??e.input?.dispatch_id??key;
+   const dispatchId=prepared?.owner_dispatch??e.input?.dispatch_id??rawKey??`disp_${randomUUID().slice(0,8)}`;
+   const inflightKey=rawKey??`${parentSessionId}:${targetAgent}:latest`;
    const taskId=prepared?.task_id??requested??`${targetAgent}_${dispatchId}`;
    const existing=dispatches.get(dispatchId);
    if(existing&&(existing.state!=='DISPATCH_FAILED'||existing.child_session_id)){
     reject('DUPLICATE_DISPATCH_BLOCKED');
     return;
    }
-   const related=dispatches.list().find(row=>row.task_id===taskId&&row.dispatch_id!==dispatchId
+   const activeStates=new Set(['PLANNED','DISPATCHING','DISPATCHED','RUNNING','DISPATCH_UNKNOWN']);
+   const related=dispatches.list().find(row=>
+    (row.task_id===taskId&&row.dispatch_id!==dispatchId&&activeStates.has(row.state))
     ||(!prepared&&row.dispatch_id!==dispatchId&&row.parent_session_id===parentSessionId
-      &&row.agent===targetAgent&&row.state!=='DISPATCH_FAILED'));
+      &&row.agent===targetAgent&&activeStates.has(row.state))
+   );
    if(related){reject('DUPLICATE_DISPATCH_BLOCKED');return;}
    try{
     if(!prepared)ownership.declareOwner(taskId,{parentSession:parentSessionId,role:targetAgent,
@@ -186,7 +222,7 @@ export async function setupRuntime(ctx,{
     if(!existing)dispatches.plan({dispatchId,goalId:prepared?.goal_id??e.input?.goal_id??null,
      taskId,parentSessionId,agent:targetAgent});
     dispatches.transition(dispatchId,'DISPATCHING');
-    inflightDispatches.set(key,dispatchId);
+    inflightDispatches.set(inflightKey,dispatchId);
    }catch{
     reject('DISPATCH_OWNERSHIP_UNAVAILABLE');
    }
@@ -194,10 +230,12 @@ export async function setupRuntime(ctx,{
  });
  await hook(ctx.tool,'execute.after',e=>{
   if(dispatches&&['subagent','task'].includes(e.tool)){
-   const key=e.callID??e.input?.dispatch_id;
-   const dispatchId=inflightDispatches.get(key);
+   const targetAgent=e.input?.agent??e.input?.subagent_type??e.input?.role??'';
+   const rawKey=e.callID??e.callId??e.toolCallID??e.toolCallId??e.id??e.input?.dispatch_id??null;
+   const inflightKey=rawKey??`${e.sessionID??''}:${targetAgent}:latest`;
+   const dispatchId=inflightDispatches.get(inflightKey)??(rawKey?inflightDispatches.get(rawKey):null);
    if(dispatchId){
-    inflightDispatches.delete(key);
+    inflightDispatches.delete(inflightKey);
     const childId=e.result?.metadata?.sessionID??e.result?.metadata?.sessionId??e.result?.sessionID??null;
     const record=dispatches.get(dispatchId);
     try{
@@ -206,6 +244,11 @@ export async function setupRuntime(ctx,{
        role:record.agent,dispatchId});
       if(!['RUNNING','COMPLETED'].includes(record.state)){
        dispatches.transition(dispatchId,'DISPATCHED',{childSessionId:childId});
+      }
+      if(completedSessions.has(childId)){
+       dispatches.transition(dispatchId,'COMPLETED',{childSessionId:childId,reason:'child_already_succeeded'});
+      }else if(failedSessions.has(childId)&&!recovery?.available){
+       dispatches.transition(dispatchId,'DISPATCH_FAILED',{childSessionId:childId,reason:'child_already_failed'});
       }
      }else dispatches.transition(dispatchId,'DISPATCH_UNKNOWN',{reason:'missing_confirmed_child'});
     }catch{
@@ -274,7 +317,7 @@ export async function setupRuntime(ctx,{
    emit({kind:'session_recovery_triggered',session:sid,category:r.category,
     actualAttempts:r.actualAttempts??observed,mode});
    if(mode==='enforce'){
-    await observeRecovery('request',{
+    await enqueueRecovery('request',{
      session:sid,reason:r.reason,category:r.category,actualAttempts:r.actualAttempts??observed,
     });
     const eventId=terminalEvents.get(sid);
@@ -315,11 +358,22 @@ export async function setupRuntime(ctx,{
     }
     if(e.type==='session.execution.failed'||e.type==='session.execution.interrupted'){
      terminalEvents.set(session,e.id);
+     failedSessions.add(session);completedSessions.delete(session);
+     // Backfill dispatch ledger when session fails and no automatic recovery is active
+     if(!recovery?.available)syncDispatchLifecycle(session,'DISPATCH_FAILED',e.type);
+     // terminal() already handles both oldSession advancement and newSession failure confirmation.
      enqueueRecovery('terminal',{session,eventId:e.id});
+    }
+    if(e.type==='session.execution.started'){
+     terminalEvents.delete(session);
+     completedSessions.delete(session);failedSessions.delete(session);
+     syncDispatchLifecycle(session,'RUNNING',e.type);
      enqueueRecovery('reconcile',{session});
     }
-    if(e.type==='session.execution.started'||e.type==='session.execution.succeeded'){
+    if(e.type==='session.execution.succeeded'){
      terminalEvents.delete(session);
+     completedSessions.add(session);failedSessions.delete(session);
+     syncDispatchLifecycle(session,'COMPLETED',e.type);
      enqueueRecovery('reconcile',{session});
     }
     if(e.type==='session.step.ended'){
@@ -334,12 +388,15 @@ export async function setupRuntime(ctx,{
      emit({kind:'failure',code:'PROVIDER_TRANSPORT_ERROR',session,count:n,
       action:n>=config.failure.stop_after?'STOP_REVIEW':n>=config.failure.review_after?'CHANGE_STRATEGY':'CHECK_STATE'});
     }
-    if(e.type==='session.deleted'){failures.delete(session);requestAttempts.delete(session);terminalEvents.delete(session);}
+    if(e.type==='session.deleted'){
+     failures.delete(session);requestAttempts.delete(session);terminalEvents.delete(session);
+     syncDispatchLifecycle(session,'DISPATCH_FAILED',e.type);
+    }
    }
   }catch{if(!abort.signal.aborted)emit({kind:'event_stream_failed'});}
   finally{streamHealthy=false;}
  })();
- enqueueRecovery('reconcile',{});
+ startupReconcile=enqueueRecovery('reconcile',{});
  emit({kind:'loaded',mode,taskMode,unboundPolicy:tasks?.policy.unbound_policy??'disabled',
   maxRetries:rp.max_retries,version:ctx.app.version,recoveryExecutor:recovery?.available===true});
  return cleanup;

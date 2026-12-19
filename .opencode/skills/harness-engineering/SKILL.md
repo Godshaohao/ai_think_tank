@@ -25,7 +25,7 @@ description: "设计或审查 Agent 的运行约束、状态恢复、权限、�
 验收 Task Guard 时须分别核对 `auto_session` 默认绑定与 `reject` 严格预绑定、Goal/Task/Session/Plan 四元隔离、六类错误分离（`UNBOUND` / `SPLIT_REQUIRED` / `REVIEW_REQUIRED` / `REPLAN_REQUIRED` / `STATE_UNAVAILABLE` / `PROVIDER_TRANSPORT_ERROR`）、暂停态只读诊断放行、Observe 与 Enforce 计数隔离、并发锁与原子持久化，以及真实宿主 `session.created` 与 `execute.before` 时序（离线模拟不等于宿主验收）。详见 `docs/TASK_GUARD.md`。
 
 ### 瞬时故障容错与委托核对验收
-验收网络容错时须通过真实代理观测物理 HTTP 请求次数（禁止按调用栈推断），核对 6 次额外重试/5s 指数抖动退避、429 `Retry-After`、非重试错误排除、防多层重试相乘、`.thinktank/runtime-v2/events.jsonl` 脱敏落盘、7 态派发账本与 `ECONNRESET` 后子会话核对（零重复 Builder）、重试耗尽转 Session Recovery（继承 Task ID）以及累计时间/Token/恢复次数与进展门禁。详见 `docs/RUNTIME_V2_INTEGRATION.md`。
+验收网络容错时须通过真实代理观测物理 HTTP 请求次数（禁止按调用栈推断），核对 4 次额外重试/5s 指数抖动退避、429 `Retry-After`、非重试错误排除、防多层重试相乘、`.thinktank/runtime-v2/events.jsonl` 脱敏落盘、7 态派发账本与 `ECONNRESET` 后子会话核对（零重复 Builder）、重试耗尽转 Session Recovery（继承 Task ID）以及累计时间/Token/恢复次数与进展门禁。详见 `docs/RUNTIME_V2_INTEGRATION.md`。
 
 
 ## V2 恢复与所有权

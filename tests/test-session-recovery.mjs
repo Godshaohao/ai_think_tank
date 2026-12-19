@@ -320,7 +320,7 @@ print(json.dumps(response))
     },
   });
   try {
-    const retry = {sessionID: 'build-1', attempt: 8, error: {status: 503}, decision: {retry: true}};
+    const retry = {sessionID: 'build-1', attempt: 6, error: {status: 503}, decision: {retry: true}};
     await hooks.retry(retry);
     assert.equal(retry.decision.retry, false);
     assert(events.some(e => e.code === 'RECOVERY_REQUESTED'));
@@ -335,6 +335,7 @@ print(json.dumps(response))
     } finally {
       clearTimeout(timeout);
     }
+    assert(!events.some(e => e.code === 'RECOVERY_LOCKED'), 'must never hit RECOVERY_LOCKED self-race: ' + JSON.stringify(events));
     assert.equal(tasks.status('test-build').owner_session, 'build-2');
     assert.deepEqual(readFileSync(operations, 'utf8').trim().split('\n'),
       ['inspect', 'create', 'inspect', 'submit', 'confirm']);

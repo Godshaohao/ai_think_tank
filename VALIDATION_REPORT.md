@@ -1,5 +1,13 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2026-12-19 Runtime V2 并发抢锁、派发终态回填与重试上限收敛（4 次）
+
+- 基于 `ee8c120` 修复内网 OpenCode 2.5.0 现场实测暴露的两个高危运行时缺陷并调整重试上限：
+  1. **修复 `terminal` 与 `reconcile` 并发抢锁导致的 `REQUESTED` 永久停滞**：移除 `session.execution.failed/interrupted` 上冗余并发调用 `enqueueRecovery('reconcile', {session})`，并在 `runtime.mjs` 中为同一会话建立严格串行队列（且排在一次性启动 `reconcile` 之后），彻底消除同任务 `RECOVERY_LOCKED` 丢弃 `terminalEvidenceId` 的问题，同时保留跨会话并行能力。
+  2. **修复 `DISPATCH_IDENTITY_UNAVAILABLE` 与 `dispatch-state.json` 悬空 `DISPATCHED` 永久阻断派发**：无 `callID` 时支持多字段兜底与唯一 `disp_*` 自动生成；监听 `session.execution.started/succeeded/failed/interrupted/deleted`（含同步先完成于 `execute.after` 场景）自动回填 `RUNNING` / `COMPLETED` / `DISPATCH_FAILED`；`related` 查重仅阻断未终结状态（不再被历史 `COMPLETED` 阻断）；在 `admin.mjs` 新增 `dispatch-status` / `dispatch-reconcile` / `dispatch-close-stale` 可信运维对账命令。
+  3. **瞬时网络重试上限调整为 4 次**：`policy.json` 与 `retry.mjs` 默认 `max_retries: 4`（最多 4 次额外重试、共 5 次请求），同步更新测试与文档。
+- **离线验证（PASS）**：`python3 -B tools/run_all_tests.py --with-graphviz` 全部 **27/27** 套件通过（0 FAIL），新增无 `callID` 派发、异步/同步自动回填解锁 P2 Builder、`admin.mjs dispatch-close-stale` 与零 `RECOVERY_LOCKED` 回归断言；`SHA256SUMS.txt` 344/344 校验通过。
+
 ## OpenCode 2.6.4 联动
 
 - 已核对 Linux amd64 桌面包与内置 CLI 都为 2.6.4。未放行前真实插件加载被版本门槛拒绝。临时运行中，V2 入口加载、附属会话创建、角色读回、真实执行开始/完成事件和 503 耗尽分支均有证据。

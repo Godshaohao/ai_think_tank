@@ -1,9 +1,9 @@
 // Unified Runtime V2 Provider Retry controller (single retry authority; never replays streams).
-// Default candidate: up to 6 extra retries, initial 5s exponential backoff + jitter, honors 429 Retry-After.
+// Default candidate: up to 4 extra retries, initial 5s exponential backoff + jitter, honors 429 Retry-After.
 // Auth, policy rejections, and context-limit errors are strictly non-retryable.
 
 export const DEFAULT_RETRY_POLICY = Object.freeze({
-  max_retries: 6,
+  max_retries: 4,
   initial_delay_ms: 5000,
   backoff_multiplier: 2,
   max_delay_ms: 60000,

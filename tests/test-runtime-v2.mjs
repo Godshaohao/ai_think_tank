@@ -48,12 +48,12 @@ try {
   let mixed = {tool: 'read', status: 'completed', result: {content: [{type: 'file', uri: 'file:///x'}]}};
   await hooks['execute.after'](mixed);
   assert.equal(mixed.result.content[0].type, 'file');
-  // Under max_retries=6, attempt 3 retries with backoff, while attempt 8 (7th retry) stops & escalates.
+  // Under max_retries=4, attempt 3 retries with backoff, while attempt 6 (5th retry) stops & escalates.
   let retryOk = {sessionID: 's', attempt: 3, error: {status: 503}, decision: {retry: true, delay: 1}};
   await hooks.retry(retryOk);
   assert.equal(retryOk.decision.retry, true);
   assert(retryOk.decision.delay >= 8000);
-  let retryStop = {sessionID: 's', attempt: 8, error: {status: 503}, decision: {retry: true, delay: 1}};
+  let retryStop = {sessionID: 's', attempt: 6, error: {status: 503}, decision: {retry: true, delay: 1}};
   await hooks.retry(retryStop);
   assert.equal(retryStop.decision.retry, false);
   await stop();
