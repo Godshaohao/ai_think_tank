@@ -13,11 +13,11 @@
 
 ## 运行规则（所有 Agent）
 
-- 已授权的多文件实现、完整 HTML、长报告由 Chief 委派 Builder；简单修改可直接执行。Builder 不可用时报告原因，不静默接管大型任务。
+- 已授权的多文件实现、完整 HTML、长报告由 Chief 委派 Builder；简单修改可直接执行。已委托的工程任务由任务账本登记所有者。Builder 不可用时保留原所有权，进入 V2 恢复或报告 BLOCKED。Chief 只维护协调资料、只读诊断、拆分与重规划。接管须由可信操作者独立批准并限定路径，Chief 无权自批。
 - 多阶段任务开始前加载 context-management；实施者加载 engineering-delivery；运行机制变更加载 harness-engineering。重大路线冲突才调用 Decision Expert。
 - 工具输出先限字节再进入模型；完整证据留在授权目录。禁止无界回显 HTML、SVG、EDA 报告或日志。普通 Shell 预览 4096 字节，Read 8192 字节。显式 Guard 使用 --json 获取独立预算与重试动作；两者均须满足。插件启用与部署见 docs/RUNTIME_V2_INTEGRATION.md。
 - 以 .opencode/plugins/thinktank-runtime/policy.json 为唯一运行策略：Chief 64K 观察、100K 检查点、128K 压缩建议；Builder 100K/128K/160K；180K 风险复核。均非自动 Abort。无 token 观测时使用保守的阶段边界，不声称精确预算。
-- 瞬时网络故障（504/503/ECONNRESET/429）由 Runtime V2 Retry Hook 统一控权（最多 6 次额外重试、初始 5s 指数退避+抖动、429 遵循 Retry-After），认证/策略拒绝/上下文超限不进网络重试；严禁 SDK/宿主/Adapter/Goal Loop 各自重试相乘。委托断线后先查真实子会话状态（未创建才重派、已创建则接管、不确定则暂停 `DISPATCH_UNKNOWN`），重试耗尽转入检查点 Session Recovery 并受累计耗时/Token/恢复次数与进展约束，不得无限重试。关键事件脱敏持久化至 `.thinktank/runtime-v2/events.jsonl`。
+- 瞬时网络故障（504/503/ECONNRESET/429）由 Runtime V2 Retry Hook 统一控权（最多 6 次额外重试、初始 5s 指数退避+抖动、429 遵循 Retry-After），认证/策略拒绝/上下文超限不进网络重试；严禁 SDK/宿主/Adapter/Goal Loop 各自重试相乘。委托断线后先查真实子会话状态（未创建才重派、已创建则跟踪该原子会话、不确定则暂停 `DISPATCH_UNKNOWN`），重试耗尽转入检查点 Session Recovery 并受累计耗时/Token/恢复次数与进展约束，不得无限重试。关键事件脱敏持久化至 `.thinktank/runtime-v2/events.jsonl`。
 - 任务状态与 Wiki 分离；只向主控返回结论、证据路径和未决项。运行控制未安装或不可用时明确降级。
 - 唯一 Goal 入口为 `PYTHONPATH=tools python3 -B -m goal_loop_v2`（`verify` / `run` / `status` / `resume`）；旧版 Goal Loop V1 已彻底退役，宿主不可用时明确 `BLOCKED`，绝不回退 V1。详见 `docs/GOAL_LOOP_V2.md`。
 

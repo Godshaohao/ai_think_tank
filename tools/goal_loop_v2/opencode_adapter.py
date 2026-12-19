@@ -1,8 +1,10 @@
 """Opt-in V2 HTTP candidate. Requires isolated server and independently verified writer check."""
-import json, os, time, subprocess, urllib.request, urllib.parse, urllib.error
+import json, os, stat, time, subprocess, urllib.request, urllib.parse, urllib.error
 from pathlib import Path
 
 class Adapter:
+    requires_task_ownership = True
+
     def __init__(self, config):
         self.c=config; self.root=Path(config['workspace']).resolve(); self.base=config['base_url'].rstrip('/')
         u=urllib.parse.urlsplit(self.base)
@@ -10,7 +12,6 @@ class Adapter:
         if config.get('host_contract_verified') is not True: raise RuntimeError('host contract not verified')
         if config.get('usage_mode') not in ('inclusive','exclusive'): raise ValueError('verify usage mode first')
         self.opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
-        self.known=set(); self.before={}; self.latest={}
         self.admin_cli=Path(__file__).resolve().parents[2]/'.opencode/plugins/thinktank-runtime/admin.mjs'
     def bind_session_task(self,session_id,task_id,goal_id=None,agent=None,parent_session_id=None):
         """Trusted pre-binding hook for strict reject mode; never inferred from model input."""
@@ -31,12 +32,41 @@ class Adapter:
     def call(self,path,body=None):
         headers={'Content-Type':'application/json'}
         if os.getenv('THINKTANK_HOST_AUTH'): headers['Authorization']=os.environ['THINKTANK_HOST_AUTH']
+        location = urllib.parse.urlencode({'location[directory]': str(self.root)})
+        path += ('&' if '?' in path else '?') + location
         req=urllib.request.Request(self.base+path,data=None if body is None else json.dumps(body).encode(),headers=headers)
         with self.opener.open(req,timeout=10) as r:
             data=r.read(16*1024*1024+1)
             if len(data)>16*1024*1024:raise RuntimeError('host response too large')
             return json.loads(data) if data else None
     def path(self,s):return '/api/session/'+urllib.parse.quote(s,safe='')
+
+    @staticmethod
+    def session_data(response):
+        # The public 2.5.0 HTTP API wraps these results in {"data": ...}.
+        return response.get('data', response) if isinstance(response, dict) else response
+
+    def session_info(self, session):
+        info = self.session_data(self.call(self.path(session)))
+        if not isinstance(info, dict) or info.get('id', session) != session:
+            raise RuntimeError('unverified session identity')
+        return info
+
+    def create_session(self, title, role, parent=None):
+        body = {'title': title}
+        if parent is not None:
+            body['parentID'] = parent
+        response = self.session_data(self.call('/api/session', body))
+        session = response.get('id') if isinstance(response, dict) else None
+        if not isinstance(session, str) or not session:
+            raise RuntimeError('session creation receipt unavailable')
+        info = self.session_info(session)
+        if info.get('agent') != role:
+            self.call(self.path(session) + '/agent', {'agent': role})
+            info = self.session_info(session)
+        if (info.get('agent') != role or (parent is not None and info.get('parentID') != parent)):
+            raise RuntimeError('new session role or parent is unverified')
+        return session
     def pages(self,path,query=None):
         q=dict(query or {}); seen=set(); out=[]
         for _ in range(100):
@@ -54,9 +84,15 @@ class Adapter:
             if len(found)>1000:raise RuntimeError('too many sessions')
         return found
     def active(self):
-        a=self.call('/api/session/active')
-        if not isinstance(a,list):raise RuntimeError('unknown active response')
-        return {x if isinstance(x,str) else x['id'] for x in a}
+        a=self.session_data(self.call('/api/session/active'))
+        if isinstance(a, dict) and all(isinstance(k, str) and k and isinstance(v, dict)
+                                      for k, v in a.items()):
+            return set(a)
+        if isinstance(a, list):
+            ids = [x if isinstance(x, str) else x.get('id') if isinstance(x, dict) else None for x in a]
+            if all(isinstance(x, str) and x for x in ids):
+                return set(ids)
+        raise RuntimeError('unknown active response')
     def quiescent(self,ids):
         # Dedicated server: any active session blocks. External jobs checked separately.
         if self.active():return False
@@ -94,95 +130,206 @@ class Adapter:
     def boundary(self,state,advice):
         # No unverified compaction or automatic session replacement.
         return False
-    def reconcile_child_dispatch(self, chief, before_children, expected_agent='builder'):
-        """Chief ECONNRESET reconciliation: inspect real child sessions before deciding whether to adopt, re-dispatch, or pause."""
-        before_set = set(before_children or ())
-        try:
-            current = self.tree([chief])
-        except Exception as exc:
-            return {
-                'state': 'DISPATCH_UNKNOWN',
-                'action': 'PAUSE_UNCERTAIN',
-                'can_redispatch': False,
-                'reason': 'host_query_failed: ' + str(exc)[:200],
-            }
-        new_children = sorted(current - {chief} - before_set)
-        if not new_children:
-            return {
-                'state': 'DISPATCH_FAILED',
-                'action': 'SAFE_TO_REDISPATCH',
-                'can_redispatch': True,
-                'reason': 'confirmed_no_child_created',
-            }
-        matched = []
-        for s in new_children:
-            try:
-                info = self.call(self.path(s))
-            except Exception as exc:
-                return {
-                    'state': 'DISPATCH_UNKNOWN',
-                    'action': 'PAUSE_UNCERTAIN',
-                    'can_redispatch': False,
-                    'reason': f'child_inspect_failed({s}): ' + str(exc)[:160],
-                }
-            if not expected_agent or info.get('agent') == expected_agent:
-                matched.append((s, info))
-        if len(matched) == 1:
-            child_id, info = matched[0]
-            outcome = info.get('outcome')
-            state = 'COMPLETED' if outcome == 'succeeded' else 'RUNNING'
-            return {
-                'state': state,
-                'action': 'ADOPT_EXISTING',
-                'can_redispatch': False,
-                'child': child_id,
-                'agent': info.get('agent'),
-                'outcome': outcome,
-            }
-        return {
-            'state': 'DISPATCH_UNKNOWN',
-            'action': 'PAUSE_UNCERTAIN',
-            'can_redispatch': False,
-            'reason': 'ambiguous_new_children',
-            'children': new_children,
-        }
-    def dispatch(self,packet):
-        chief=packet['chief']
+    def require_ownership_enforcement(self):
+        if self.c.get('task_ownership_enforced') is not True:
+            raise RuntimeError('Runtime task ownership enforcement not verified')
+
+    def declare_owner(self, chief, goal_id, task, budget=None):
+        argv = ['node', str(self.admin_cli), str(self.root), 'declare-owner',
+                task['task_id'], chief, task['owner_role'], str(task['plan_version']),
+                task['dispatch_id'], goal_id]
+        if budget is not None:
+            argv.append(json.dumps(budget, separators=(',', ':')))
+        result = subprocess.run(argv, cwd=self.root, timeout=10, capture_output=True, text=True)
+        if result.returncode != 0:
+            raise RuntimeError('trusted task declaration failed')
+        return json.loads(result.stdout)
+
+    def dispatch(self, packet, *, on_prepared):
+        self.require_ownership_enforcement()
+        task, goal_id = packet['task_contract'], packet['goal_id']
+        if task['owner_role'] != 'builder' or task['owner_session'] is not None:
+            raise RuntimeError('Goal round requires a predeclared Builder task')
+        chief = packet['chief']
         if not chief:
-            chief=self.call('/api/session',{'title':'ThinkTank '+packet['goal_id'],'agent':'chief'})['id']
-        info=self.call(self.path(chief))
-        if info.get('agent')!='chief':raise RuntimeError('Chief not confirmed')
-        if self.c.get('task_guard_strict') is True:
-            self.bind_session_task(chief,f"{packet['goal_id']}_chief",goal_id=packet['goal_id'],agent='chief')
-        self.before={s:self.call(self.path(s)).get('time') for s in self.tree([chief]) if s!=chief}
-        # Single retry authority: never auto-retry POST /prompt inside Adapter.
-        # On transport disconnect (e.g. ECONNRESET), query real child sessions before deciding.
+            chief = self.create_session('ThinkTank ' + goal_id, 'chief')
+        if self.session_info(chief).get('agent') != 'chief':
+            raise RuntimeError('Chief session role not confirmed')
+        receipt = {
+            'chief': chief, 'goal_id': goal_id, 'task_contract': task,
+            'children': [], 'builders': [], 'dispatch_state': 'DISPATCHING',
+        }
+        on_prepared(receipt)
+        self.bind_session_task(chief, f"{goal_id}_chief", goal_id=goal_id, agent='chief')
+        self.declare_owner(chief, goal_id, task, packet.get('task_budget'))
         try:
-            self.call(self.path(chief)+'/prompt',{'text':'Follow approved Goal. Delegate implementation to Builder; return RETHINK if strategy invalid. '+json.dumps(packet,ensure_ascii=False)})
-        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as exc:
-            rec=self.reconcile_child_dispatch(chief,self.before.keys(),expected_agent='builder')
-            if rec['action']=='ADOPT_EXISTING':
-                child=rec['child']
-                return {'chief':chief,'children':[child],'builders':[child] if rec.get('agent')=='builder' else [],'adopted':True,'dispatch_state':rec['state']}
-            raise RuntimeError(f"dispatch_transport_error state={rec['state']} action={rec['action']}: {exc}") from exc
-        return {'chief':chief,'children':[],'builders':[],'dispatch_state':'DISPATCHED'}
-    def wait(self,receipt,remaining):
-        end=time.monotonic()+remaining; chief=receipt['chief']
-        while time.monotonic()<end:
-            ids=self.tree([chief]); active=self.active()
-            if not active and self.quiescent(ids):
-                info=self.call(self.path(chief)); children=sorted(ids-{chief}); builders=[]
-                for s in children:
-                    x=self.call(self.path(s))
-                    # Only newly created Builder sessions are accepted in this candidate.
-                    if s not in self.before and x.get('agent')=='builder' and x.get('outcome')=='succeeded':builders.append(s)
-                if info.get('outcome')=='succeeded' and builders:
-                    receipt.update(children=children,builders=builders);return 'COMPLETED'
-                if info.get('outcome') in ('failed','interrupted'):return 'BLOCKED'
-            time.sleep(min(1,max(0,end-time.monotonic())))
+            self.call(self.path(chief) + '/prompt', {
+                'text': (
+                    'Follow the approved Goal. Delegate implementation to the declared Builder task. '
+                    'Coordinate only. Await or reconcile the same task if the Builder fails; '
+                    'return RETHINK if the strategy is invalid. '
+                    + json.dumps(packet, ensure_ascii=False)
+                ),
+            })
+        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError):
+            # The host may have accepted the request. Only trusted task evidence can resolve it.
+            receipt['dispatch_state'] = 'DISPATCH_UNKNOWN'
+            return receipt
+        receipt['dispatch_state'] = 'DISPATCHED'
+        return receipt
+
+    def protected_json(self, path, *, limit=16 * 1024 * 1024):
+        if path.resolve() != path:
+            raise RuntimeError('runtime record path contains a symlink')
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise RuntimeError('untrusted runtime record permissions')
+            data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise RuntimeError('runtime record exceeds limit')
+        value = json.loads(data)
+        if not isinstance(value, dict):
+            raise RuntimeError('invalid runtime record')
+        return value
+
+    def recovery_records(self, receipt):
+        directory = self.root / '.thinktank' / 'runtime-v2' / 'session-recoveries'
+        if not directory.exists():
+            return []
+        info = directory.lstat()
+        if (directory.resolve() != directory or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid() or info.st_mode & 0o077):
+            raise RuntimeError('untrusted recovery directory')
+        task = receipt['task_contract']
+        records = []
+        for index, path in enumerate(directory.glob('*.json')):
+            if index >= 4096:
+                raise RuntimeError('too many recovery records')
+            item = self.protected_json(path, limit=128 * 1024)
+            if item.get('taskId') != task['task_id']:
+                continue
+            if (item.get('version') != 2 or item.get('goalId') != receipt['goal_id']
+                or item.get('recoveryId') != path.stem
+                or item.get('ownerRole') != task['owner_role']):
+                raise RuntimeError('invalid recovery identity')
+            if (item.get('planVersion') != task['plan_version']
+                or type(item.get('requestedAt')) is not int or item['requestedAt'] < 0
+                or not isinstance(item.get('oldSession'), str) or not item['oldSession']):
+                raise RuntimeError('recovery record does not match current approved plan')
+            records.append(item)
+        return records
+
+    @staticmethod
+    def recovery_confirmation(record, states):
+        confirmation = record.get('confirmation')
+        return (
+            record.get('phase') in states
+            and isinstance(confirmation, dict)
+            and confirmation.get('state') == record['phase']
+            and confirmation.get('session') == record.get('newSession')
+            and confirmation.get('recoveryId') == record['recoveryId']
+            and isinstance(confirmation.get('evidenceId'), str)
+            and bool(confirmation['evidenceId'])
+        )
+
+    def owned_receipt(self, receipt):
+        """Project the exact delegated task and its trusted recovery chain into one receipt."""
+        task = receipt['task_contract']
+        ledger = self.task_guard_status(task['task_id'])
+        if ledger is None:
+            return None
+        if (ledger.get('task_id') != task['task_id']
+            or ledger.get('goal_id') != receipt['goal_id']
+            or ledger.get('delegated_by') != receipt['chief']
+            or ledger.get('owner_role') != task['owner_role']
+            or ledger.get('owner_dispatch') != task['dispatch_id']
+            or ledger.get('plan_version') != task['plan_version']):
+            raise RuntimeError('delegated task ownership or approved plan changed')
+        owners = ledger.get('owner_sessions')
+        owner = ledger.get('owner_session')
+        if (not isinstance(owners, list) or any(not isinstance(s, str) or not s for s in owners)
+            or len(owners) != len(set(owners)) or receipt['chief'] in owners
+            or (owner is None and owners) or (owner is not None and (not owners or owners[-1] != owner))):
+            raise RuntimeError('invalid owner history')
+        # Always retain observed owner sessions for budget checks and writer reconciliation.
+        receipt['children'] = list(dict.fromkeys(receipt['children'] + owners))
+        records = self.recovery_records(receipt)
+        receipt['recovery_count'] = len(records)
+        return ledger, records
+
+    def reconcile_owned_round(self, receipt, remaining):
+        """Observe an existing round without issuing a new admission request."""
+        self.require_ownership_enforcement()
+        deadline = time.monotonic() + remaining
+        task = receipt['task_contract']
+        receipt['builders'] = []
+        while time.monotonic() < deadline:
+            owned = self.owned_receipt(receipt)
+            if owned:
+                ledger, records = owned
+                owners = ledger['owner_sessions']
+                owner = ledger.get('owner_session')
+                if owner is not None:
+                    active = self.active()
+                    chief_info = self.session_info(receipt['chief'])
+                    owner_info = self.session_info(owner)
+                    if owner_info.get('agent') != task['owner_role']:
+                        raise RuntimeError('host owner role mismatch')
+                    # Fresh work needs an observed parent-child relation. Recovery also
+                    # has trusted original-owner binding and may outlive the host's tree.
+                    if not records and owner not in self.tree([receipt['chief']]):
+                        raise RuntimeError('original task owner is not a confirmed Chief descendant')
+                    recovered = all(
+                        any(record.get('oldSession') == old and record.get('newSession') == new
+                            and self.recovery_confirmation(record, {'STARTED', 'SUCCEEDED', 'FAILED'})
+                            for record in records)
+                        for old, new in zip(owners, owners[1:])
+                    )
+                    latest = ledger.get('owner_last_recovery') or {}
+                    relevant = [record for record in records
+                                if record.get('oldSession') == owner or record.get('newSession') == owner]
+                    completed_recovery = next((
+                        record for record in relevant
+                        if record['recoveryId'] == latest.get('id')
+                        and record.get('oldSession') == latest.get('from')
+                        and record.get('newSession') == owner
+                        and self.recovery_confirmation(record, {'SUCCEEDED'})
+                    ), None)
+                    complete = not records or (
+                        completed_recovery is not None
+                        and all(record.get('phase') in {'SUCCEEDED', 'FAILED', 'BLOCKED', 'UNAVAILABLE'}
+                                for record in records)
+                        and all(record is completed_recovery
+                                or record['requestedAt'] < completed_recovery['requestedAt']
+                                for record in relevant)
+                    )
+                    if (recovered and complete and owner not in active
+                        and chief_info.get('agent') == 'chief'
+                        and owner_info.get('outcome') == 'succeeded'
+                        and chief_info.get('outcome') in {'succeeded', 'failed', 'interrupted'}):
+                        receipt['builders'] = [owner]
+                        receipt['dispatch_state'] = 'COMPLETED'
+                        return 'COMPLETED'
+                    if records and all(record.get('phase') in {'FAILED', 'BLOCKED', 'UNAVAILABLE'}
+                                       for record in records):
+                        receipt['reconcile_reason'] = 'session recovery blocked; Chief replan or operator review required'
+                        return 'BLOCKED'
+                if ledger.get('rejections', 0) >= self.task_guard_status()['policy']['stop_after']:
+                    receipt['reconcile_reason'] = 'Task Guard requires trusted plan approval'
+                    return 'REPLAN_REQUIRED'
+            time.sleep(min(1, max(0, deadline - time.monotonic())))
+        receipt['reconcile_reason'] = 'owned task or recovery receipt unresolved; no repeat dispatch'
         return 'BLOCKED'
-    def completed_builders(self,r):
-        return bool(r['builders']) and all(self.call(self.path(s)).get('outcome')=='succeeded' and self.call(self.path(s)).get('agent')=='builder' for s in r['builders'])
+
+    def completed_builders(self, receipt):
+        builders = receipt['builders']
+        if len(builders) != 1:
+            return False
+        info = self.call(self.path(builders[0]))
+        return info.get('outcome') == 'succeeded' and info.get('agent') == 'builder'
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*args,**kwargs):return None
 

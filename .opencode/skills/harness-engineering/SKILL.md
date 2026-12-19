@@ -26,3 +26,8 @@ description: "设计或审查 Agent 的运行约束、状态恢复、权限、�
 
 ### 瞬时故障容错与委托核对验收
 验收网络容错时须通过真实代理观测物理 HTTP 请求次数（禁止按调用栈推断），核对 6 次额外重试/5s 指数抖动退避、429 `Retry-After`、非重试错误排除、防多层重试相乘、`.thinktank/runtime-v2/events.jsonl` 脱敏落盘、7 态派发账本与 `ECONNRESET` 后子会话核对（零重复 Builder）、重试耗尽转 Session Recovery（继承 Task ID）以及累计时间/Token/恢复次数与进展门禁。详见 `docs/RUNTIME_V2_INTEGRATION.md`。
+
+
+## V2 恢复与所有权
+
+依序输出恢复请求、写入者停止、检查点核验、会话绑定、提交与匹配的宿主执行证据。收不到确认时保留请求，避免重复创建或提交。将工具策略覆盖、模拟用例、真实 OpenCode 验收及部署权限验证分别报告。

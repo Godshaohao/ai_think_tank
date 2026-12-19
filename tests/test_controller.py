@@ -308,5 +308,78 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.a.calls, 0)
 
 
+    def owned_adapter(self):
+        adapter = self.a
+        adapter.requires_task_ownership = True
+        adapter.stage = 'BLOCKED'
+        adapter.metered_sessions = []
+        adapter.usage = 25
+
+        def dispatch(packet, *, on_prepared):
+            adapter.calls += 1
+            adapter.packet = packet
+            receipt = {
+                'goal_id': packet['goal_id'], 'task_contract': packet['task_contract'],
+                'chief': 'chief', 'children': [], 'builders': [],
+            }
+            on_prepared(receipt)
+            # Emulate the caller losing the return receipt after the write intent was saved.
+            raise ConnectionResetError('lost receipt')
+
+        def reconcile(receipt, remaining):
+            self.assertGreater(remaining, 0)
+            receipt['children'] = ['original', 'replacement']
+            receipt['recovery_count'] = 1
+            if adapter.stage == 'COMPLETED':
+                receipt['builders'] = ['replacement']
+                (self.root / 'ok').touch()
+            return adapter.stage
+
+        def usage(sessions):
+            adapter.metered_sessions.append(list(sessions))
+            return adapter.usage
+
+        adapter.dispatch = dispatch
+        adapter.reconcile_owned_round = reconcile
+        adapter.recorded_input = usage
+        return adapter
+
+    def test_resume_owned_round_reconciles_lost_receipt_without_new_dispatch(self):
+        self.write_contract()
+        adapter = self.owned_adapter()
+        c = Controller(self.root, self.path, adapter)
+        self.assertEqual(c.run(), 'BLOCKED')
+        self.assertEqual(c.s['pending_round'], 1)
+        packet = adapter.packet
+        self.assertEqual(packet['task_contract']['owner_role'], 'builder')
+        self.assertEqual(packet['task_budget']['recorded_input_before_round'], 25)
+        self.assertEqual(c.resume(), 'RECONCILE_REQUIRED')
+        self.assertEqual(c.resume(confirm_reconciled=True), 'BLOCKED')
+        self.assertEqual(adapter.calls, 1)
+        adapter.stage = 'COMPLETED'
+        self.assertEqual(c.resume(confirm_reconciled=True), 'PASS')
+        self.assertEqual(adapter.calls, 1)
+        self.assertIsNone(c.s['pending_round'])
+        self.assertEqual(c.s['recoveries'], 1)
+        self.assertEqual(adapter.metered_sessions[-1], ['chief', 'original', 'replacement'])
+
+    def test_owned_round_does_not_accept_over_budget_recovery_chain(self):
+        self.write_contract()
+        adapter = self.owned_adapter()
+        c = Controller(self.root, self.path, adapter)
+        self.assertEqual(c.run(), 'BLOCKED')
+        adapter.stage = 'COMPLETED'
+        adapter.usage = 101
+        self.assertEqual(c.resume(confirm_reconciled=True), 'BUDGET_LIMIT')
+        self.assertEqual(adapter.calls, 1)
+        self.assertEqual(adapter.metered_sessions[-1], ['chief', 'original', 'replacement'])
+
+    def test_contract_cannot_assign_builder_work_to_chief(self):
+        self.c['task_contract'] = {'task_id': 'BUILD', 'owner_role': 'chief', 'plan_version': 1}
+        self.write_contract()
+        with self.assertRaisesRegex(AssertionError, 'owner must be Builder'):
+            Controller(self.root, self.path, self.a)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -13,6 +13,7 @@ import {
 } from 'node:fs';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
+import {ownershipVerdict, verifyTransferReceipt} from './ownership.mjs';
 
 const VALID_UNBOUND = new Set(['auto_session', 'reject']);
 const MAX_SEEN_EVENTS = 2000;
@@ -130,8 +131,31 @@ function upgradeState(raw) {
     throw new TaskGuardStateError('invalid ledger root object');
   }
   if (raw.version === 2) {
-    if (!raw.tasks || typeof raw.tasks !== 'object' || !raw.sessions || typeof raw.sessions !== 'object') {
+    if (!raw.tasks || typeof raw.tasks !== 'object' || Array.isArray(raw.tasks)
+        || !raw.sessions || typeof raw.sessions !== 'object' || Array.isArray(raw.sessions)) {
       throw new TaskGuardStateError('corrupted v2 ledger structure');
+    }
+    for (const [taskId, task] of Object.entries(raw.tasks)) {
+      if (!task || typeof task !== 'object' || Array.isArray(task)) {
+        throw new TaskGuardStateError('invalid task record');
+      }
+      if (['owner_role', 'owner_session', 'delegated_by', 'owner_dispatch', 'plan_version']
+        .some(field => Object.hasOwn(task, field))) {
+        const valid = task.task_id === taskId
+          && ['owner_role', 'delegated_by', 'owner_dispatch']
+            .every(field => typeof task[field] === 'string' && task[field])
+          && Number.isSafeInteger(task.plan_version) && task.plan_version > 0
+          && task.plan_version === task.plan && Array.isArray(task.owner_sessions)
+          && new Set(task.owner_sessions).size === task.owner_sessions.length
+          && task.owner_sessions.every(session => typeof session === 'string'
+            && raw.sessions[session]?.task_id === taskId)
+          && (task.owner_session === null
+            ? task.owner_sessions.length === 0
+            : task.owner_sessions.at(-1) === task.owner_session
+              && raw.sessions[task.owner_session]?.task_id === taskId
+              && raw.sessions[task.owner_session]?.agent === task.owner_role);
+        if (!valid) throw new TaskGuardStateError('invalid task ownership record');
+      }
     }
     if (!Array.isArray(raw.seen_events)) raw.seen_events = [];
     return raw;
@@ -291,6 +315,37 @@ export function ledger(dir, rawPolicy = {}, {lockRetries = 40, lockWaitMs = 10} 
     return rec;
   }
 
+  function ownerBinding(state, task, session, role, {transfer = false} = {}) {
+    const record = state.sessions[session];
+    if (record) {
+      const other = state.tasks[record.task_id];
+      if (record.agent !== 'unknown' && record.agent !== role) throw Error('session role mismatch');
+      if (record.task_id !== task.task_id) {
+        const emptyAutoSession = record.binding_kind === 'auto_session' && other && !other.owner_role
+          && ['attempts', 'observe_attempts', 'rejections', 'total_rejections', 'bytes', 'progress']
+            .every(field => other[field] === 0);
+        const parentTransfer = transfer && session === task.delegated_by && role === 'chief'
+          && other && !other.owner_role && record.agent === role;
+        if (!emptyAutoSession && !parentTransfer) throw Error('session already belongs to another task');
+      }
+      if (!transfer && record.parent_session_id && record.parent_session_id !== task.delegated_by) {
+        throw Error('session parent mismatch');
+      }
+    }
+    state.sessions[session] = {
+      session_id: session, task_id: task.task_id, goal_id: task.goal_id,
+      parent_session_id: record?.parent_session_id ?? (session === task.delegated_by ? null : task.delegated_by),
+      agent: role, binding_kind: 'explicit',
+    };
+    task.owner_session = session;
+    if (!task.owner_sessions.includes(session)) task.owner_sessions.push(session);
+  }
+
+  function verifyOwner(task, {oldSession, role, planVersion}) {
+    if (!task?.owner_session || task.owner_session !== oldSession || task.owner_role !== role
+        || task.plan_version !== planVersion) throw Error('task ownership changed');
+  }
+
   return {
     policy,
     bind(session, task, {goalId = null, agent = 'unknown', parentSessionId = null} = {}) {
@@ -300,6 +355,14 @@ export function ledger(dir, rawPolicy = {}, {lockRetries = 40, lockWaitMs = 10} 
       parentSessionId = optionalKey(parentSessionId, 'parentSession');
       agent = optionalKey(agent, 'agent') ?? 'unknown';
       return transaction(s => {
+        const owned = s.tasks[task];
+        if (owned?.owner_role) {
+          if (owned.owner_session !== session || owned.owner_role !== agent
+              || (goalId && owned.goal_id !== goalId)) {
+            throw Error('owned task requires the ownership transition protocol');
+          }
+          return {session, task, goal_id: owned.goal_id, plan: owned.plan};
+        }
         if (Object.hasOwn(s.sessions, session)) {
           const existing = s.sessions[session];
           if (existing.binding_kind === 'explicit' && existing.task_id !== task) {
@@ -328,6 +391,130 @@ export function ledger(dir, rawPolicy = {}, {lockRetries = 40, lockWaitMs = 10} 
       });
     },
 
+    declareOwner(taskId, {parentSession, role, planVersion = 1, dispatchId, goalId = null, budget = null}) {
+      taskId = key(taskId, 'task');
+      parentSession = key(parentSession, 'parentSession');
+      role = key(role, 'owner role');
+      dispatchId = key(dispatchId, 'dispatch');
+      goalId = optionalKey(goalId, 'goal');
+      if (['chief', 'unknown'].includes(role)) throw Error('invalid delegated owner role');
+      if (budget !== null) {
+        const positive = ['started_at_ms', 'max_elapsed_ms', 'max_recorded_input', 'max_recoveries'];
+        const nonnegative = ['recorded_input_before_round', 'recoveries_before_round'];
+        if (typeof budget !== 'object' || Array.isArray(budget)
+            || Object.keys(budget).length !== positive.length + nonnegative.length
+            || !positive.every(field => Number.isSafeInteger(budget[field]) && budget[field] > 0)
+            || !nonnegative.every(field => Number.isSafeInteger(budget[field]) && budget[field] >= 0)) {
+          throw Error('invalid cumulative task budget');
+        }
+        budget = Object.fromEntries([...positive, ...nonnegative].map(field => [field, budget[field]]));
+      }
+      if (!Number.isSafeInteger(planVersion) || planVersion < 1) throw Error('invalid plan version');
+      return transaction(state => {
+        const known = state.tasks[taskId];
+        if (known) {
+          if (known.delegated_by === parentSession && known.owner_role === role
+              && known.owner_dispatch === dispatchId && known.plan_version === planVersion
+              && known.goal_id === goalId && (!budget
+                || JSON.stringify(budget) === JSON.stringify(known.owned_budget))) return known;
+          throw Error('task already exists; reconcile ownership');
+        }
+        if (state.sessions[parentSession]?.goal_id && goalId
+            && state.sessions[parentSession].goal_id !== goalId) throw Error('parent goal mismatch');
+        const task = defaultTask(taskId, {goalId, agent: role});
+        Object.assign(task, {
+          owner_role: role, owner_session: null, delegated_by: parentSession, owner_dispatch: dispatchId,
+          owner_sessions: [], plan: planVersion, plan_version: planVersion,
+          ...(budget ? {owned_budget: budget} : {}),
+        });
+        state.tasks[taskId] = task;
+        return task;
+      });
+    },
+
+    bindOwner(taskId, {parentSession, session, role, dispatchId}) {
+      taskId = key(taskId, 'task');
+      session = key(session, 'session');
+      return transaction(state => {
+        const task = state.tasks[taskId];
+        if (!task || task.delegated_by !== parentSession || task.owner_role !== role
+            || task.owner_dispatch !== dispatchId || session === parentSession) {
+          throw Error('dispatch receipt does not match the delegated task');
+        }
+        if (task.owner_session === session) return task;
+        if (task.owner_session !== null) throw Error('task already has an owner');
+        ownerBinding(state, task, session, role);
+        return task;
+      });
+    },
+
+    fenceForRecovery(taskId, {oldSession, role, planVersion, recoveryId}) {
+      taskId = key(taskId, 'task');
+      recoveryId = key(recoveryId, 'recovery');
+      return transaction(state => {
+        const task = state.tasks[taskId];
+        verifyOwner(task, {oldSession, role, planVersion});
+        if (task.owner_recovery && task.owner_recovery !== recoveryId) {
+          throw Error('another recovery is unresolved');
+        }
+        task.owner_recovery = recoveryId;
+        return task;
+      });
+    },
+
+    moveOwner(taskId, {oldSession, newSession, role, planVersion, recoveryId}) {
+      taskId = key(taskId, 'task');
+      newSession = key(newSession, 'new session');
+      recoveryId = key(recoveryId, 'recovery');
+      return transaction(state => {
+        const task = state.tasks[taskId];
+        if (task?.owner_session === newSession && task.owner_role === role
+            && task.plan_version === planVersion && task.owner_last_recovery?.id === recoveryId
+            && task.owner_last_recovery.from === oldSession && !task.owner_recovery) return task;
+        verifyOwner(task, {oldSession, role, planVersion});
+        if (task.owner_recovery !== recoveryId) throw Error('task is not fenced for this recovery');
+        if (newSession !== oldSession && task.owner_sessions.includes(newSession)) {
+          throw Error('replacement was previously a writer');
+        }
+        ownerBinding(state, task, newSession, role);
+        task.owner_last_recovery = {id: recoveryId, from: oldSession};
+        task.owner_recovery = null;
+        return task;
+      });
+    },
+
+    transferOwner(workspace, receiptPath, trustAnchor, anchorFingerprint) {
+      const receipt = verifyTransferReceipt(workspace, receiptPath, trustAnchor, anchorFingerprint);
+      const taskId = key(receipt.task_id, 'task');
+      const oldSession = key(receipt.old_session, 'old session');
+      const newSession = key(receipt.new_session, 'new session');
+      const role = key(receipt.old_role, 'old role');
+      const approvalId = key(receipt.approval_id, 'approval');
+      return transaction(state => {
+        const task = state.tasks[taskId];
+        verifyOwner(task, {oldSession, role, planVersion: receipt.old_plan_version});
+        if (task.owner_recovery || task.delegated_by !== newSession || task.owner_role === 'chief'
+            || receipt.new_plan_version !== task.plan_version + 1
+            || task.owner_sessions.includes(newSession)) {
+          throw Error('ownership approval does not match a transferable task');
+        }
+        const sibling = Object.values(state.tasks).find(candidate =>
+          candidate.task_id !== taskId && candidate.delegated_by === newSession && candidate.owner_role);
+        if (sibling) throw Error('Chief session has another delegated task; isolation required');
+        ownerBinding(state, task, newSession, 'chief', {transfer: true});
+        task.owner_role = 'chief';
+        task.plan = receipt.new_plan_version;
+        task.plan_version = receipt.new_plan_version;
+        task.owner_transfer = {approvalId, paths: receipt.paths, planVersion: receipt.new_plan_version};
+        return task;
+      });
+    },
+
+    checkOwner(session, details) {
+      if (session != null) session = key(session, 'session');
+      return transaction(state => ownershipVerdict(state, session, details), {write: false});
+    },
+
     registerSession(session, {parentID = null, agent = 'unknown', goalID = null, eventID = null} = {}) {
       session = key(session, 'session');
       parentID = optionalKey(parentID, 'parentSession');
@@ -353,7 +540,9 @@ export function ledger(dir, rawPolicy = {}, {lockRetries = 40, lockWaitMs = 10} 
       return transaction(s => {
         const t = s.tasks[task];
         if (!t || plan !== t.plan + 1) throw new Error('invalid plan version');
+        if (t.owner_recovery) throw Error('reconcile recovery before approving a new plan');
         t.plan = plan;
+        if (t.owner_role) t.plan_version = plan;
         t.rejections = 0;
         t.approval = evidence.slice(0, 512);
         return {task, plan: t.plan, rejections: t.rejections};

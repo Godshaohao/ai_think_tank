@@ -84,7 +84,7 @@ export function classifyError(error) {
   const combined = `${type} ${code} ${msg}`;
 
   // 1. Policy rejections NEVER enter network retry
-  if (/POLICY_REJECTION|UNBOUND|SPLIT_REQUIRED|REVIEW_REQUIRED|REPLAN_REQUIRED|PROTECTED_STATE_WRITE|STATE_UNAVAILABLE/i.test(combined)) {
+  if (/POLICY_REJECTION|UNBOUND|SPLIT_REQUIRED|REVIEW_REQUIRED|REPLAN_REQUIRED|PROTECTED_STATE_WRITE|STATE_UNAVAILABLE|TASK_OWNER_[A-Z_]+|DISPATCH_(?:IDENTITY|OWNERSHIP)_[A-Z_]+|DUPLICATE_DISPATCH_BLOCKED/i.test(combined)) {
     return {retryable: false, category: 'NON_RETRYABLE_POLICY', status};
   }
   // 2. Auth / permission errors NEVER enter network retry

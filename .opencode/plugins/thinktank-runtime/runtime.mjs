@@ -1,11 +1,12 @@
 import {readFileSync,mkdirSync,lstatSync,writeFileSync,realpathSync} from 'node:fs';
-import {join,resolve,relative} from 'node:path';
+import {join,resolve,relative,isAbsolute} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {assess,policy as generationPolicy} from './generation.mjs';
 import {classify,policy as contextPolicy,usage} from './context.mjs';
 import {decide,normalizeRetryPolicy} from './retry.mjs';
 import {ledger,TaskGuardStateError} from './task-guard.mjs';
-import {appendRuntimeEvent,dispatchLedger,evaluateLayeredRecovery} from './dispatch.mjs';
+import {appendRuntimeEvent,dispatchLedger} from './dispatch.mjs';
+import {createRecoveryExecutor} from './recovery-executor.mjs';
 const base=JSON.parse(readFileSync(new URL('./policy.json',import.meta.url),'utf8'));
 const bytes=s=>Buffer.byteLength(s,'utf8');
 export function preview(s,limit,ref,{saved=true}={}){
@@ -22,11 +23,14 @@ function targetsProtectedState(tool,input,root,dir){
  const candidates=[];
  for(const k of ['path','filePath','file_path','target']){if(typeof input?.[k]==='string')candidates.push(input[k]);}
  if(tool==='apply_patch'&&typeof input?.patchText==='string'){
-  for(const m of input.patchText.matchAll(/^\*\*\* (?:Update|Add|Delete) File: (.+)$/gm))candidates.push(m[1].trim());
+  for(const m of input.patchText.matchAll(/^\*\*\* (?:(?:Update|Add|Delete) File|Move to): (.+)$/gm))candidates.push(m[1].trim());
  }
  for(const c of candidates){
-  const full=resolve(root,c);const rel=relative(dir,full);
-  if(rel===''||(!rel.startsWith('..')&&!rel.startsWith('/')))return true;
+  const full=resolve(root,c);
+  for(const protectedPath of [dir,join(root,'.thinktank','goal-runtime')]){
+   const rel=relative(protectedPath,full);
+   if(rel===''||(!isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('../')))return true;
+  }
  }
  return false;
 }
@@ -41,7 +45,7 @@ function formatTaskError(t,r){
 const PERSISTED_KINDS=new Set([
  'loaded','retry','failure','session_recovery_triggered','recovery_evidence',
  'dispatch_intent','dispatch_state','dispatch_reconcile','host_event',
- 'task_session_registered','task_generation','task_guard_error','task_guard_protection',
+ 'task_session_registered','task_generation','task_guard_error','task_guard_protection','task_ownership',
  'context','quota_exceeded','output_preservation_failed','event_stream_failed',
 ]);
 export async function setupRuntime(ctx,{
@@ -51,7 +55,7 @@ export async function setupRuntime(ctx,{
  report=x=>console.error('[thinktank-v2]',JSON.stringify(x)),
  config=base, quota=64*1024*1024, writeEvidence=writeFileSync,
  persistEvents=true, random=Math.random, now=Date.now,
- onSessionRecovery=null,
+ recoveryAdapter,
 }={}){
  if(mode==='disabled')return;
  if(!['observe','enforce'].includes(mode))throw Error('invalid runtime mode');
@@ -66,10 +70,14 @@ export async function setupRuntime(ctx,{
  const recoveryPolicy={...(config.recovery??{})};
  const workspaceRoot=realpathSync(ctx.location.directory);
  const dir=mode==='enforce'||taskMode!=='disabled'||persistEvents?privateDir(workspaceRoot):null;
- const tasks=taskMode==='disabled'?null:ledger(dir,taskPolicy);
+ const ownership=dir?ledger(dir,taskPolicy):null;
+ const tasks=taskMode==='disabled'?null:ownership;
  const dispatches=dir?dispatchLedger(dir):null;
+ const recovery=mode==='enforce'&&ownership?createRecoveryExecutor({
+  directory:dir,workspace:workspaceRoot,taskLedger:ownership,policy:recoveryPolicy,adapter:recoveryAdapter,now,
+ }):null;
  const registrations=[],abort=new AbortController(),seen=new Set(),failures=new Map();
- const requestAttempts=new Map(),recoveryCounts=new Map(),inflightDispatches=new Map();
+ const requestAttempts=new Map(),inflightDispatches=new Map(),terminalEvents=new Map();
  let streamHealthy=true,stored=0;
  const emit=x=>{
   report(x);
@@ -78,7 +86,27 @@ export async function setupRuntime(ctx,{
   }
  };
  const hook=async(domain,name,fn)=>{const r=await domain.hook(name,fn);registrations.push(r);};
- const cleanup=async()=>{abort.abort();for(const r of registrations.reverse())await r.dispose();};
+ const recoveryWork=new Set();
+ const cleanup=async()=>{
+  abort.abort();
+  for(const r of registrations.reverse())await r.dispose();
+  await Promise.allSettled([...recoveryWork]);
+ };
+ const observeRecovery=async (operation,input)=>{
+  if(!recovery||abort.signal.aborted)return;
+  try{
+   for(const item of await recovery[operation](input))emit({kind:'recovery_evidence',...item});
+  }catch{
+   emit({kind:'recovery_evidence',session:input?.session??null,code:'RECOVERY_BLOCKED',reason:'execution_or_state_error'});
+  }
+ };
+ const enqueueRecovery=(operation,input)=>{
+  if(!recovery||abort.signal.aborted)return;
+  const work=observeRecovery(operation,input);
+  recoveryWork.add(work);
+  void work.finally(()=>recoveryWork.delete(work));
+ };
+
  try{
  await hook(ctx.tool,'execute.before',e=>{
   if(targetsProtectedState(e.tool,e.input,workspaceRoot,dir)){
@@ -87,28 +115,24 @@ export async function setupRuntime(ctx,{
    if(mode==='enforce')throw Error(`ThinkTank POLICY_REJECTION ${JSON.stringify(detail)}: direct modification of runtime-v2 state/ledger is prohibited; use trusted admin.mjs.`);
    return;
   }
-  // Track delegation intent for subagent/task launches before execution (prevents duplicate Builders)
-  if(dispatches&&['subagent','task'].includes(e.tool)){
-   const dispatchId=e.input?.dispatch_id??e.callID??`disp_${randomUUID().slice(0,8)}`;
-   const targetAgent=e.input?.agent??e.input?.subagent_type??'builder';
-   const taskId=e.input?.task_id??`${targetAgent}_${dispatchId}`;
-   const parentSessionId=e.sessionID??'unknown_parent';
-   const existing=dispatches.get(dispatchId);
-   if(existing&&existing.state!=='DISPATCH_FAILED'){
-    const detail={code:'DUPLICATE_DISPATCH_BLOCKED',dispatchId,state:existing.state,childSessionId:existing.child_session_id};
-    emit({kind:'dispatch_reconcile',...detail});
-    if(mode==='enforce')throw Error(`ThinkTank DUPLICATE_DISPATCH_BLOCKED ${JSON.stringify(detail)}: reconcile real child session state before re-dispatching.`);
-   }else{
-    try{
-     if(!existing)dispatches.plan({dispatchId,goalId:e.input?.goal_id??null,taskId,parentSessionId,agent:targetAgent});
-     dispatches.transition(dispatchId,'DISPATCHING');
-     inflightDispatches.set(e.callID??e.input?.dispatch_id??`${parentSessionId}:latest`,dispatchId);
-    }catch(err){
-     emit({kind:'dispatch_reconcile',dispatchId,outcome:'PLAN_OR_TRANSITION_ERROR',reason:err?.message??String(err)});
+  if(ownership){
+   let verdict;
+   try {
+    verdict=ownership.checkOwner(e.sessionID,{role:e.agent,parentSession:e.parentID,tool:e.tool,args:e.input,workspace:workspaceRoot});
+   } catch {
+    verdict={blocked:true,code:'STATE_UNAVAILABLE'};
+   }
+   if(verdict.blocked){
+    emit({kind:'task_ownership',session:e.sessionID??null,tool:e.tool,code:verdict.code});
+    if(mode==='enforce'){
+     if(verdict.code==='STATE_UNAVAILABLE')throw Error('ThinkTank STATE_UNAVAILABLE: inspect task ownership ledger');
+     throw Error(`ThinkTank POLICY_REJECTION ${verdict.code}: task ownership denies this operation`);
     }
    }
   }
-  const r=assess(e.tool,e.input,gp);if(!r)return;emit({kind:'generation',...r});
+  const r=assess(e.tool,e.input,gp);
+  if(r) {
+  emit({kind:'generation',...r});
   if(tasks){
    let t;
    try{
@@ -124,20 +148,66 @@ export async function setupRuntime(ctx,{
    if(t.blocked)throw Error(formatTaskError(t,r));
   }
   if(mode==='enforce'&&!r.allowed)throw Error(`ThinkTank SPLIT_REQUIRED ${JSON.stringify({code:'SPLIT_REQUIRED',tool:r.tool,actual_bytes:r.bytes,limit:r.limit})}: split operation by logical unit; do not repeat identical arguments.`);
+  }
+  if(dispatches&&['subagent','task'].includes(e.tool)){
+   const parentSessionId=e.sessionID;
+   const targetAgent=e.input?.agent??e.input?.subagent_type;
+   const key=e.callID??e.input?.dispatch_id;
+   const reject=code=>{
+    emit({kind:'dispatch_reconcile',code,session:parentSessionId??null});
+    if(mode==='enforce')throw Error(`ThinkTank ${code}: reconcile delegation ownership before dispatch`);
+   };
+   if(!parentSessionId||!targetAgent||!key){reject('DISPATCH_IDENTITY_UNAVAILABLE');return;}
+   // A trusted Goal predeclares its task. A host tool need not accept extra Task ID fields.
+   const owned=Object.values(ownership.status().tasks);
+   const pending=owned.filter(t=>t.delegated_by===parentSessionId&&t.owner_role===targetAgent&&!t.owner_session);
+   const requested=e.input?.task_id;
+   if(pending.length>1&&!requested){reject('DISPATCH_IDENTITY_AMBIGUOUS');return;}
+   const prepared=requested?pending.find(t=>t.task_id===requested):pending[0];
+   if(pending.length&&!prepared){reject('DISPATCH_IDENTITY_AMBIGUOUS');return;}
+   const dispatchId=prepared?.owner_dispatch??e.input?.dispatch_id??key;
+   const taskId=prepared?.task_id??requested??`${targetAgent}_${dispatchId}`;
+   const existing=dispatches.get(dispatchId);
+   if(existing&&(existing.state!=='DISPATCH_FAILED'||existing.child_session_id)){
+    reject('DUPLICATE_DISPATCH_BLOCKED');
+    return;
+   }
+   const related=dispatches.list().find(row=>row.task_id===taskId&&row.dispatch_id!==dispatchId
+    ||(!prepared&&row.dispatch_id!==dispatchId&&row.parent_session_id===parentSessionId
+      &&row.agent===targetAgent&&row.state!=='DISPATCH_FAILED'));
+   if(related){reject('DUPLICATE_DISPATCH_BLOCKED');return;}
+   try{
+    if(!prepared)ownership.declareOwner(taskId,{parentSession:parentSessionId,role:targetAgent,
+     planVersion:1,dispatchId,goalId:e.input?.goal_id??null});
+    if(!existing)dispatches.plan({dispatchId,goalId:prepared?.goal_id??e.input?.goal_id??null,
+     taskId,parentSessionId,agent:targetAgent});
+    dispatches.transition(dispatchId,'DISPATCHING');
+    inflightDispatches.set(key,dispatchId);
+   }catch{
+    reject('DISPATCH_OWNERSHIP_UNAVAILABLE');
+   }
+  }
  });
  await hook(ctx.tool,'execute.after',e=>{
   if(dispatches&&['subagent','task'].includes(e.tool)){
-   const parentSessionId=e.sessionID??'unknown_parent';
-   const key=e.callID??e.input?.dispatch_id??`${parentSessionId}:latest`;
-   const dispatchId=inflightDispatches.get(key)??e.input?.dispatch_id??null;
+   const key=e.callID??e.input?.dispatch_id;
+   const dispatchId=inflightDispatches.get(key);
    if(dispatchId){
     inflightDispatches.delete(key);
     const childId=e.result?.metadata?.sessionID??e.result?.metadata?.sessionId??e.result?.sessionID??null;
+    const record=dispatches.get(dispatchId);
     try{
-     if(e.status==='completed'&&childId)dispatches.transition(dispatchId,'DISPATCHED',{childSessionId:childId});
-     else if(e.status==='failed')dispatches.transition(dispatchId,'DISPATCH_UNKNOWN',{error:e.error?.message??'tool_failed_unknown_child'});
-     else dispatches.transition(dispatchId,'DISPATCH_UNKNOWN',{reason:'missing_child_session_id'});
-    }catch{ /* already reconciled */ }
+     if(e.status==='completed'&&childId&&record.parent_session_id===e.sessionID){
+      ownership.bindOwner(record.task_id,{parentSession:record.parent_session_id,session:childId,
+       role:record.agent,dispatchId});
+      if(!['RUNNING','COMPLETED'].includes(record.state)){
+       dispatches.transition(dispatchId,'DISPATCHED',{childSessionId:childId});
+      }
+     }else dispatches.transition(dispatchId,'DISPATCH_UNKNOWN',{reason:'missing_confirmed_child'});
+    }catch{
+     try{dispatches.transition(dispatchId,'DISPATCH_UNKNOWN',{reason:'ownership_receipt_invalid'});}catch{}
+     emit({kind:'dispatch_reconcile',code:'DISPATCH_OWNERSHIP_UNAVAILABLE',dispatchId});
+    }
    }
   }
   if(e.status!=='completed'||!Object.hasOwn(config.output,e.tool))return;
@@ -197,26 +267,77 @@ export async function setupRuntime(ctx,{
   });
   if(mode==='enforce'&&r.decision)e.decision=r.decision;
   if(r.retryExhausted){
-   const used=recoveryCounts.get(sid)??0;
-   const gate=evaluateLayeredRecovery({
-    layer:'SESSION_RECOVERY',
-    recoveriesUsed:used,
-    elapsedMs:e.elapsedMs??0,
-    recordedInput:e.recordedInput??0,
-    maxRecordedInput:e.maxRecordedInput??Infinity,
-    progressedSinceLastRecovery:e.progressedSinceLastRecovery??true,
-    policy:recoveryPolicy,
-   });
-   emit({kind:'session_recovery_triggered',session:sid,category:r.category,actualAttempts:r.actualAttempts??observed,...gate});
-   if(gate.allowed&&typeof onSessionRecovery==='function'){
-    recoveryCounts.set(sid,used+1);
-    await onSessionRecovery({session:sid,reason:r.reason,category:r.category,recoveryIndex:used+1});
+   emit({kind:'session_recovery_triggered',session:sid,category:r.category,
+    actualAttempts:r.actualAttempts??observed,mode});
+   if(mode==='enforce'){
+    await observeRecovery('request',{
+     session:sid,reason:r.reason,category:r.category,actualAttempts:r.actualAttempts??observed,
+    });
+    const eventId=terminalEvents.get(sid);
+    if(eventId)enqueueRecovery('terminal',{session:sid,eventId});
    }
   }
  });
  const types=['session.step.ended','session.step.failed','session.execution.started','session.execution.succeeded','session.execution.failed','session.execution.interrupted','session.created','session.deleted','session.compaction.ended','session.compaction.failed','session.usage.updated'];
  const stream=ctx.event.subscribe({types,signal:abort.signal});
- void(async()=>{try{for await(const e of stream){if(abort.signal.aborted)break;if(typeof e.id!=='string'||seen.has(e.id))continue;seen.add(e.id);if(seen.size>100000){streamHealthy=false;emit({kind:'event_capacity_exceeded'});break;}const d=e.data??{},session=d.sessionID??d.info?.id;if(typeof session!=='string'){emit({kind:'event_schema_unknown',type:e.type,keys:Object.keys(d)});continue;}emit({kind:'host_event',type:e.type,session,id:e.id});if(e.type==='session.created'&&tasks){try{const reg=tasks.registerSession(session,{parentID:d.parentID??d.info?.parentID??null,agent:d.agent??d.info?.agent??'unknown',goalID:d.goalID??null,eventID:e.id});emit({kind:'task_session_registered',...reg});}catch(err){emit({kind:'task_guard_error',code:'STATE_UNAVAILABLE',message:err?.message??String(err),session});}}if(e.type==='session.step.ended'){const n=usage(d.tokens,cp.usageMode);emit({kind:'context',session,input:n,usageMode:cp.usageMode,action:classify(n,d.agent,cp)});failures.set(session,0);requestAttempts.set(session,0);}if(e.type==='session.step.failed'&&d.error?.type==='provider.transport'){const n=(failures.get(session)??0)+1;failures.set(session,n);emit({kind:'failure',code:'PROVIDER_TRANSPORT_ERROR',session,count:n,action:n>=config.failure.stop_after?'STOP_REVIEW':n>=config.failure.review_after?'CHANGE_STRATEGY':'CHECK_STATE'});}if(e.type==='session.deleted'){failures.delete(session);requestAttempts.delete(session);recoveryCounts.delete(session);}}}catch{if(!abort.signal.aborted)emit({kind:'event_stream_failed'});}finally{streamHealthy=false;}})();
- emit({kind:'loaded',mode,taskMode,unboundPolicy:tasks?.policy.unbound_policy??'disabled',maxRetries:rp.max_retries,version:ctx.app.version});return cleanup;
+ void (async()=>{
+  try{
+   for await(const e of stream){
+    if(abort.signal.aborted)break;
+    if(typeof e.id!=='string'||seen.has(e.id))continue;
+    seen.add(e.id);
+    if(seen.size>100000){streamHealthy=false;emit({kind:'event_capacity_exceeded'});break;}
+    const d=e.data??{},session=d.sessionID??d.info?.id;
+    if(typeof session!=='string'){emit({kind:'event_schema_unknown',type:e.type,keys:Object.keys(d)});continue;}
+    emit({kind:'host_event',type:e.type,session,id:e.id});
+    if(e.type==='session.created'&&ownership){
+     const parentID=d.parentID??d.info?.parentID??null;
+     const role=d.agent??d.info?.agent;
+     try{
+      const candidates=parentID&&role?dispatches.list().filter(rec=>
+       rec.parent_session_id===parentID&&rec.agent===role
+       &&['DISPATCHING','DISPATCH_UNKNOWN'].includes(rec.state)
+       &&!rec.child_session_id):[];
+      // A parent/role match alone is not a receipt. Require a verified host operation ID.
+      const bound=candidates.find(rec=>d.dispatchID===rec.dispatch_id);
+      if(bound){
+       ownership.bindOwner(bound.task_id,{parentSession:parentID,session,role,dispatchId:bound.dispatch_id});
+       dispatches.transition(bound.dispatch_id,'RUNNING',{childSessionId:session});
+      }else if(tasks){
+       const reg=tasks.registerSession(session,{parentID,agent:role??'unknown',goalID:d.goalID??null,eventID:e.id});
+       emit({kind:'task_session_registered',...reg});
+      }
+     }catch{emit({kind:'task_guard_error',code:'STATE_UNAVAILABLE',session});}
+    }
+    if(e.type==='session.execution.failed'||e.type==='session.execution.interrupted'){
+     terminalEvents.set(session,e.id);
+     enqueueRecovery('terminal',{session,eventId:e.id});
+     enqueueRecovery('reconcile',{session});
+    }
+    if(e.type==='session.execution.started'||e.type==='session.execution.succeeded'){
+     terminalEvents.delete(session);
+     enqueueRecovery('reconcile',{session});
+    }
+    if(e.type==='session.step.ended'){
+     const n=usage(d.tokens,cp.usageMode);
+     emit({kind:'context',session,input:n,usageMode:cp.usageMode,action:classify(n,d.agent,cp)});
+     failures.set(session,0);
+     requestAttempts.set(session,0);
+    }
+    if(e.type==='session.step.failed'&&d.error?.type==='provider.transport'){
+     const n=(failures.get(session)??0)+1;
+     failures.set(session,n);
+     emit({kind:'failure',code:'PROVIDER_TRANSPORT_ERROR',session,count:n,
+      action:n>=config.failure.stop_after?'STOP_REVIEW':n>=config.failure.review_after?'CHANGE_STRATEGY':'CHECK_STATE'});
+    }
+    if(e.type==='session.deleted'){failures.delete(session);requestAttempts.delete(session);terminalEvents.delete(session);}
+   }
+  }catch{if(!abort.signal.aborted)emit({kind:'event_stream_failed'});}
+  finally{streamHealthy=false;}
+ })();
+ enqueueRecovery('reconcile',{});
+ emit({kind:'loaded',mode,taskMode,unboundPolicy:tasks?.policy.unbound_policy??'disabled',
+  maxRetries:rp.max_retries,version:ctx.app.version,recoveryExecutor:recovery?.available===true});
+ return cleanup;
  }catch(e){await cleanup();throw e;}
 }

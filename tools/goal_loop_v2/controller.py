@@ -10,6 +10,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import subprocess
 import time
 import uuid
@@ -67,6 +68,15 @@ def load_contract(path: Path, root: Path) -> tuple[dict, dict[str, str]]:
         assert type(budget.get(k)) is int and budget[k] > 0, f"invalid budget.{k}"
     if 'max_recoveries' in budget:
         assert type(budget['max_recoveries']) is int and budget['max_recoveries'] > 0, 'invalid budget.max_recoveries'
+    task = c.get('task_contract')
+    if task is not None:
+        assert isinstance(task, dict), 'invalid task_contract'
+        assert isinstance(task.get('task_id'), str) and re.fullmatch(
+            r'[A-Za-z0-9_-]{1,80}', task['task_id']
+        ), 'invalid task_contract.task_id'
+        assert task.get('owner_role') == 'builder', 'Goal implementation owner must be Builder'
+        assert task.get('owner_session') is None, 'host determines task_contract.owner_session'
+        assert type(task.get('plan_version')) is int and task['plan_version'] > 0, 'invalid task plan'
     verify_assets = c.get('verify_assets', [])
     assert isinstance(verify_assets, list), 'verify_assets must be a list'
     files = [path, Path(c['goal_file']), *[Path(x) for x in verify_assets]]
@@ -106,6 +116,10 @@ def read_task_guard_summary(root: Path, goal_id: str | None = None) -> dict | No
         entry = {
             'goal_id': t.get('goal_id'),
             'agent': t.get('agent'),
+            'owner_role': t.get('owner_role'),
+            'owner_session': t.get('owner_session'),
+            'owner_sessions': t.get('owner_sessions', []),
+            'plan_version': t.get('plan_version'),
             'plan': t.get('plan', 1),
             'rejections': rej,
             'total_rejections': t.get('total_rejections', rej),
@@ -299,6 +313,8 @@ def get_status(workspace: str | Path, contract_path: str | Path | None = None) -
         'sessions': state.get('sessions', []) if state else [],
         'stall': state.get('stall', 0) if state else 0,
         'recoveries': state.get('recoveries', 0) if state else 0,
+        'pending_round': state.get('pending_round') if state else None,
+        'owned_task': (state.get('receipt') or {}).get('task_contract') if state else None,
         'regression': state.get('regression', False) if state else False,
         'reason': state.get('reason') if state else last_verify.get('reason'),
         'event_count': event_count,
@@ -352,13 +368,13 @@ class Controller:
             self.s['verify_error'] = err
         return result
 
-    def _task_guard_paused(self) -> list[str]:
+    def _task_guard_paused(self, task_id: str | None = None) -> list[str]:
         """Check whether any active task for this goal is paused in Task Guard."""
         summary = read_task_guard_summary(self.root, goal_id=self.c['goal_id'])
         if summary and summary.get('status') == 'STATE_UNAVAILABLE':
             raise RuntimeError('Task Guard ledger unavailable: ' + str(summary.get('reason')))
         if summary and summary.get('paused_tasks'):
-            return list(summary['paused_tasks'])
+            return [item for item in summary['paused_tasks'] if task_id is None or item == task_id]
         return []
 
     def run(self) -> str:
@@ -421,6 +437,24 @@ class Controller:
             phase = self.s.get('phase')
             if phase == 'PASS':
                 return 'PASS'
+            if self.s.get('pending_round') is not None or (
+                getattr(self.a, 'requires_task_ownership', False)
+                and (phase in {'DISPATCHING', 'WAITING', 'RECOVERING'} or self.s.get('receipt'))
+                and phase != 'READY'
+            ):
+                if not confirm_reconciled:
+                    return 'RECONCILE_REQUIRED'
+                if not self.intact():
+                    return self.stop('BLOCKED', 'protected inputs changed before resume')
+                try:
+                    pending = self.s.get('pending_round')
+                    receipt = self.s.get('receipt')
+                    if pending is None or not isinstance(receipt, dict) or not receipt.get('task_contract'):
+                        return self.stop('BLOCKED', 'unresolved dispatch lacks a durable task receipt')
+                    outcome = self.finish_owned_round(receipt)
+                    return self.loop() if outcome is None else outcome
+                except Exception as e:
+                    return self.stop('BLOCKED', type(e).__name__ + ': ' + str(e)[:500])
             if phase == 'READY':
                 try:
                     return self.loop()
@@ -479,6 +513,66 @@ class Controller:
         self.save(phase, reason=reason)
         return phase
 
+    def task_packet(self, round_number: int) -> dict:
+        approved = self.c.get('task_contract') or {}
+        seed = approved.get('task_id')
+        if seed is None:
+            goal = self.c['goal_id'].encode('utf-8')
+            seed = 'goal-' + hashlib.sha256(goal).hexdigest()[:16]
+        return {
+            'task_id': f"{seed}-v{self.c['version']}-r{round_number}",
+            'owner_role': 'builder',
+            'owner_session': None,
+            'plan_version': approved.get('plan_version', 1),
+            'dispatch_id': f"{seed}-v{self.c['version']}-r{round_number}-dispatch",
+        }
+
+    def finish_owned_round(self, receipt: dict) -> str | None:
+        """Reconcile only the existing logical task, then return to independent verification."""
+        budget = self.c['budget']
+        elapsed = time.time() - self.s['started']
+        remaining = budget['max_seconds'] - elapsed
+        if remaining <= 0:
+            return self.stop('BUDGET_LIMIT', 'elapsed while reconciling existing task')
+        task = receipt['task_contract']
+        round_number = self.s['pending_round']
+        if task != self.task_packet(round_number) or receipt.get('goal_id') != self.c['goal_id']:
+            return self.stop('BLOCKED', 'owned receipt does not match the approved round')
+        outcome = self.a.reconcile_owned_round(receipt, remaining)
+        children, builders = receipt.get('children'), receipt.get('builders')
+        chief = receipt.get('chief')
+        if (not isinstance(chief, str) or not chief
+            or not isinstance(children, list) or not all(isinstance(s, str) and s for s in children)
+            or not isinstance(builders, list) or not all(isinstance(s, str) and s for s in builders)
+            or chief in children or not set(builders) <= set(children)):
+            return self.stop('BLOCKED', 'invalid owned reconciliation receipt')
+        sessions = list(dict.fromkeys(self.s.get('sessions', []) + [chief] + children))
+        observed = receipt.get('recovery_count', 0)
+        counted = self.s.get('round_recovery_count', 0)
+        if type(observed) is not int or observed < 0:
+            return self.stop('BLOCKED', 'invalid recovery count')
+        recoveries = self.s.get('recoveries', 0) + max(0, observed - counted)
+        self.save('WAITING', receipt=receipt, chief=chief, sessions=sessions,
+                  recoveries=recoveries, round_recovery_count=max(observed, counted))
+        if recoveries > budget.get('max_recoveries', 2):
+            return self.stop('BUDGET_LIMIT', 'cumulative recovery limit')
+        if outcome != 'COMPLETED':
+            phase = outcome if outcome in ('REPLAN_REQUIRED', 'BLOCKED') else 'BLOCKED'
+            return self.stop(phase, receipt.get('reconcile_reason') or 'owned task completion unconfirmed')
+        if len(builders) != 1 or self.a.completed_builders(receipt) is not True:
+            return self.stop('BLOCKED', 'no authoritative owned Builder completion')
+        if not self.intact() or self.a.quiescent(sessions) is not True:
+            return self.stop('BLOCKED', 'writer or verification assets not reconciled')
+        usage = self.a.recorded_input(sessions)
+        if type(usage) is not int or usage < 0:
+            return self.stop('BLOCKED', 'task usage unknown after reconciliation')
+        if usage > budget['max_recorded_input'] or time.time() - self.s['started'] > budget['max_seconds']:
+            return self.stop('BUDGET_LIMIT', 'cumulative task budget exceeded')
+        if self._task_guard_paused(task['task_id']):
+            return self.stop('REPLAN_REQUIRED', 'owned task paused by Task Guard')
+        self.save('READY', round=round_number, pending_round=None, recorded_input=usage)
+        return None
+
     def loop(self) -> str:
         b = self.c['budget']
         while True:
@@ -523,9 +617,10 @@ class Controller:
                 return self.stop(final_phase, 'functional acceptance passed; budget ' + budget_status)
             if 'FAIL' not in required.values():
                 return self.stop('USER_REVIEW', 'human AC pending')
-            paused = self._task_guard_paused()
-            if paused:
-                return self.stop('REPLAN_REQUIRED', f"task guard paused tasks: {paused}")
+            if not getattr(self.a, 'requires_task_ownership', False):
+                paused = self._task_guard_paused()
+                if paused:
+                    return self.stop('REPLAN_REQUIRED', f"task guard paused tasks: {paused}")
             if self.s['round'] >= b['max_rounds']:
                 return self.stop('BUDGET_LIMIT', 'rounds')
             if stall >= b['stall_rounds']:
@@ -555,9 +650,33 @@ class Controller:
                 'evidence_dir': str(self.dir),
                 'chief': self.s['chief'],
             }
+            ownership_required = getattr(self.a, 'requires_task_ownership', False)
+            if ownership_required:
+                packet['task_contract'] = self.task_packet(packet['round'])
+                packet['task_budget'] = {
+                    'started_at_ms': int(self.s['started'] * 1000),
+                    'max_elapsed_ms': b['max_seconds'] * 1000,
+                    'max_recorded_input': b['max_recorded_input'],
+                    'max_recoveries': b.get('max_recoveries', 2),
+                    'recorded_input_before_round': usage,
+                    'recoveries_before_round': self.s.get('recoveries', 0),
+                }
             if len(json.dumps(packet, ensure_ascii=False).encode('utf-8')) > 12000:
                 return self.stop('BLOCKED', 'handoff too large')
             self.save('DISPATCHING', packet=packet)
+            if ownership_required:
+                self.save('DISPATCHING', pending_round=packet['round'], receipt=None,
+                          round_recovery_count=0)
+
+                def record_prepared(receipt: dict) -> None:
+                    self.save('DISPATCHING', chief=receipt['chief'], receipt=receipt)
+
+                receipt = self.a.dispatch(packet, on_prepared=record_prepared)
+                self.save('WAITING', receipt=receipt)
+                outcome = self.finish_owned_round(receipt)
+                if outcome is not None:
+                    return outcome
+                continue
             receipt = self.a.dispatch(packet)
             chief = receipt['chief']
             children = receipt['children']

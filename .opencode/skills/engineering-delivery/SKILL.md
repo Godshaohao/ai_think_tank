@@ -123,3 +123,8 @@ description: "用于目标已确认后的真实代码/脚本实现、HPC/EDA 迁
 
 ### 跨工具生成预算
 正常逻辑分段允许；默认 `auto_session` 下普通交互会话自动登记独立任务，不因未预绑定拦截正常命令；严格模式 `reject` 须派发前可信预绑定。区分 `UNBOUND`、`SPLIT_REQUIRED`、`REVIEW_REQUIRED`、`REPLAN_REQUIRED`、`STATE_UNAVAILABLE` 与 `PROVIDER_TRANSPORT_ERROR`；三次超限仅暂停该任务写入（不阻断只读诊断与其他独立 Builder），无关成功不清零，须可信 `admin.mjs approve` 递增 plan 恢复。短命令生成大型产物不受累计写盘配额限制。详见 `docs/TASK_GUARD.md`。
+
+
+## V2 恢复与所有权
+
+维护同一任务所有者。失败或失联后旧会话不得继续写，Chief 可诊断、记录、拆分及重新规划。接管须有独立的可信授权、旧写入者静默证据和一组限定的工作区写入路径。

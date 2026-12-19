@@ -59,3 +59,7 @@ PYTHONPATH=tools python3 -B -m goal_loop_v2 resume \
 
 - 离线测试：`python3 -B tools/run_all_tests.py`（覆盖 `tests/test_controller.py` 19 项 V2/迁移自 V1 回归用例、`tests/test_v2_adapter.py` 7 项适配器用例、`tests/test-resilience-v2.mjs` 故障注入与恢复用例及全部 Runtime V2 测试）。
 - **`NOT_TESTED / BLOCKED`（环境受限）**：当前离线/外网环境未安装真实内网 OpenCode 2.5.0 二进制，真实宿主插件加载、父子 Session API、后台完成事件、Usage/Cache 实测口径、Compaction/Abort/Recovery 宿主接口、同 UID 权限隔离及真实工程端到端 Goal Loop 均尚未实测，禁止将模拟测试冒充真实宿主验收。
+
+### 委托与恢复证据
+
+`run`／`resume` 的默认 HTTP Adapter 仅在真实宿主核验后配置 `task_ownership_enforced: true`。派发前将固定任务、计划、Goal 和剩余预算登记到同一 Runtime 账本。回执不明时查询原任务，保持 `BLOCKED` 或等待。人工确认也不能越过不确定的所有权、重复运行 Builder 或跳过宿主恢复确认。确认的替代会话与旧会话一起计入累计成本，外部验收仍通过 V2 `verify`。

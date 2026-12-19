@@ -5,12 +5,23 @@ import {privateDir} from './runtime.mjs';
 const policy = JSON.parse(readFileSync(new URL('./policy.json', import.meta.url), 'utf8')).task_guard;
 const [root, op, ...rest] = process.argv.slice(2);
 if (!root || !op) {
-  throw new Error('usage: admin.mjs ROOT bind SESSION TASK [--goal GOAL] [--agent AGENT] [--parent PARENT] | approve TASK PLAN EVIDENCE | progress TASK EVIDENCE | status [TASK]');
+  throw new Error('usage: admin.mjs ROOT bind SESSION TASK [--goal GOAL] [--agent AGENT] [--parent PARENT] | approve TASK PLAN EVIDENCE | progress TASK EVIDENCE | status [TASK] | declare-owner TASK PARENT ROLE PLAN DISPATCH [GOAL [BUDGET_JSON]] | transfer-owner RECEIPT');
 }
 
 const l = ledger(privateDir(root), policy);
 
-if (op === 'bind') {
+if (op === 'declare-owner' && [5, 6, 7].includes(rest.length)) {
+  const [taskId, parentSession, role, plan, dispatchId, goalId, budget] = rest;
+  console.log(JSON.stringify(l.declareOwner(taskId, {
+    parentSession, role, planVersion: Number(plan), dispatchId, goalId,
+    budget: budget ? JSON.parse(budget) : null,
+  })));
+} else if (op === 'transfer-owner' && rest.length === 1) {
+  const {THINKTANK_OWNERSHIP_APPROVER_KEY, THINKTANK_OWNERSHIP_APPROVER_SHA256} = process.env;
+  console.log(JSON.stringify(l.transferOwner(
+    root, rest[0], THINKTANK_OWNERSHIP_APPROVER_KEY, THINKTANK_OWNERSHIP_APPROVER_SHA256,
+  )));
+} else if (op === 'bind') {
   const pos = [];
   const opts = {};
   for (let i = 0; i < rest.length; i++) {
@@ -28,5 +39,5 @@ if (op === 'bind') {
 } else if (op === 'status' && rest.length <= 1) {
   console.log(JSON.stringify(l.status(rest[0] ?? null), null, 2));
 } else {
-  throw new Error('usage: admin.mjs ROOT bind SESSION TASK [--goal GOAL] [--agent AGENT] [--parent PARENT] | approve TASK PLAN EVIDENCE | progress TASK EVIDENCE | status [TASK]');
+  throw new Error('usage: admin.mjs ROOT bind SESSION TASK [--goal GOAL] [--agent AGENT] [--parent PARENT] | approve TASK PLAN EVIDENCE | progress TASK EVIDENCE | status [TASK] | declare-owner TASK PARENT ROLE PLAN DISPATCH [GOAL [BUDGET_JSON]] | transfer-owner RECEIPT');
 }

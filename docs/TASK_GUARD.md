@@ -66,3 +66,9 @@ unsetenv THINKTANK_TASK_UNBOUND_POLICY
 
 - 离线测试：`node tests/test-task-guard.mjs`、`node tests/test-runtime-v2.mjs`、`python3 -B -m unittest discover -s tests -p test_v2_adapter.py -v` 与 `python3 -B tools/run_all_tests.py` 覆盖模拟事件、并发与损坏恢复。
 - **仍为 `NOT_TESTED`**：真实内网 OpenCode 2.5.0 V2 宿主中的插件加载、真实 `session.created` / `execute.before` 字段结构、`sessionID` / `parentID` 投递时序、工具抛错阻断语义、同 UID 权限隔离（生产需独立权限服务或账户隔离）以及共享 HPC 文件系统锁语义。不得将离线模拟通过视为真实宿主验收通过。
+
+## 委托所有权与接管
+
+Runtime 在委托前登记 `task_id`、`owner_role`、`owner_session`、`plan_version`，与派发 ID 和 Goal 关联。可信 Goal Adapter 可用 `admin.mjs ROOT declare-owner TASK PARENT ROLE PLAN DISPATCH GOAL BUDGET_JSON` 预登记；宿主回执验证后绑定具体 Session。失败或超时不转移所有权。Chief 可按授权维护根目录 `GOAL.md`、`PLAN.md`、`DISPATCH.md`、`DECISIONS.md`，使用内置读工具和有限诊断命令。委托期间的普通源码写入、任意 Shell、未识别可写工具及未经确认的重复派发会被拒绝。对真实宿主的所有可写能力仍须做权限覆盖核验。
+
+Chief 接管只能由可信操作者运行 `admin.mjs ROOT transfer-owner /protected/receipt.json`。可信环境配置外置审批公钥 `THINKTANK_OWNERSHIP_APPROVER_KEY` 与固定公钥 SHA-256 `THINKTANK_OWNERSHIP_APPROVER_SHA256`。审批回执是带签名的外置 JSON，其中 payload 为原始 UTF-8 JSON 字符串，包含版本、规范工作区、审批 ID、任务、原会话/角色/计划、新 Chief 会话/角色/计划、旧写入者停止确认、过期时间和限定写路径。恢复和接管均沿用任务历史；计划变化不得暗中清空拒绝记录。无可信回执时交 Chief 协调或报告 BLOCKED。独立 UID、信任锚和账本的实际隔离由部署环境实施。

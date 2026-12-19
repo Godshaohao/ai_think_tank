@@ -71,3 +71,8 @@ Builder 先核对 Goal 版本、目标路径和边界，再只读取会改变本
 在现有导航提供一张仅含定位引用的 Context Map。沿用 AGENTS.md、Goal、DISPATCH、Wiki 和项目记忆的职责。遇到悬空链接、过期记录或多份真值时先查范围、审批、版本与生效时点；两份证据无从裁决时保留冲突。旧写入者未确认停止时只读。经可信渠道确认后，核对磁盘与检查点，只做剩余工作。无实质缺口时记录 NO_CHANGE。
 
 按 `references/project-context-audit.md` 走读，合成恢复例见 `examples/cold-start-walkthrough.md`。对照时用同一项目状态、任务和权限，记录实际取材量、遗漏与产物。缺真实会话或 usage 时依据 `skill-engineering` 标未知。
+
+
+## V2 恢复与所有权
+
+恢复只认 Runtime 持久化的任务、计划和宿主确认。回执不确定时先对账，保持只读；新会话继承原任务、角色和计数。接到提交确认仅标已提交，需匹配执行证据才能标续跑。

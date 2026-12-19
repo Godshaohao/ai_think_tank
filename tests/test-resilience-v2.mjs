@@ -116,7 +116,7 @@ function readEvents(root) {
 {
   const ws = mkdtempSync(join(tmpdir(), 'tt-res-exhaust-'));
   const hooks = {};
-  const recoveryCalls = [];
+  const runtimeEvents = [];
   const domain = {hook: async (n, f) => { hooks[n] = f; return {dispose: async () => {}}; }};
   const ctx = {
     app: {version: '2.5.0'},
@@ -131,8 +131,8 @@ function readEvents(root) {
       mode: 'enforce',
       taskMode: 'enforce',
       random: () => 0.5,
-      report: () => {},
-      onSessionRecovery: info => recoveryCalls.push(info),
+      report: info => runtimeEvents.push(info),
+      recoveryAdapter: null,
     });
 
     // Exhaust all 6 extra retries (attempts 2..7 retry; attempt 8 exhausts and triggers Session Recovery)
@@ -146,8 +146,9 @@ function readEvents(root) {
     const exhausted = {sessionID: 's_ex', attempt: 8, error: {code: 'ECONNRESET'}, decision: {retry: true, delay: 0}};
     await hooks.retry(exhausted);
     assert.equal(exhausted.decision.retry, false);
-    assert.equal(recoveryCalls.length, 1);
-    assert.equal(recoveryCalls[0].session, 's_ex');
+    assert(runtimeEvents.some(info => info.kind === 'recovery_evidence' &&
+      info.code === 'RECOVERY_UNAVAILABLE' && (info.session === 's_ex' || info.oldSession === 's_ex')));
+    assert(!runtimeEvents.some(info => info.phase === 'STARTED' || info.phase === 'SUCCEEDED'));
 
     // Perform actual checkpoint + Session Recovery inheriting Task ID and prior Task Guard rejection count
     const dir = join(ws, '.thinktank/runtime-v2');

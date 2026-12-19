@@ -1,5 +1,20 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## Runtime V2 会话恢复与任务所有权
+
+基线 `46a2471198b8b1e82e8fc80093da7d1b76a7b39b`。保持一个 V2 插件入口和 13 Agent / 37 Skill。
+
+| 验收编号 | 已实现、已接通与可核对的测试范围 |
+|---|---|
+| 1–3 | enforce 的默认 setup 装配恢复执行器。未配置可信桥时记录 RECOVERY_UNAVAILABLE。配置桥后，离线集成测试走默认入口、终止事件、检查点、创建/原会话续作、提交及关联证据。 |
+| 4–5 | 在同一任务账本中保留角色、计划、历史拒绝与预算，关联所有者历史。写入者未确认、回执丢失或证据不匹配时采用对账或阻塞。 |
+| 6–10 | Runtime 与 Goal V2 记录明确所有者。工具层的 Chief 写入限制、受控协调路径、外部签名授权和旧会话写入拦截已离线验证。OS 隔离待实测。 |
+| 11–15 | 有限重试、可信恢复与累计预算对账已接入。缺少可信证据或无进展时阻塞；Chief 负责复盘和重规划，可按需请 Decision Expert。 |
+| 16–21 | 离线覆盖默认 setup、已提交与确认区分、原会话与同角色替代、丢回执不重发、Chief 各类写入、允许协调及独立 Builder。 |
+| 22 | 官方 OpenCode 2.5.0 已核对发布 SHA-256、启动独立 loopback。显式加载项目 V2 插件，观察到版本与 session.created 事件。项目 Adapter 实际创建子会话并核对 parentID、选定角色、空闲。完整 Provider 重试和真实 Builder 恢复执行未测；目标环境需提供独立写入者探针、可信检查点及因果证据观察器。 |
+
+**生产状态：BLOCKED。** 保持目标环境的安全默认。真实端到端验收和独立权限隔离通过之后才配置 `host_contract_verified` 和 `task_ownership_enforced`。公开 2.5.0 实测会话响应包含 data 包装，角色需单独设置并复核，active 返回会话映射。空闲会话信息无法单独证明某次执行成功。
+
 ## 2026-12-19 ThinkTank Runtime V2 瞬时网络故障容错与分层恢复
 
 - 基于 `152c098` 在既有统一 Runtime V2 插件（`.opencode/plugins/thinktank-runtime/`）与 Goal Loop V2（`tools/goal_loop_v2/`）内落地瞬时网络故障容错；**不新增独立插件、不新增 Agent/Skill（维持 13 Agent / 37 Skill）、不恢复 Goal Loop V1**。
