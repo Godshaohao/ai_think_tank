@@ -44,6 +44,6 @@
 
 ## 运行时能力
 
-以 `.opencode/plugins/thinktank-runtime/policy.json` 为预算和重试策略来源。入口为同目录 `index.ts`。核对实际加载回执和宿主权限。未配置 `THINKTANK_RUNTIME_MODE` 时插件默认关闭，`observe` 用于观测。轻量 `enforce` 提供单次生成限制、工具输出裁剪、观测和瞬时重试，不保证跨会话互斥、累计停写或自动恢复。只有已启用的 Runtime 重试机制负责瞬时故障。禁止叠加多层重试，耗尽后核对进展、检查点和累计预算，无进展或超限则停止。上下文阈值为软提示，未知用量标未知。
+以 `.opencode/plugins/thinktank-runtime/policy.json` 为预算和重试策略来源。入口为同目录 `index.ts`。核对实际加载回执和宿主权限。未配置 `THINKTANK_RUNTIME_MODE` 时插件默认关闭，`observe` 用于观测。轻量 `enforce`（`strictOrchestration: false`）提供单次生成限制、工具输出裁剪、观测和瞬时重试，不保证跨会话互斥、累计停写或自动恢复；此模式下磁盘遗留的历史 `.thinktank/runtime-v2/dispatch-state.json` 与 `task-guard.json` 已失效，不得作为在途锁阻断 `subagent` 派发（核对活跃写入者仅看当前会话子回执、活跃进程与 `git status`）。只有已启用的 Runtime 重试机制负责瞬时故障。禁止叠加多层重试，耗尽后核对进展、检查点和累计预算，无进展或超限则停止。上下文阈值为软提示，未知用量标未知。
 
 跨会话控制需显式开启 `THINKTANK_STRICT_ORCHESTRATION=1`，另核对 Task Guard 模式、绑定与恢复桥可用性。按 `docs/RUNTIME_V2_INTEGRATION.md` 与 `docs/TASK_GUARD.md` 处理故障。正式验收真值、运行状态及角色权限由受信环境保护。

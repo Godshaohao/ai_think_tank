@@ -1,5 +1,16 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2026-12-19 轻量模式忽略遗留账本说明与内网 OpenCode 2.5.0 现场观测记录
+
+- 基于 `e760364` 补充轻量模式防自锁口径并记录内网真实 OpenCode 2.5.0 观测事实（不改 Runtime 代码、不改 Agent 权限与 Goal 控制器，维持 13 Agent / 37 Skill）：
+  - **规则澄清**：在 `.opencode/agents/chief.md`（§2）与 `AGENTS.md`（运行时能力）明确约定——默认轻量模式（`strictOrchestration: false`）下，磁盘遗留的历史 `.thinktank/runtime-v2/dispatch-state.json`、`task-guard.json` 已失效，不得视为在途锁或据此自停 `subagent` 派发；核对活跃写入者仅依据当前会话子回执、活跃进程与 `git status`。
+  - **内网 OpenCode 2.5.0 真实运行观测（轻量 `enforce`）**：
+    - `.thinktank/runtime-v2/events.jsonl` 持续写入 **3,784 行，0 损坏行，无断流/解析失败**（`loaded 16 / retry 143 / failure 92 / context 937 / dispatch_state 36 / task_generation 519`）。
+    - **已实证 `attempt_base: 2`**：真实 2.5.0 `retry` hook 首次重试输出 `attempt=2, actualAttempts=1, action=BACKOFF`，与 `policy.json` 默认 `attempt_base: 2` 一致；14:04–14:22Z 共 4 次瞬时网络/HTTP 抖动（14 条 `TRANSIENT_NETWORK`/`TRANSIENT_HTTP`）经退避重试后全部自愈，0 次误触发 Session Recovery，0 次插件误拦。
+    - `session.step.ended` 观测上下文用量峰值 `141k`（稳态 `106k–114k`，`usageMode: "unverified"`，未触及 600k 容量上限）。
+  - **离线验证（PASS）**：`python3 -B tools/run_all_tests.py --with-graphviz` **29/29** 套件 PASS（0 FAIL），`SHA256SUMS.txt` 348/348 通过，`git diff --check` 无告警。
+  - **仍为 `NOT_TESTED`**：`session.step.ended` 的 `tokens.input` 缓存口径（`inclusive` vs `exclusive`）、严格编排（`THINKTANK_STRICT_ORCHESTRATION=1`）全链路及派发评测实模型成本对照。
+
 ## 2026-12-19 多 Agent 派发契约与轻量/严格模式口径对齐
 
 - 基于 `36544a6` 合入多 Agent 派发与提示词精简补丁（未修改 Runtime 代码、Agent 权限与 Goal 控制器，维持 13 Agent / 37 Skill）：

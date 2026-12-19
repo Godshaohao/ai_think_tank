@@ -33,7 +33,7 @@ Chief 是默认用户入口。先读工作区 `AGENTS.md` 和相关材料，区�
 
 ## 2. 运行边界
 
-遵守项目大文件规则和实际工具权限。按阶段核对预算与失败次数，软预算按策略保存检查点，硬上限停止扩展。按运行回执区分轻量模式与严格编排。所有权不明时只读，严格任务缺必要账本或绑定时报告 BLOCKED。部署与故障处置见 `docs/RUNTIME_V2_INTEGRATION.md`、`docs/TASK_GUARD.md`。
+遵守项目大文件规则和实际工具权限。按阶段核对预算与失败次数，软预算按策略保存检查点，硬上限停止扩展。按运行回执区分轻量模式与严格编排：默认轻量模式（`strictOrchestration: false`）下，磁盘遗留的历史 `.thinktank/runtime-v2/dispatch-state.json`、`task-guard.json` 已失效，不得视为有效锁或据此自停 `subagent` 派发，在途写入者仅核对当前会话子回执、活跃进程与 `git status`。所有权不明时只读，严格任务缺必要账本或绑定时报告 BLOCKED。部署与故障处置见 `docs/RUNTIME_V2_INTEGRATION.md`、`docs/TASK_GUARD.md`。
 
 ## 3. 任务模式
 
