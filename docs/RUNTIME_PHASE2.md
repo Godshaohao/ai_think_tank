@@ -1,5 +1,7 @@
 # Phase 2 — opt-in tool guard
 
+> Wave 0 起，本文中的独立插件部署步骤仅供历史查阅。旧插件归档在 `tools/legacy_plugins/`，当前入口见 [Runtime V2](RUNTIME_V2_INTEGRATION.md)。
+
 基线 c2ae99b。仅 Linux；Python 3 与 Node/Bun 标准库，无联网依赖。保留角色、权限与配置。插件候选使用 legacy tool.execute.after；公开文档存在 V1/V2 差异，内网 2.5.0 未验证。不得宣称已接入。
 
 ## 部署与回退

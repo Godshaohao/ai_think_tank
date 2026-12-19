@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Run the package's shared offline checks and report each result."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+BASE = Path(__file__).resolve().parents[1]
+PYTHON = [sys.executable, '-B']
+
+
+def check_manifest():
+    count = 0
+    for line in (BASE / 'SHA256SUMS.txt').read_text(encoding='utf-8').splitlines():
+        match = re.fullmatch(r'([0-9a-f]{64}) [ *](.+)', line)
+        if not match:
+            raise ValueError(f'Malformed checksum on line {count + 1}')
+        expected, name = match.groups()
+        path = (BASE / name).resolve()
+        if not path.is_relative_to(BASE):
+            raise ValueError(f'Checksum path outside package: {name}')
+        with path.open('rb') as stream:
+            actual = hashlib.file_digest(stream, 'sha256').hexdigest()
+        if actual != expected:
+            raise ValueError(f'{name}: checksum mismatch')
+        count += 1
+    if not count:
+        raise ValueError('Empty checksum manifest')
+    return f'{count} files verified'
+
+
+def offline_suites():
+    yield 'package', [*PYTHON, 'tools/validate_package.py']
+    yield 'chief-compat', [*PYTHON, 'tools/check_chief_compat.py', '.opencode/agents/chief.md']
+    yield 'goal-loop', [*PYTHON, 'tools/test_goal_loop.py']
+    yield 'runtime-guard-python', [*PYTHON, 'tests/test_runtime_guard.py']
+    for name in ('test_controller', 'test_v2_adapter'):
+        yield name, [*PYTHON, '-m', 'unittest', 'discover', '-s', 'tests', '-p', f'{name}.py']
+    node = shutil.which('node')
+    for script in sorted((BASE / 'tests').glob('test-*.mjs')):
+        yield script.stem, [node, str(script.relative_to(BASE))] if node else None
+    yield 'manifest', ['sha256sum', '-c', 'SHA256SUMS.txt'] if shutil.which('sha256sum') else []
+
+
+def run_suite(name, argv):
+    try:
+        if argv is None:
+            raise FileNotFoundError('Node.js is required for this suite')
+        if not argv:
+            return dict(name=name, command=['python checksum fallback'], exit_code=0,
+                        output=check_manifest())
+        child = subprocess.run(argv, cwd=BASE, check=False, capture_output=True,
+                               text=True, encoding='utf-8', errors='replace')
+        lines = (child.stdout + child.stderr).strip().splitlines()
+        if name == 'manifest' and child.returncode == 0:
+            lines = [f'{len(lines)} files verified']
+        return dict(name=name, command=argv, exit_code=child.returncode, output='\n'.join(lines))
+    except (OSError, ValueError) as exc:
+        return dict(name=name, command=argv, exit_code=1, output=str(exc))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--json', action='store_true', help='emit the summary as JSON')
+    args = parser.parse_args()
+    results = [run_suite(name, argv) for name, argv in offline_suites()]
+    passed = sum(result['exit_code'] == 0 for result in results)
+    failed = len(results) - passed
+    if args.json:
+        print(json.dumps(dict(passed=passed, failed=failed, suites=results), ensure_ascii=False, indent=2))
+    else:
+        for result in results:
+            status = 'PASS' if result['exit_code'] == 0 else 'FAIL'
+            print(f"{status} {result['name']} (exit {result['exit_code']})")
+            if result['output']:
+                print(result['output'])
+        print(f'{passed}/{len(results)} suites PASS, {failed} FAIL')
+    return int(failed != 0)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

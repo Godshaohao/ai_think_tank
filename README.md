@@ -27,9 +27,11 @@
 
 ## 一键离线验证
 
+需要 Python 3.11+ 和 Node 22。GitHub CI 使用同一入口。
+
 ```bash
-python3 tools/validate_package.py
-python3 tools/test_goal_loop.py
+python3 -B tools/run_all_tests.py
+python3 -B tools/run_all_tests.py --json
 ```
 
 这里的“完整”指**交付可审阅的角色与方法源码、文档、架构源图、可运行的最小 Loop 与模拟测试**，不表示已经完成内网 OpenCode 配置适配、多窗插件、生产验收或者真实工程项目落地。
@@ -43,4 +45,4 @@ python3 tools/test_goal_loop.py
 - tmux 可视化属于后续增强，不能由本包单独保证。
 
 
-V2 运行入口及 Goal 适配候选见 `docs/RUNTIME_V2_INTEGRATION.md`。旧插件不得与统一入口同时加载；Goal 未经明确批准不得自动启动。
+V2 运行入口及 Goal 适配候选见 `docs/RUNTIME_V2_INTEGRATION.md`。旧插件仅供历史回归，见 [归档目录](tools/legacy_plugins/README.md)；Goal 未经明确批准不得自动启动。

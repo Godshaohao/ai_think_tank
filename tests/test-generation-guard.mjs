@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {assess,policy,GenerationGuard} from '../tools/generation-guard.mjs';
+import {assess,policy,GenerationGuard} from '../tools/legacy_plugins/generation-guard.mjs';
 assert.equal(assess('read',{}),null);
 assert.equal(assess('write',{content:'x'.repeat(5000)}).allowed,true);
 assert.equal(assess('write',{content:'中'.repeat(3000)}).contentBytes,9000);

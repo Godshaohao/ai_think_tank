@@ -37,7 +37,7 @@
 | `philosophical-inquiry` | 从原始事实重构概念、因果、价值，类比必须可检验 | 只有哲学修辞，没有新假设 |
 | `deep-analysis` | Decision Crux、双循环、二阶效应 | 反复修复实现却不看假设 |
 | `decision-analysis` | 汇合领域证据、约束筛选、条件分支与最小补证 | 复述专家意见或用无依据评分替代判断 |
-| `context-management` | 按需取材、从 Goal 和任务记录恢复约束及检查点、变更核对 | 整段转发历史、换会话后重复写入或遗失约束 |
+| `context-management` | 按需取材、从 Goal 和任务记录恢复约束及检查点、并行汇合与长文档续写 | 整段转发历史、换会话后重复写入或遗失约束 |
 | `scientific-verification` | 主张类型→oracle→最小风险验证→直接/推断证据→判定范围 | 把测试个数或退出码 0 当正确性证明 |
 | `engineering-delivery` | 参数/行为/语义变化分类、最小 diff、兜底与真实边界检查 | 为简单路径迁移发明新平台，吞错后返回空结果 |
 | `frontend-design` | 视觉方向、字体层级和页面结构。设计师或 Builder 按需使用 | 用统一模板代替真实用户任务 |

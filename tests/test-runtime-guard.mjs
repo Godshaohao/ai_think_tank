@@ -1,4 +1,4 @@
-import assert from 'node:assert/strict';import {mkdtemp,readFile,readdir,rm} from 'node:fs/promises';import {tmpdir} from 'node:os';import {join} from 'node:path';import {RuntimeGuard} from '../tools/runtime-guard.mjs';
+import assert from 'node:assert/strict';import {mkdtemp,readFile,readdir,rm} from 'node:fs/promises';import {tmpdir} from 'node:os';import {join} from 'node:path';import {RuntimeGuard} from '../tools/legacy_plugins/runtime-guard.mjs';
 const directory=await mkdtemp(join(tmpdir(),'guard-'));try{
  const input={tool:'shell',sessionID:'test'};const original='中'.repeat(20000)+'END';
  delete process.env.THINKTANK_GUARD_MODE;assert.deepEqual(await RuntimeGuard({directory}),{});

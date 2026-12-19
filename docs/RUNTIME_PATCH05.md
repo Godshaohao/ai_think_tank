@@ -1,5 +1,7 @@
 # Think Tank Patch 05
 
+> Wave 0 起，本文中的独立插件部署步骤仅供历史查阅。旧插件归档在 `tools/legacy_plugins/`，当前入口见 [Runtime V2](RUNTIME_V2_INTEGRATION.md)。
+
 Baseline: 446c262. Independent opt-in candidate; no changes to existing agents, skills, permissions or database. Linux, Node standard JS. Legacy OpenCode event adapter and SDK abort signature are hypotheses to verify against the installed internal 2.5.0 build, not verified APIs.
 
 ## Installation

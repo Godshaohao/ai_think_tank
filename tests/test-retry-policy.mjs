@@ -1,4 +1,4 @@
-import assert from 'node:assert/strict';import {decide,registerRetry} from '../tools/retry-policy.mjs';
+import assert from 'node:assert/strict';import {decide,registerRetry} from '../tools/legacy_plugins/retry-policy.mjs';
 const e={attempt:2,error:{type:'provider.transport',message:'ECONNRESET'},decision:{retry:true,delay:10}};
 assert.equal(decide(e).decision.delay,2000);assert.equal(decide({...e,attempt:3}).decision.retry,false);assert.equal(decide({...e,error:{status:401}}).decision.retry,false);assert.equal(decide({...e,error:{status:429},decision:{retry:true,delay:20000}}).decision.delay,20000);assert.equal(decide({...e,decision:{retry:false}}).decision.retry,false);assert.equal(decide({...e,attempt:undefined}).action,'UNSUPPORTED');
 let cb;const ctx={session:{hook:async(n,f)=>{assert.equal(n,'retry');cb=f}}};assert.equal(await registerRetry({},{}),false);await registerRetry(ctx);let x=structuredClone(e);cb(x);assert.equal(x.decision.delay,10);await registerRetry(ctx,{mode:'enforce'});cb(x);assert.equal(x.decision.delay,2000);console.log('PASS: 9 retry assertions');

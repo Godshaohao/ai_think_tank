@@ -1,4 +1,6 @@
 # Patch 04 v2 — advisory context controller
+
+> Wave 0 起，本文中的独立插件部署步骤仅供历史查阅。旧插件归档在 `tools/legacy_plugins/`，当前入口见 [Runtime V2](RUNTIME_V2_INTEGRATION.md)。
 替换旧 Patch 04，不是叠加安装。基线 446c262；不改变模型配置，不调用 abort/compact/create。旧 enforce 环境变量自动降级为 observe。先移除旧插件入口（备份到插件目录外），重启；不要让旧 64K abort 插件同时加载。Phase 1/2 的固定阈值仍需同步修改，见 `docs/RUNTIME_PATCH04_MIGRATION.md`。
 
 安装：`node tests/test-context-controller.mjs`；确认内网 OpenCode 支持 legacy event hook 后，在隔离项目复制 `tools/context-controller.mjs` 到 .opencode/plugins/context-controller.ts；tcsh: setenv THINKTANK_CONTEXT_MODE observe。重启，查看 stderr/宿主日志的 thinktank-context-v2。未见真实 message.updated 即 NOT_TESTED。回退：unsetenv THINKTANK_CONTEXT_MODE，移除新入口，重启（不要恢复旧 enforce）。

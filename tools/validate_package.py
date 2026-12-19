@@ -33,6 +33,60 @@ SKILLS = ['product-requirements', 'goal-contract', 'system-architecture',
           'memory-consolidation', 'engineering-writing']
 
 
+def check_skill_yaml_subset(block, path):
+    # The package uses simple YAML mappings. Keep the stdlib check strict
+    # about this supported subset so malformed YAML also fails offline.
+    keys = set()
+    nested_keys = set()
+    continuation = None
+    has_content = False
+    for line in block.splitlines():
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        if line.startswith('  '):
+            assert not line.startswith('   ') and '\t' not in line, path
+            assert continuation, f'Unexpected indentation: {path}'
+            if continuation == 'metadata':
+                match = re.fullmatch(r'  ([a-z][\w-]*): (.+)', line)
+                assert match, f'Invalid metadata field: {path}'
+                key, value = match.groups()
+                assert key not in nested_keys, f'Duplicate metadata key: {path}'
+                nested_keys.add(key)
+                check_yaml_scalar(value, path)
+            has_content = True
+            continue
+        assert continuation is None or has_content, f'Empty YAML value: {path}'
+        match = re.fullmatch(r'([a-z][\w-]*):(?: (.+))?', line)
+        assert match, f'Invalid YAML field: {path}'
+        key, value = match.groups()
+        assert key not in keys, f'Duplicate key {key}: {path}'
+        keys.add(key)
+        has_content = False
+        if value is None and key == 'metadata':
+            continuation = 'metadata'
+        elif value in {'|', '|-', '|+', '>', '>-', '>+'} and key == 'description':
+            continuation = 'description'
+        else:
+            assert value is not None, f'Empty YAML value: {path}'
+            continuation = None
+            if key == 'name':
+                assert value == path.parent.name, f'Skill ID mismatch: {path}'
+            check_yaml_scalar(value, path)
+    assert continuation is None or has_content, f'Empty YAML value: {path}'
+    assert {'description', 'name'} <= keys, f'Missing required Skill field: {path}'
+
+
+def check_yaml_scalar(value, path):
+    if value.startswith('"'):
+        decoded = json.loads(value)
+        assert isinstance(decoded, str) and decoded.strip(), path
+    elif value.startswith("'"):
+        assert re.fullmatch(r"'(?:[^']|'')+'", value), path
+    else:
+        assert not re.match(r'[!&*|>@"`%{}\[\],?#:\-]', value), path
+        assert not re.search(r':(?:\s|$)|\s#', value), path
+
+
 def check_frontmatter(path, is_agent):
     text = path.read_text(encoding='utf-8')
     m = re.match(r'\A---\s*\n(.*?)\n---\s*\n', text, flags=re.S)
@@ -63,15 +117,15 @@ def check_frontmatter(path, is_agent):
             assert data.get('name') == path.parent.name, f'Skill ID mismatch: {path}'
             assert re.fullmatch('[a-z0-9]+(?:-[a-z0-9]+)*',data['name'])
     else:
-        assert re.search(r'^description:\s*\S',block,re.M)
         if is_agent:
+            assert re.search(r'^description:\s*\S',block,re.M)
             assert re.search(r'^mode:\s*'+expected_mode+r'\s*$',block,re.M)
             permissions = re.search(r'^permissions:\n((?:  - [^\n]+(?:\n|$))+)', block, re.M)
             assert permissions and not re.search(r'^permission:', block, re.M), path
             rules = re.findall(r'^  - \{action: (\w+), resource: "([\w*-]+)", effect: (\w+)\}$', permissions[1], re.M)
             assert len(permissions[1].splitlines()) == len(rules), path
         else:
-            assert re.search(r'^name:\s*'+re.escape(path.parent.name)+r'\s*$',block,re.M)
+            check_skill_yaml_subset(block, path)
     if is_agent:
         assert len(rules) == len(expected_rules) and {(a, r): e for a, r, e in rules} == expected_rules, path
         subagent_resources = [r for a, r, _ in rules if a == 'subagent']
@@ -83,6 +137,11 @@ def check_frontmatter(path, is_agent):
 def main():
     config = json.loads((BASE/'.opencode/opencode.json').read_text(encoding='utf-8'))
     assert config['experimental']['subagent_depth'] == 2, 'Expected two levels of subagent delegation'
+    plugins = BASE / '.opencode/plugins'
+    entries = {p.relative_to(plugins).as_posix() for p in plugins.rglob('*')
+               if p.is_file() and p.suffix in {'.ts', '.js', '.mjs', '.cjs', '.mts', '.cts'}
+               and (p.parent == plugins or p.stem == 'index')}
+    assert entries == {'thinktank-runtime/index.ts'}, f'Unexpected plugin entry points: {entries}'
     n = 0
     actual_agents = {p.stem for p in (BASE/'.opencode/agents').glob('*.md')}
     actual_skills = {p.name for p in (BASE/'.opencode/skills').iterdir() if p.is_dir()}
@@ -115,7 +174,7 @@ def main():
     for p in (BASE/'.opencode').rglob('*.md'):
         assert not any(token in p.read_text(encoding='utf-8') for token in forbidden), f'Placeholder in {p}'
     print(f'PASS: {len(AGENTS)} agents, {len(SKILLS)} skills, frontmatter, references and crosswalk.')
-    print('PyYAML syntax check:', 'enabled' if 'yaml' in sys.modules else 'not installed; minimal frontmatter checks only')
+    print('PyYAML syntax check:', 'enabled' if 'yaml' in sys.modules else 'not installed; strict Skill frontmatter subset checked')
     print('Scope: static package check only; not a live OpenCode/LLM or OS permission test.')
     return 0
 

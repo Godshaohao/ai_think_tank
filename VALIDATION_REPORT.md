@@ -1,5 +1,12 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## Wave 0 · 统一离线回归与运行底座
+
+- 上游基线 `beb70308e46b1c6a5040c9cfaf432539f92ec229`。包内 13 个 Agent、35 个 Skill，SHA-256 清单从 290 条增至 294 条。Chief 从 34,748 字节减至 15,895 字节，保留原权限、路由行及委派契约。长文档、恢复和反馈方法移至相应 Skill，Library 走读保存到 `examples/`。
+- 单一离线入口 `python3.11 -B tools/run_all_tests.py`（Python 3.11.10、Node 22.22.1）通过 15/15 套件，失败 0。Goal Loop 8/8、Python Runtime Guard 6/6、Controller 11/11、V2 Adapter 5/5。8 个 Node 套件全部通过。Runtime V2 覆盖配额耗尽、模拟只读写入故障、UTF-8 预览和显式透传。
+- 结构校验与 Chief 兼容检查通过。另以本机 PyYAML 完整解析全部 Agent 和 Skill frontmatter。清单 294/294 通过，`git diff --check` 通过。
+- **NOT_TESTED**：真实 OpenCode 2.5.0 二进制和宿主 SDK、hook、HTTP API，真实 Provider 轨迹、模型路由、计量与 compaction，跨进程权限和共享文件系统行为。GitHub Actions 工作流已配置，本次仅运行本地入口。
+
 ## 2026-12-18 Goal Loop V2 控制器候选合入
 
 - 基于 `47146ae` 新增 Goal Loop V2 独立控制器候选（不覆盖旧 `tools/goal_loop.py`，不新增 Agent/Skill）：

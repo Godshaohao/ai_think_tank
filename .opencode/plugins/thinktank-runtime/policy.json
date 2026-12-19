@@ -26,6 +26,7 @@
       16
     ]
   },
+  "output_overflow_policy": "truncate_without_evidence",
   "output": {
     "shell": 4096,
     "bash": 4096,

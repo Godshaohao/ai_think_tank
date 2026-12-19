@@ -1,4 +1,4 @@
-import assert from 'node:assert/strict';import {policy,classify,usage,createController,ContextController} from '../tools/context-controller.mjs';
+import assert from 'node:assert/strict';import {policy,classify,usage,createController,ContextController} from '../tools/legacy_plugins/context-controller.mjs';
 const p=policy();for(const [n,a,w] of [[64000,'chief','OBSERVE'],[100000,'chief','CHECKPOINT_AT_BOUNDARY'],[128000,'chief','COMPACT_AT_BOUNDARY'],[128000,'builder','CHECKPOINT_AT_BOUNDARY'],[160000,'builder','COMPACT_AT_BOUNDARY'],[180000,'chief','RISK_REVIEW'],[568000,'chief','CAPACITY_REVIEW'],[null,'chief','UNKNOWN']])assert.equal(classify(n,a,p),w);
 assert.throws(()=>policy({capacity:10}));assert.throws(()=>policy({profiles:{chief:[1,3,2]}}));assert.equal(usage({input:10,cache:{read:20,write:5}},'exclusive'),35);assert.equal(usage({input:10},'exclusive'),null);assert.equal(usage({input:10,cache:{read:20}},'inclusive'),10);
 const out=[],h=createController({report:x=>out.push(x)});const e=(id,n,time=1,s='a')=>({type:'message.updated',properties:{info:{role:'assistant',id,sessionID:s,agent:'chief',time:{completed:time},tokens:{input:n}}}});
