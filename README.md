@@ -26,6 +26,8 @@
 - **知识专家 v3 扩展**：新增口述采集、语义 Change Set 审查、独立行为验收及离线审查工具；集成说明与演示材料见 `docs/knowledge-expert-v3/`、`examples/knowledge_expert_v3/`。
 - **唯一 Goal V2 控制器**：`PYTHONPATH=tools python3 -B -m goal_loop_v2` 统一提供 `verify`（单次外部独立验收，不依赖模型/Adapter）、`run`、`status`、`resume`；旧版 V1 `tools/goal_loop.py` 已彻底退役，详见 `docs/GOAL_LOOP_V2.md`。
 
+- **项目理解**：`information-architecture` 维护术语身份、历史和来源，`context-management` 支持冷启动走读与检查点恢复。`tools/codebase_index.py` 提供 Python 源码位置及静态引用供架构审查。
+
 ## 一键离线验证
 
 需要 Python 3.11+ 和 Node 22。GitHub CI 使用同一入口。

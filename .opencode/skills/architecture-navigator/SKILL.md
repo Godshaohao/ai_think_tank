@@ -165,3 +165,9 @@ Patch 支持 `set_element / set_relation / add_relation / remove_relation / set_
 当前模板的导航与页面说明针对 ai_lib 作了适配。迁移到新的产品时应更换 `page_content`、业务视图与领域契约，并审查模板中可能残存的案例专用说明；不要将 ai_lib 特有的流程/字段视为普遍标准。C4 官方规则及 Structurizr 模型优先参考 `references/sources.md`。
 
 **输出不稳定的判定**：同环境相同输入两次生成结果不同；编辑某个对象后其 C3/C4 图不一致；引用丢失却能发布；不同视图的实体被悄悄重命名/改状态。以上任一出现，阻止交付。
+
+## 使用源码索引补充证据
+
+对 Python 项目，可从 `tools/codebase_index.py` 的 `build` 和 `query` 获取声明与显式导入位置。使用项目中的工具路径及项目外的获准证据目录。按 `codebase-architecture-review` 的查询流程复查源行、哈希、扫描覆盖和未解析项；查询返回 `STALE` 时重建索引。
+
+只把已核对的源码位置作为 `architecture_model.json` 元素与关系的 `evidence_ref`，并记录版本或内容指纹。静态导入可以支持一个注明语义的源代码依赖假设。将动态装配、运行路径、业务数据流等放在相应证据层；另行获取运行观察后再调整状态。索引是可重建的查证资料，现有架构模型仍用 `scripts/architecture.py validate` 验证，之后按既有流程生成 HTML。

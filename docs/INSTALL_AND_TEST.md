@@ -114,6 +114,17 @@ python3 .opencode/skills/architecture-navigator/scripts/architecture.py validate
 python3 .opencode/skills/architecture-navigator/scripts/architecture.py build --model /path/to/architecture_model.json --output /path/to/architecture.html
 ```
 
+### Python 源码索引
+
+对授权项目执行只读扫描，将索引放到授权的项目外目录。查询时会重新核对源码指纹；源码变化须重建至新的输出文件。
+
+```bash
+python3 -B tools/codebase_index.py build --root /authorized/project --output /authorized/output/code_index.json
+python3 -B tools/codebase_index.py query --index /authorized/output/code_index.json --symbol verify_once
+```
+
+使用本地可信索引。Python AST 能定位定义和显式引用，JS、Tcl、Rust 等记录为未解析类型。核对状态与源码行段后，按原 Architecture Navigator 的模型和验收契约引用。
+
 ## 7. 判定部署成功
 
 至少满足：两个子 Agent 能实际被 Chief 调用；两个技能在真实任务被加载；读写权限符合预期；一次失败修复复测闭环有真实日志；当目标/模型不正确时能切回讨论并要求用户确认。当前安装包尚未完成这些内网验收。

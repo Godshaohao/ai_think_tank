@@ -15,3 +15,17 @@ description: "从运行入口、真实源码和契约审查已有代码库的模
 ## 审查案例
 
 一次新增文件类型要同时修改解析分派、两种页面和验收配置。先从真实命令入口和页面请求各取一个样例，画出各模块的写入和读取关系。确认页面分支是否只承担呈现，核对后台是否已有统一类型标识。若删掉一个薄适配层会让两边重复处理兼容字段，暂时保留，先考虑把类型映射集中到已有解析契约。给出改动影响的调用方、保留行为、拟修改文件及最小验证。只有静态证据时在结论标注执行路径尚未实测。
+
+## 查询 Python 源码证据
+
+从已授权根目录定位代表性变更。存在 `tools/codebase_index.py` 时，先生成一次源码索引，再用符号和关系查询缩小源码阅读范围。输出路径放在项目之外，使用独立的新文件，限制可访问者。
+
+```bash
+python3 -B tools/codebase_index.py build --root /authorized/project --output /authorized/evidence/code_index.json
+python3 -B tools/codebase_index.py query --index /authorized/evidence/code_index.json --symbol FileIndex
+python3 -B tools/codebase_index.py query --index /authorized/evidence/code_index.json --rdeps src/library/index.py
+```
+
+`--deps` 显示该文件的显式导入。 `--rdeps` 显示在当前扫描中指向该文件的候选引用。将返回行段与源码逐项对照，记录源文件哈希、解析范围和未解析项。输出裁剪时用更窄的选择器或读取授权索引。查询会复查当前源码覆盖与内容指纹，`STALE` 时在已授权位置重建并更新证据引用。
+
+首版只解析 Python AST。模块名按根目录和 `src/` 的相对路径推导。导入写法、定义所在行可作为静态证据，实际模块解析和路径执行仍需结合运行入口、配置及测试。动态及歧义项保持未决。非 Python 只登记支持范围内的文件位置与 `UNSUPPORTED`。未找到索引工具时沿相关文件手工核查。
