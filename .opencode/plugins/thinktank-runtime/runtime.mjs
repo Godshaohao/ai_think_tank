@@ -56,10 +56,14 @@ export async function setupRuntime(ctx,{
  config=base, quota=64*1024*1024, writeEvidence=writeFileSync,
  persistEvents=true, random=Math.random, now=Date.now,
  recoveryAdapter,
+ verifiedHostVersion=process.env.THINKTANK_RUNTIME_HOST_VERSION,
 }={}){
  if(mode==='disabled')return;
  if(!['observe','enforce'].includes(mode))throw Error('invalid runtime mode');
- if(!ctx.app?.version?.startsWith('2.5.'))throw Error('unverified host version');
+ const hostVersion=ctx.app?.version;
+ const supported=hostVersion?.startsWith('2.5.')||
+  (hostVersion==='2.6.4'&&(mode==='observe'||verifiedHostVersion===hostVersion));
+ if(!supported)throw Error('unverified host version');
  const overflowPolicy=config.output_overflow_policy??'truncate_without_evidence';
  if(!['truncate_without_evidence','passthrough'].includes(overflowPolicy))throw Error('invalid output overflow policy');
  if(!Number.isSafeInteger(quota)||quota<0)throw Error('invalid evidence quota');

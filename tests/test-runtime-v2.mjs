@@ -207,3 +207,26 @@ await checkOverflow({
 }, 'write_failed', 'output_preservation_failed');
 await checkOverflow({quota: 10}, 'quota_exceeded', 'quota_exceeded', 'passthrough');
 console.log('PASS: quota exhaustion, read-only evidence failure, explicit passthrough');
+
+
+// 2.6.4 can be observed; enforcement needs explicit exact-version approval.
+for (const [mode, verifiedHostVersion, accept] of [
+  ['observe', undefined, true],
+  ['enforce', undefined, false],
+  ['enforce', '2.6.3', false],
+  ['enforce', '2.6.4', true],
+]) {
+  const trial = mkdtempSync(join(tmpdir(), 'tt-v264-version-'));
+  try {
+    const context = {...ctx, app: {version: '2.6.4'}, location: {directory: trial}};
+    const start = setupRuntime(context, {
+      mode, taskMode: 'disabled', verifiedHostVersion: verifiedHostVersion ?? '',
+      recoveryAdapter: null, report: () => {},
+    });
+    if (accept) await (await start)();
+    else await assert.rejects(start, /unverified host version/);
+  } finally {
+    rmSync(trial, {recursive: true, force: true});
+  }
+}
+console.log('PASS: OpenCode 2.6.4 observation and exact opt-in enforcement');

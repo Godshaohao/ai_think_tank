@@ -57,3 +57,10 @@ Task Guard 默认 `task_guard.unbound_policy: "auto_session"`，新会话首次�
 - `create` 创建带恢复 ID 的空闲同角色会话；`created` 只查已创建实例，回执含 `idle: true`。 `submit` 只提交已验证剩余任务；`confirm` 只读实际开始/成功/失败证据，提供确切 `state: STARTED|SUCCEEDED|FAILED` 与因果关联。缺证据返回 null。创建或提交不自动重发。
 
 真实验收须观察同一恢复 ID 的旧会话停止、检查点哈希、所有者转移、唯一提交、后续真实执行事件及可核对的工作结果。独立 Builder 可继续。独立验收前 Goal V2 仍需遵守其专用服务器的写入者静默条件。
+
+
+### OpenCode 2.6.4
+
+Linux 桌面包的 `/usr/bin/opencode` 是 GUI。宿主联调使用同包的 `/usr/share/opencode/opencode-cli serve`。2.6.4 支持观察模式。仅在隔离验收或目标环境权限与宿主契约通过后，方可在可信启动环境设置 `THINKTANK_RUNTIME_HOST_VERSION=2.6.4` 启用 enforce。恢复仍需保护配置、写入者探针和因果证据桥。配置文件应设 0600。
+
+官方 2.6.4 宿主以 loopback 合成 Provider 验证插件加载、任务失败和一次同角色替代续跑。恢复以实际会话事件和持久化转录确认。检查点和预算为合成值，真实模型、生产写入者隔离和同 UID 管理权限仍需现场验收。
