@@ -142,6 +142,8 @@ def main():
                if p.is_file() and p.suffix in {'.ts', '.js', '.mjs', '.cjs', '.mts', '.cts'}
                and (p.parent == plugins or p.stem == 'index')}
     assert entries == {'thinktank-runtime/index.ts'}, f'Unexpected plugin entry points: {entries}'
+    for retired in ('tools/goal_loop.py', 'tools/test_goal_loop.py'):
+        assert not (BASE / retired).exists(), f'Retired V1 file must not exist: {retired}'
     n = 0
     actual_agents = {p.stem for p in (BASE/'.opencode/agents').glob('*.md')}
     actual_skills = {p.name for p in (BASE/'.opencode/skills').iterdir() if p.is_dir()}

@@ -156,7 +156,7 @@ Agent 承担独立专业任务，Skill 提供可复用的方法，脚本负责�
 3. Chief 汇合并固定候选版本，Verifier 针对同一候选独立核验。可以分派独立 AC，汇总集成后证据。
 4. Chief 根据证据安排恢复、复验或重新决策。版本改变后重查受影响 AC。
 
-OpenCode 2.5.0 由 Chief 通过 `subagent` 组织后台诊断和 Builder，按子会话 ID 汇合。文件状态稳定后由独立 Verifier 或受控外部命令复验。`tools/goal_loop.py` 默认只运行一次外部验收并记录证据，失败交回 Chief。旧前台事件流程只由 V1 调用方显式选择。
+OpenCode 2.5.0 由 Chief 通过 `subagent` 组织后台诊断和 Builder，按子会话 ID 汇合。文件状态稳定后由独立 Verifier 或唯一 Goal 入口 `PYTHONPATH=tools python3 -m goal_loop_v2`（`verify` 单次外部验收 / `run` / `status` / `resume`）复验。V1 Goal Loop 已彻底退役，宿主不可用时明确 `BLOCKED`，绝不回退 V1。
 
 ### 8.3 停止与完成
 

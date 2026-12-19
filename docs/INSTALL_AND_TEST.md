@@ -5,11 +5,10 @@
 ## 1. 首先做本地文件检查（无需模型）
 
 ```bash
-python3 tools/validate_package.py
-python3 tools/test_goal_loop.py
+python3 -B tools/run_all_tests.py
 ```
 
-预期是结构检查输出 `PASS: 13 agents, 32 skills`，Loop 模拟测试输出 `ALL OFFLINE GOAL LOOP MOCK TESTS PASSED`。实际模型行为和权限需要在目标环境验证。
+预期全部离线套件 PASS（包含 `validate_package.py` 13 agents / 35 skills、`chief-compat`、`test_controller.py`、`test_v2_adapter.py`、全部 Python/Node Runtime 测试及 `SHA256SUMS.txt` 校验）。实际模型行为、OpenCode 2.5.0 宿主 API 与权限隔离需要在目标内网环境验证。
 
 ## 2. 不覆盖你的现有模型配置
 
@@ -65,34 +64,19 @@ opencode
 
 公开 OpenCode 的 [工具](https://opencode.ai/docs/tools/) 和 [模型提供方](https://opencode.ai/docs/providers/) 分别配置相应超时。内网版本及网关的字段和上限以实测为准。长文档的默认工作流见 [工程交付 Skill](../.opencode/skills/engineering-delivery/SKILL.md)。
 
-## 5. Chief Loop 与外部验收
+## 5. 唯一 Goal V2 入口与外部验收
 
-- Goal、黄金样例与 `verify` 脚本应在 Builder 可写项目目录**之外**，最好由 OS 权限限制写入。
-- 仿照下面的 JSON 配置，把占位符替换为实际路径：
-
-```json
-{
-  "status": "APPROVED",
-  "goal_file": "/external/acceptance/GOAL.md",
-  "verify": ["bash", "/external/acceptance/verify.sh"],
-  "verify_assets": ["/external/acceptance/verify.sh"],
-  "max_rounds": 5,
-  "timeout_seconds": 900
-}
-```
-
-保存为 `contract.json`（放在项目目录之外），然后先干运行：
+- Goal Loop V1（旧 `tools/goal_loop.py` 与 `--legacy-v1-loop`）已退役，统一使用 `python3 -m goal_loop_v2`（`verify` / `run` / `status` / `resume`）。
+- Goal、黄金样例与验收脚本应在 Builder 可写项目目录**之外**，最好由 OS 权限限制写入。
+- 仿照 [GOAL_LOOP_V2_CONTRACT.example.json](../templates/GOAL_LOOP_V2_CONTRACT.example.json) 编写 `contract.json`（放在项目目录之外），先执行不依赖模型和 Adapter 的单次独立外部验收：
 
 ```bash
-python3 tools/goal_loop.py \
+PYTHONPATH=tools python3 -B -m goal_loop_v2 verify \
   --workspace /path/to/sandbox-project \
-  --contract /external/acceptance/contract.json \
-  --dry-run
+  --contract /external/acceptance/contract.json --json
 ```
 
-确认验收正确且权限已隔离后，再去掉 `--dry-run`。默认每次运行一次外部验收，结果追加到 `.thinktank_runs/verify_manual.log`。退出码 `0` 表示外部检查通过，`1` 表示有失败项，`2` 表示验收阻塞。把失败位置及日志路径交给交互式 Chief，等 Builder 的后台会话完成、候选文件稳定后再复验。
-
-旧项目如仍使用 V1 Agent 配置及前台 Task JSON 事件，可显式选择 `--legacy-v1-loop`。该模式默认最多 5 轮，运行证据保存在 `.thinktank_runs/`，证据格式不匹配时停在 `BLOCKED`。当前 2.5.0 安装使用默认的外部验收模式。
+退出码 `0` 表示外部检查通过（`PASS`），`1` 表示必需 AC 失败（`FAIL`），`2` 表示阻塞或待人工审核（`BLOCKED` / `USER_REVIEW`）。结果与验收日志保存在 `.thinktank/goal-runtime/`。可通过 `status` 随时只读查看进展；完成内网 OpenCode 2.5.0 宿主契约验证后，再通过 `run` / `resume` 配合受信任 Adapter（`tools/goal_loop_v2/opencode_adapter.py`）执行多轮 V2 循环，详情见 [GOAL_LOOP_V2.md](GOAL_LOOP_V2.md)。
 
 **安全说明：**脚本 SHA-256 检测不能替代文件系统权限隔离；它也不能判断全部业务需求是否正确，验收脚本必须独立设计。自动生成的日志可能含敏感输出，应留在内网。
 

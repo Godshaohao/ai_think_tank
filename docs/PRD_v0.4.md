@@ -172,9 +172,9 @@ ai-think-tank/
 ├── diagrams/                          # DOT 源码 + PNG 架构图
 ├── templates/                         # GOAL/调用/验证记录模板
 ├── tools/
-│   ├── validate_package.py            # 本地结构验收
-│   ├── goal_loop.py                   # 可运行轻量循环原型，非生产级守护进程
-│   └── test_goal_loop.py              # 假 OpenCode 模拟测试
+│   ├── validate_package.py            # 本地结构验收与 V1 退役防回归
+│   ├── run_all_tests.py               # 离线统一测试与清单校验入口
+│   └── goal_loop_v2/                  # 唯一 Goal V2 入口（verify / run / status / resume）
 └── examples/fixtures/                  # 用于测试方法的公开模拟样例
 ```
 

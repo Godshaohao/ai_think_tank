@@ -4,7 +4,7 @@
 
 - `.opencode/agents` 是角色声明和提示协议；不是外部进程，也不能因为存在文件就声称已经调用成功。
 - `.opencode/skills` 是供模型加载的专业方法；是否被实际调用需要工具追踪与测试。
-- OpenCode 2.5.0 由交互式 Chief 调度后台子会话。`tools/goal_loop.py` 默认只运行一次外部验收，并提供日志供 Chief 诊断和复验。
+- OpenCode 2.5.0 由交互式 Chief 调度后台子会话。外部独立验收与多轮 Goal 编排统一使用 `PYTHONPATH=tools python3 -B -m goal_loop_v2`（`verify` / `run` / `status` / `resume`）；旧版 V1 `goal_loop.py` 已退役且不提供回退。
 - tmux 是可选展示方式，不保存真实任务状态；自动按子 Agent 分窗需要对应 OpenCode 版本及插件的实际验证。
 
 ## 2. OpenCode 2.5.0 配置

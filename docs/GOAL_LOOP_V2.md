@@ -1,26 +1,60 @@
-# Goal Loop V2 — 控制器候选补丁
+# Goal Loop V2 — 唯一 Goal 控制器与运行规范
 
-基于 main 当前 goal_loop.py 的默认 verify-once / legacy-v1 分支设计。新增模块，不覆盖旧入口，不新增 Agent/Skill。Python 3.11+ Linux；不要使用 -O。将 tools/goal_loop_v2 和 tests/test_controller.py 复制到仓库对应目录。先执行 `python3 -m unittest discover -s tests -p test_controller.py -v`。实际执行：`PYTHONPATH=tools python3 -m goal_loop_v2 --workspace /absolute/project --contract /absolute/protected/contract.json --adapter /absolute/trusted/adapter.py`（tcsh 使用 `env PYTHONPATH=tools python3 ...`）。没有真实 adapter 时不能运行生产循环。adapter 是受信任代码，不是沙箱。
+Goal Loop V1（原 `tools/goal_loop.py`、`--legacy-v1-loop`、`tools/test_goal_loop.py`）已**彻底退役并删除**，不再保留双轨架构或任何 V1 回退分支。所有单次独立验收与多轮 Goal 编排统一收敛至 `python3 -m goal_loop_v2`（Python 3.11+ Linux，禁用 `-O`）。
 
-## 接入契约
-- quiescent(session_ids): 必须确认所有相关写入者（包括后台子孙、外部进程）已停止；空列表也要检查 workspace 是否已有执行者。未知返回 False。
-- recorded_input(session_ids): 所有相关会话去重累计的已记录输入，未知返回 None。不能把失败请求或缺失 usage 当零；预算不是精确计费。初始无调用可以返回 0。
-- context_advice(chief): Patch04 V2 最新非 stale 建议；UNKNOWN 不继续。不得用旧64K Abort。其他子会话也需由 adapter 监测并汇总风险。
-- boundary(state, advice): 已确认静止时保存检查点，必要时原生 compaction，验证结果；不能确认返回 False。当前控制器不自动创建替代 Chief；需要人工协调或后续扩展。
-- dispatch(packet): 按 Goal 委派，复用 chief（首次为空）；回执 {chief,children,builders}，children 必须包含全部相关子孙；不能把启动回执当完成。若新子任务在 wait 中产生，adapter 必须内部追踪并在 quiescent / usage 中纳入；生产版建议扩展动态注册接口。
-- wait(receipt, remaining_seconds): 等真实后台结束，返回 COMPLETED/RETHINK/BLOCKED；必须执行超时及取消策略，未知返回 BLOCKED。控制器不强杀后台任务。
-- completed_builders(receipt): 从宿主事件核对 Builder 真正完成，不接受模型文字自证。
+## 一、唯一 CLI 入口（4 个子命令）
 
-## 状态与安全
-独占 flock（共享 HPC 文件系统需验证锁语义），原子 state.json，集中 events.jsonl，验收日志单独保存。批准 Goal、contract、verify_assets 位于 workspace 外并校验 SHA256；这不是 OS 权限隔离，需实际只读授权。每个 workspace 当前只支持一个 Goal run；终态后需人工归档 goal-runtime 再启动新任务。中途崩溃非 READY 状态不自动重派；先核对旧执行者和文件。禁止直接编辑 state.json 伪造完成。人审项 PENDING 不算 PASS，USER_REVIEW 后人工签核流程尚待实现。日志含业务信息，目录应由用户独占，勿上传。可信 adapter 必须保证实际权限、路径、事件完整性，不能依赖提示词。
+```bash
+# 1. 单次独立外部验收（不调用模型，不依赖 OpenCode Adapter）
+PYTHONPATH=tools python3 -B -m goal_loop_v2 verify \
+  --workspace /absolute/project \
+  --contract /absolute/protected/contract.json [--json]
 
-## 迁移清单
-1. 保留旧 tools/goal_loop.py 供单次验收和 V1 兼容；README 明确默认不自动循环。新 V2 使用显式入口。
-2. Chief：批准 Goal 后进入 Controller；只做诊断、决策和委派；packet.decision_review 为 true 时复核方案，必要时 Decision Expert。Builder 不改 Goal/验收真值；Verifier 输出逐 AC 证据；不要把后台 receipt 当完成。
-3. goal-contract Skill / GOAL.md：稳定 goal_id/version，必须项与人工项，批准范围，验收命令，轮数/时间/累计输入预算。示例 `templates/GOAL_LOOP_V2_CONTRACT.example.json` 需替换真实路径和验收命令后批准。
-4. Patch04 V2 仅观测；Patch05/06/07 由 adapter/协调器接入，避免多个 Abort/重试。保留 600K 模型容量，Chief 64K观察/128K压缩建议，Builder 100K观察/160K压缩建议，180K风险复核。旧 32/48/64K 硬规则须同步迁移。
-5. 生产接入前核实真实 OpenCode 2.5.0 API、后台子孙发现、事件顺序、模型 usage/cache、原生压缩、恢复及重试；禁止直接启用 legacy-v1-loop 冒充 V2。
-6. 合入后更新 SHA256SUMS、VALIDATION_REPORT，运行仓库原有 package/goal loop 测试。此包未修改远端或既有文件。
+# 2. 启动 V2 自动 Goal 循环（需显式批准的受信任本地 Adapter）
+PYTHONPATH=tools python3 -B -m goal_loop_v2 run \
+  --workspace /absolute/project \
+  --contract /absolute/protected/contract.json \
+  --adapter tools/goal_loop_v2/opencode_adapter.py [--json]
 
-## 验收边界
-已实现独立 AC 命令执行、必需项判断、回归/停滞检测、预算边界检查、状态持久化、后台等待与完成证据接口、风险建议接口、崩溃后拒绝盲目重派。未实现真实 SDK adapter、自动恢复/压缩、人工签核继续、细粒度指标进展、运行中硬预算/超时、跨进程 writer lease、统一 runtime coordinator。预算在轮次边界检查，可能超出；adapter 调用及 verifier 子孙进程的超时清理需生产实现。测试仅 fake adapter，不能证明真实后台行为。状态目录需可信、无符号链接；本实现未做恶意本地文件系统防护。
+# 3. 只读状态查询（目标、验收、预算、指纹与 Task Guard 摘要）
+PYTHONPATH=tools python3 -B -m goal_loop_v2 status \
+  --workspace /absolute/project [--contract /absolute/protected/contract.json] [--json]
+
+# 4. 中断后受控恢复（未加 --confirm-reconciled 绝不重派不确定写入）
+PYTHONPATH=tools python3 -B -m goal_loop_v2 resume \
+  --workspace /absolute/project \
+  --contract /absolute/protected/contract.json \
+  --adapter tools/goal_loop_v2/opencode_adapter.py \
+  --confirm-reconciled --note "已核对磁盘与旧写入者停止" [--json]
+```
+
+> tcsh 使用 `env PYTHONPATH=tools python3 -B -m goal_loop_v2 ...`。退出码约定：`0` = `PASS`、`1` = `FAIL`、`2` = `BLOCKED / BUDGET_LIMIT / STALLED / REPLAN_REQUIRED / RETHINK / USER_REVIEW / RECONCILE_REQUIRED`。
+
+## 二、完整 V2 生命周期与状态语义
+
+- **活动阶段**：`READY` → `VERIFYING` → `EVALUATED` → `REWORK` → `DISPATCHING` → `WAITING`（边界触发 `CHECKPOINT`，恢复经过 `RECOVERING`）。
+- **停止与终态**：
+  - `PASS`：所有必需 AC 通过 **且** 最终累计输入与耗时在预算内；
+  - `FAIL`：单次 `verify` 发现必需 AC 未通过（把日志交回 Chief）；
+  - `USER_REVIEW`：自动必需项全部通过，仅剩人工 AC 为 `PENDING`；
+  - `RETHINK`：Chief 判定目标、模型或策略本身需重构；
+  - `STALLED`：连续 `stall_rounds` 轮无必需 AC 净改善；
+  - `REPLAN_REQUIRED`：Task Guard 账本中关联任务进入暂停（或 Chief 要求重规划）；此时仍保留 Chief 协调与可信只读诊断，须经 `admin.mjs approve` 递增计划后方可恢复；
+  - `BUDGET_LIMIT`：轮次、总耗时或累计输入超限（即便最后一轮功能通过，也分别记录 `functional_status: "PASS"` 与 `budget_status: "EXCEEDED"`）；
+  - `BLOCKED`：受保护输入被篡改、验收超时/崩溃、Usage 未知（绝不当 0）、旧写入者未确认停止、无权威 Builder 完成证据或宿主不可用（绝不回退 V1）。
+
+## 三、Runtime V2 与宿主接口契约
+
+- 统一与 `.opencode/plugins/thinktank-runtime/`（Generation / Output / Context / Task Guard / Retry / Recovery）协同，保留 600K 模型容量、角色差异化软预算、工具单次参数预算与 `task_guard.unbound_policy: "auto_session"` 默认行为；不新增累计写盘硬配额，不创建冲突的重试/压缩回路。
+- Adapter 契约：
+  - `quiescent(session_ids)`：确认所有相关会话及外部写入者已停止；未知返回 `False`。
+  - `recorded_input(session_ids)`：去重汇总 Chief 与全部子孙会话的可验证输入；未知返回 `None`。
+  - `context_advice(chief)`：读取最新有效建议；`UNKNOWN` 不继续。
+  - `boundary(state, advice)`：未验证原生 compaction/检查点接口前默认返回 `False`。
+  - `dispatch(packet)` / `wait(receipt, remaining)` / `completed_builders(receipt)`：必须凭宿主真实完成状态核对 Builder，不接受模型自述完成或启动回执。
+- 状态与防篡改：独占 `flock`、原子 `state.json`、`last_verify.json`、`events.jsonl` 与独立验收日志存放在 `.thinktank/goal-runtime/`；批准的 `contract.json`（模板见 `templates/GOAL_LOOP_V2_CONTRACT.example.json`）、`GOAL.md` 与 `verify_assets` 必须位于 workspace 之外并在每次 AC 前后校验 SHA-256。
+
+## 四、测试与未验收边界
+
+- 离线测试：`python3 -B tools/run_all_tests.py`（覆盖 `tests/test_controller.py` 17 项 V2/迁移自 V1 回归用例、`tests/test_v2_adapter.py` 6 项适配器用例与全部 Runtime V2 测试）。
+- **`NOT_TESTED / BLOCKED`（环境受限）**：当前离线/外网环境未安装真实内网 OpenCode 2.5.0 二进制，真实宿主插件加载、父子 Session API、后台完成事件、Usage/Cache 实测口径、Compaction/Abort/Recovery 宿主接口、同 UID 权限隔离及真实工程端到端 Goal Loop 均尚未实测，禁止将模拟测试冒充真实宿主验收。

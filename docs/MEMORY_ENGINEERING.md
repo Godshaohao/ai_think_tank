@@ -8,4 +8,4 @@
 实际提交必须使用真实可定位证据。候选记录不得被正式检索当成规则。并发写入需要宿主锁；本包不实现锁、自动 Hook 或发布器。
 
 ## 集成与验证
-运行根目录 `python3 tools/validate_package.py`、`python3 tools/test_goal_loop.py`。检查安装脚本和 project_bundle 是否使用固定清单；如有则同步更新。按 tests/memory-cases.json 在真实 OpenCode 环境执行语义回归，记录实际输出和证据。静态检查不得冒充行为测试。
+运行根目录 `python3 -B tools/run_all_tests.py`（包含结构校验、Goal Loop V2 测试、Runtime 测试与 `SHA256SUMS.txt` 校验）。检查安装脚本和 project_bundle 是否使用固定清单；如有则同步更新。按 tests/memory-cases.json 在真实 OpenCode 环境执行语义回归，记录实际输出和证据。静态检查不得冒充行为测试。

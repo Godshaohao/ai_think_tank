@@ -19,6 +19,7 @@
 - 以 .opencode/plugins/thinktank-runtime/policy.json 为唯一运行策略：Chief 64K 观察、100K 检查点、128K 压缩建议；Builder 100K/128K/160K；180K 风险复核。均非自动 Abort。无 token 观测时使用保守的阶段边界，不声称精确预算。
 - 同类传输失败连续两次须检查状态和改变策略，第三次停止原策略。先核对磁盘副作用；不得无限重试。
 - 任务状态与 Wiki 分离；只向主控返回结论、证据路径和未决项。运行控制未安装或不可用时明确降级。
+- 唯一 Goal 入口为 `PYTHONPATH=tools python3 -B -m goal_loop_v2`（`verify` / `run` / `status` / `resume`）；旧版 Goal Loop V1 已彻底退役，宿主不可用时明确 `BLOCKED`，绝不回退 V1。详见 `docs/GOAL_LOOP_V2.md`。
 
 ## 大文件操作
 

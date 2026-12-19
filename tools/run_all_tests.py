@@ -36,7 +36,6 @@ def check_manifest():
 def offline_suites():
     yield 'package', [*PYTHON, 'tools/validate_package.py']
     yield 'chief-compat', [*PYTHON, 'tools/check_chief_compat.py', '.opencode/agents/chief.md']
-    yield 'goal-loop', [*PYTHON, 'tools/test_goal_loop.py']
     yield 'runtime-guard-python', [*PYTHON, 'tests/test_runtime_guard.py']
     for name in ('test_controller', 'test_v2_adapter'):
         yield name, [*PYTHON, '-m', 'unittest', 'discover', '-s', 'tests', '-p', f'{name}.py']

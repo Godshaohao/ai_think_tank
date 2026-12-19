@@ -23,7 +23,7 @@
 - **10 个按需工程与写作 Skills**，覆盖离线可视化、可维护架构模型、源码架构审查、Skill 工程、Agent 运行体系、技术调研、项目治理、工具设计、性能工程，以及工程文档与 HTML/UI 文案（`engineering-writing`）。全套共 35 个 Skills。
 - **设计文档**：PRD、专家矩阵、测试计划、运行兼容与安全、安装说明。
 - **知识专家 v3 扩展**：新增口述采集、语义 Change Set 审查、独立行为验收及离线审查工具；集成说明与演示材料见 `docs/knowledge-expert-v3/`、`examples/knowledge_expert_v3/`。
-- **小型 Loop 原型**：OpenCode 2.5.0 中由 Chief 调度后台子 Agent。`tools/goal_loop.py` 默认执行一次独立外部验收。
+- **唯一 Goal V2 控制器**：`PYTHONPATH=tools python3 -B -m goal_loop_v2` 统一提供 `verify`（单次外部独立验收，不依赖模型/Adapter）、`run`、`status`、`resume`；旧版 V1 `tools/goal_loop.py` 已彻底退役，详见 `docs/GOAL_LOOP_V2.md`。
 
 ## 一键离线验证
 

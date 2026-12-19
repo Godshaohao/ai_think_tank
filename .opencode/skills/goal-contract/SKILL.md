@@ -105,7 +105,7 @@ L1 通过不能推出 L2 或 L3 通过；某个样例通过也不能证明所有
 
 ## 7. 确认与变更控制
 
-建议契约生命周期：`DRAFT → APPROVED → IN_PROGRESS → VERIFYING → {PASS, PENDING_MANUAL, BLOCKED, LIMIT, RETHINK}`。`APPROVED` 与本 Skill 模板和 Loop 原型的合同状态一致；逐项 AC Verdict 使用上一节的五项。
+建议契约与 Goal V2 生命周期：`DRAFT → APPROVED → READY → VERIFYING → EVALUATED → {PASS, FAIL, REWORK, RETHINK, STALLED, REPLAN_REQUIRED, RECOVERING, USER_REVIEW, BUDGET_LIMIT, BLOCKED}`。`APPROVED` 与本 Skill 模板和唯一 Goal V2 入口（`python3 -m goal_loop_v2`）的合同状态一致；逐项 AC Verdict 仍使用上一节的五项，且功能验收结果与预算达标结果分别记录。
 
 - **DRAFT**：由 Agent 整理，尚未得到用户明确授权；允许讨论与修改草案。
 - **APPROVED**：用户确认目标、关键 AC 和允许修改的范围。需要 `GOAL.md` 的任务由 Chief 在开工前保存批准版本与批准来源，并向 Builder 和 Verifier 交接同一版本。

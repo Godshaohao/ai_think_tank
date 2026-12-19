@@ -1,5 +1,14 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2026-12-19 Goal Loop V2 全面迁移与 V1 退役
+
+- 基于 `1cb7a00` 彻底退役 Goal Loop V1：删除 `tools/goal_loop.py`（含 `--legacy-v1-loop` 与 V1 NDJSON 解析）及 `tools/test_goal_loop.py`，在 `tools/validate_package.py` 增加防回归断言禁止 V1 文件复活；不新增 Agent、Skill 或独立插件。
+- 收敛唯一 Goal 入口 `PYTHONPATH=tools python3 -B -m goal_loop_v2`：新增 `verify`（不调用模型与 Adapter 的单次独立外部验收）、`run`、`status`、`resume`（未加 `--confirm-reconciled` 拒绝盲目重派不确定写入）四大子命令；明确区分 `PASS` / `FAIL` / `REWORK` / `RETHINK` / `STALLED` / `REPLAN_REQUIRED` / `RECOVERING` / `USER_REVIEW` / `BUDGET_LIMIT` / `BLOCKED`；接入 Task Guard `REPLAN_REQUIRED` 检测且不阻断只读诊断、Chief 或其他独立 Builder。
+- 完整迁移 V1 回归用例至 `tests/test_controller.py`（18/18 PASS：单次外部验收 fail→pass、超时/防篡改 `BLOCKED`、`RETHINK`、不完整回执拦截、`resume` 安全恢复、Task Guard `REPLAN_REQUIRED` 停止与审批后恢复、`status` 查询、最终预算独立核算等）。
+- 同步清理 `chief.md`、`goal-contract/SKILL.md`、`AGENTS.md`、`README.md`、`docs/GOAL_LOOP_V2.md`、`docs/INSTALL_AND_TEST.md`、`docs/RUNTIME_AND_SECURITY.md`、`docs/PRD_v0.4.md`、`docs/MEMORY_ENGINEERING.md`、`engineering-writing/INTEGRATION.md`、`tools/run_all_tests.py` 与 `SHA256SUMS.txt`（294 → 292 条）。
+- 离线验证通过：`python3 -B tools/run_all_tests.py`（14/14 套件全 PASS，0 FAIL，292/292 清单校验通过）与 `git diff --check`。
+- **BLOCKED / NOT_TESTED（环境限制）**：当前机器未安装真实内网 OpenCode 2.5.0 二进制，因此**真实 OpenCode 2.5.0 V2 宿主验证（插件加载、父子 Session API、后台完成事件、Usage/Cache 字段含义、Compaction/Abort/Recovery 接口、Task Guard 自动绑定）以及至少一个真实工程 Goal Loop 任务尚未执行**，不得将模拟测试通过视为真实宿主验收通过。
+
 ## 2026-12-19 Task Guard UNBOUND 死锁修复与隔离加固
 
 - 基于 `1ecbeb7` 升级 `.opencode/plugins/thinktank-runtime/`（`policy.json`、`task-guard.mjs`、`runtime.mjs`、`admin.mjs`）、`tools/goal_loop_v2/opencode_adapter.py`、相关 Agent/Skill 规则与 `docs/TASK_GUARD.md` / `docs/RUNTIME_V2_INTEGRATION.md`（不新增 Agent、Skill 或独立插件）。
