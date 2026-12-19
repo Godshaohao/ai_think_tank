@@ -76,6 +76,60 @@ class TestAdapter(unittest.TestCase):
         self.assertEqual(full['sessions']['builder_s2']['goal_id'], 'G7')
         self.assertNotEqual(full['sessions']['builder_s1']['task_id'], full['sessions']['builder_s2']['task_id'])
 
+    def test_dispatch_econnreset_reconciliation_adopt_vs_failed_vs_unknown(self):
+        # Case A: ECONNRESET after host already created child Builder -> adopt existing without re-dispatching
+        prompt_calls = []
+
+        def fake_call_adopt(path, body=None):
+            if path == '/api/session/chief_1':
+                return {'id': 'chief_1', 'agent': 'chief'}
+            if path.startswith('/api/session?parentID=chief_1'):
+                if not prompt_calls:
+                    return {'data': [], 'cursor': {}}
+                return {'data': [{'id': 'builder_created'}], 'cursor': {}}
+            if path.startswith('/api/session?parentID=builder_created'):
+                return {'data': [], 'cursor': {}}
+            if path == '/api/session/builder_created':
+                return {'id': 'builder_created', 'agent': 'builder', 'outcome': 'running'}
+            if path == '/api/session/chief_1/prompt':
+                prompt_calls.append(body)
+                raise ConnectionResetError('ECONNRESET after host accepted')
+            raise AssertionError(path)
+
+        self.a.call = fake_call_adopt
+        receipt = self.a.dispatch({'goal_id': 'G8', 'version': 1, 'chief': 'chief_1'})
+        self.assertEqual(len(prompt_calls), 1)
+        self.assertTrue(receipt['adopted'])
+        self.assertEqual(receipt['children'], ['builder_created'])
+        self.assertEqual(receipt['builders'], ['builder_created'])
+        self.assertEqual(receipt['dispatch_state'], 'RUNNING')
+
+        # Case B: ECONNRESET before child was created -> DISPATCH_FAILED (no blind retry inside Adapter)
+        prompt_calls.clear()
+
+        def fake_call_not_created(path, body=None):
+            if path == '/api/session/chief_1':
+                return {'id': 'chief_1', 'agent': 'chief'}
+            if path.startswith('/api/session?parentID=chief_1'):
+                return {'data': [], 'cursor': {}}
+            if path == '/api/session/chief_1/prompt':
+                prompt_calls.append(body)
+                raise ConnectionResetError('ECONNRESET before creation')
+            raise AssertionError(path)
+
+        self.a.call = fake_call_not_created
+        with self.assertRaisesRegex(RuntimeError, 'state=DISPATCH_FAILED action=SAFE_TO_REDISPATCH'):
+            self.a.dispatch({'goal_id': 'G8', 'version': 1, 'chief': 'chief_1'})
+        self.assertEqual(len(prompt_calls), 1)
+
+        # Case C: Host query fails during reconciliation -> DISPATCH_UNKNOWN (pause, never duplicate)
+        rec = self.a.reconcile_child_dispatch('chief_1', [], expected_agent='builder')
+        self.assertEqual(rec['state'], 'DISPATCH_FAILED')
+        self.a.tree = lambda ids: (_ for _ in ()).throw(ConnectionResetError('host down'))
+        rec_unknown = self.a.reconcile_child_dispatch('chief_1', [], expected_agent='builder')
+        self.assertEqual(rec_unknown['state'], 'DISPATCH_UNKNOWN')
+        self.assertFalse(rec_unknown['can_redispatch'])
+
 
 if __name__ == '__main__':
     unittest.main()

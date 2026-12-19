@@ -1,5 +1,16 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2026-12-19 ThinkTank Runtime V2 瞬时网络故障容错与分层恢复
+
+- 基于 `152c098` 在既有统一 Runtime V2 插件（`.opencode/plugins/thinktank-runtime/`）与 Goal Loop V2（`tools/goal_loop_v2/`）内落地瞬时网络故障容错；**不新增独立插件、不新增 Agent/Skill（维持 13 Agent / 37 Skill）、不恢复 Goal Loop V1**。
+- **核心改动**：
+  - `policy.json` / `retry.mjs`：瞬时网络故障候选策略调整为最多 6 次额外重试、初始 5s 指数退避（×2，上限 60s）+ ±20% 随机抖动、`429` 遵循 `Retry-After`（秒数与 HTTP-Date）；严格排除 401/403 认证错误、策略拒绝与上下文超限；支持 `attempt_base`（默认 `2`，兼容实测后切换 `1`）；通过 `model.request` 实际尝试计数防止 SDK/OpenCode/Runtime/Goal Loop 多层重试相乘。
+  - `dispatch.mjs` / `runtime.mjs` / `recovery.mjs`：关键事件脱敏持久化至 `.thinktank/runtime-v2/events.jsonl`（0600 权限，脱敏认证密钥、省略完整业务源码与命令正文）；新增 7 态原子派发账本（`PLANNED` / `DISPATCHING` / `DISPATCHED` / `DISPATCH_UNKNOWN` / `DISPATCH_FAILED` / `RUNNING` / `COMPLETED`）与 Chief `ECONNRESET` 子会话核对（未创建→安全重派、已创建→接管且禁止重复 Builder、不确定→暂停核对）；Provider 重试耗尽转入 `Session Recovery`（检查点、新会话续跑、继承 Task ID 与拒绝历史）并接入四层恢复累计预算（恢复次数、总耗时、Token、无进展拦截）。
+  - `tools/goal_loop_v2/controller.py` / `opencode_adapter.py`：新增 `budget.max_recoveries` 累计恢复预算与无进展拦停；`Adapter.dispatch()` 严禁自动重试 `POST /prompt`，断线时经 `reconcile_child_dispatch()` 核对真实子会话。
+  - 保留正常交互、Task Guard `auto_session`、独立 Builder 隔离与可信只读诊断（零 `UNBOUND` 死锁回归）。
+- **离线验证（PASS）**：`python3 -B tools/run_all_tests.py --with-graphviz` 全部 **23/23** 套件通过（0 FAIL），新增 `tests/test-resilience-v2.mjs` 完整覆盖首次 504 恢复、连续两次 ECONNRESET 恢复、429 Retry-After、非重试排除、防重试相乘、重试耗尽转 Session Recovery 与 Task ID 继承、委托前断线、委托后回执丢失接管、重复派发防护、脱敏日志落盘与累计预算耗尽；`tests/test_controller.py` 19/19、`tests/test_v2_adapter.py` 7/7、全部 `SHA256SUMS.txt` 校验通过、`git diff --check` 通过。
+- **`NOT_TESTED / BLOCKED`（真实宿主环境受限）**：当前开发机未安装 OpenCode 2.5.0 二进制，因此**要求 1（真实 OpenCode 2.5.0 Retry Hook、`attempt` 编号口径、宿主/SDK 实际重试配置核对）与要求 11（真实宿主故障注入验证实际 HTTP 请求次数、退避时间、子 Session 数量与恢复结果）明确为 `NOT_TESTED / BLOCKED`**；不得以离线模拟 Hook 测试替代真实宿主验收。内网实测清单见 `docs/RUNTIME_V2_INTEGRATION.md`。
+
 ## Wave 2 · 项目理解与架构证据
 
 承接 Wave 1 候选 `5989681aa64625a0289bfa87ef22ee5aff8572f0`。领域词汇、冷启动走读和源码索引分批实现。包内 13 Agent、37 Skill，SHA 清单 335 条。

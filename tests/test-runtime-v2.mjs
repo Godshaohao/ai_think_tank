@@ -41,13 +41,21 @@ try {
   assert(out.result.content[0].text.endsWith('END'));
   assert.equal(out.result.metadata.exit, 7);
   let dir = join(root, '.thinktank/runtime-v2');
-  assert.equal(JSON.parse(readFileSync(join(dir, readdirSync(dir)[0]), 'utf8'))[0].text, raw);
+  const evidenceFile = readdirSync(dir).find(f => f.endsWith('.json'));
+  assert(evidenceFile, 'evidence json should exist');
+  assert.equal(JSON.parse(readFileSync(join(dir, evidenceFile), 'utf8'))[0].text, raw);
+  assert(readdirSync(dir).includes('events.jsonl'), 'events.jsonl should persist runtime events');
   let mixed = {tool: 'read', status: 'completed', result: {content: [{type: 'file', uri: 'file:///x'}]}};
   await hooks['execute.after'](mixed);
   assert.equal(mixed.result.content[0].type, 'file');
-  let retry = {attempt: 3, error: {status: 503}, decision: {retry: true, delay: 1}};
-  await hooks.retry(retry);
-  assert.equal(retry.decision.retry, false);
+  // Under max_retries=6, attempt 3 retries with backoff, while attempt 8 (7th retry) stops & escalates.
+  let retryOk = {sessionID: 's', attempt: 3, error: {status: 503}, decision: {retry: true, delay: 1}};
+  await hooks.retry(retryOk);
+  assert.equal(retryOk.decision.retry, true);
+  assert(retryOk.decision.delay >= 8000);
+  let retryStop = {sessionID: 's', attempt: 8, error: {status: 503}, decision: {retry: true, delay: 1}};
+  await hooks.retry(retryStop);
+  assert.equal(retryStop.decision.retry, false);
   await stop();
   assert(events.some(x => x.action === 'COMPACT_AT_BOUNDARY'));
   assert(events.some(x => x.kind === 'failure' && x.code === 'PROVIDER_TRANSPORT_ERROR'));
@@ -184,7 +192,7 @@ async function checkOverflow(options, reason, kind, policy) {
       assert(content.includes(`[omitted; evidence_not_saved: ${reason}]`));
     }
     assert.equal(metadata.exit, 7);
-    assert.deepEqual(readdirSync(join(workspace, '.thinktank/runtime-v2')), []);
+    assert.deepEqual(readdirSync(join(workspace, '.thinktank/runtime-v2')).filter(f => f.endsWith('.json')), []);
   } finally {
     await cleanup?.();
     rmSync(workspace, {recursive: true, force: true});

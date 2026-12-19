@@ -45,7 +45,8 @@ PYTHONPATH=tools python3 -B -m goal_loop_v2 resume \
 
 ## 三、Runtime V2 与宿主接口契约
 
-- 统一与 `.opencode/plugins/thinktank-runtime/`（Generation / Output / Context / Task Guard / Retry / Recovery）协同，保留 600K 模型容量、角色差异化软预算、工具单次参数预算与 `task_guard.unbound_policy: "auto_session"` 默认行为；不新增累计写盘硬配额，不创建冲突的重试/压缩回路。
+- 统一与 `.opencode/plugins/thinktank-runtime/`（Generation / Output / Context / Task Guard / Retry / Dispatch / Recovery）协同，保留 600K 模型容量、角色差异化软预算、工具单次参数预算与 `task_guard.unbound_policy: "auto_session"` 默认行为；不新增累计写盘硬配额，不创建冲突的重试/压缩回路。
+- 分层恢复与防相乘约束：支持可选 `budget.max_recoveries`（默认 `2`），`resume` 同步核验累计恢复次数、总耗时、已记录 Token 与进展，禁止无限恢复。`opencode_adapter.py` 严禁对 `POST /prompt` 自动重试；遇到 `ECONNRESET` 等传输中断时通过 `reconcile_child_dispatch()` 查询真实子 Session（已创建则接管、确认未创建则标记 `DISPATCH_FAILED`、不确定则暂停 `DISPATCH_UNKNOWN`），杜绝重复 Builder。
 - Adapter 契约：
   - `quiescent(session_ids)`：确认所有相关会话及外部写入者已停止；未知返回 `False`。
   - `recorded_input(session_ids)`：去重汇总 Chief 与全部子孙会话的可验证输入；未知返回 `None`。
@@ -56,5 +57,5 @@ PYTHONPATH=tools python3 -B -m goal_loop_v2 resume \
 
 ## 四、测试与未验收边界
 
-- 离线测试：`python3 -B tools/run_all_tests.py`（覆盖 `tests/test_controller.py` 18 项 V2/迁移自 V1 回归用例、`tests/test_v2_adapter.py` 6 项适配器用例与全部 Runtime V2 测试）。
+- 离线测试：`python3 -B tools/run_all_tests.py`（覆盖 `tests/test_controller.py` 19 项 V2/迁移自 V1 回归用例、`tests/test_v2_adapter.py` 7 项适配器用例、`tests/test-resilience-v2.mjs` 故障注入与恢复用例及全部 Runtime V2 测试）。
 - **`NOT_TESTED / BLOCKED`（环境受限）**：当前离线/外网环境未安装真实内网 OpenCode 2.5.0 二进制，真实宿主插件加载、父子 Session API、后台完成事件、Usage/Cache 实测口径、Compaction/Abort/Recovery 宿主接口、同 UID 权限隔离及真实工程端到端 Goal Loop 均尚未实测，禁止将模拟测试冒充真实宿主验收。

@@ -278,6 +278,35 @@ class Tests(unittest.TestCase):
         info = get_status(self.root)
         self.assertEqual(info['phase'], 'NOT_INITIALIZED')
 
+    def test_resume_cumulative_recovery_budget_limit(self):
+        self.c['budget']['max_recoveries'] = 2
+        self.write_contract()
+        c = Controller(self.root, self.path, self.a)
+        c.s = {
+            'goal_id': 'G1',
+            'version': 1,
+            'mode': 'run',
+            'round': 1,
+            'fingerprints': c.fp,
+            'started': __import__('time').time(),
+            'sessions': ['chief'],
+            'previous': {'AC1': 'FAIL'},
+            'stall': 1,
+            'recoveries': 2,
+            'last_recovery_round': 1,
+            'chief': 'chief',
+        }
+        c.save('WAITING')
+        # Exceeding max_recoveries stops with BUDGET_LIMIT and zero new dispatches
+        self.assertEqual(c.resume(confirm_reconciled=True, note='3rd recovery'), 'BUDGET_LIMIT')
+        self.assertEqual(self.a.calls, 0)
+
+        # No progress between recoveries stops with STALLED
+        c.s['recoveries'] = 1
+        c.save('WAITING')
+        self.assertEqual(c.resume(confirm_reconciled=True, note='no progress'), 'STALLED')
+        self.assertEqual(self.a.calls, 0)
+
 
 if __name__ == '__main__':
     unittest.main()

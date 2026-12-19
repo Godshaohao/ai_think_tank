@@ -1,11 +1,214 @@
-// V2 promise hook adapter; never adds retries or replays streams.
-export function decide(event) {
- const {attempt,error,decision}=event;
- if (!Number.isInteger(attempt)||attempt<2||!decision||typeof decision.retry!=='boolean') return {action:'UNSUPPORTED'};
- if (!decision.retry) return {action:'KEEP',decision};
- const status=error?.status;
- const transient=[408,429,500,502,503,504].includes(status)||(!status&&/^(provider\.transport)$/.test(error?.type??'')&&/ECONNRESET|ETIMEDOUT|socket connection was closed|timeout/i.test(error?.message??''));
- if (!transient||attempt>=3) return {action:'STOP',decision:{retry:false}};
- const delay=Number.isFinite(decision.delay)&&decision.delay>=0?decision.delay:0;
- return {action:'BACKOFF',decision:{retry:true,delay:Math.max(delay,status===429?10000:2000)}};
+// Unified Runtime V2 Provider Retry controller (single retry authority; never replays streams).
+// Default candidate: up to 6 extra retries, initial 5s exponential backoff + jitter, honors 429 Retry-After.
+// Auth, policy rejections, and context-limit errors are strictly non-retryable.
+
+export const DEFAULT_RETRY_POLICY = Object.freeze({
+  max_retries: 6,
+  initial_delay_ms: 5000,
+  backoff_multiplier: 2,
+  max_delay_ms: 60000,
+  jitter_ratio: 0.2,
+  respect_retry_after: true,
+  attempt_base: 2,
+});
+
+const MAX_RETRY_AFTER_MS = 300000;
+
+export function normalizeRetryPolicy(raw = {}) {
+  const p = {...DEFAULT_RETRY_POLICY, ...(raw ?? {})};
+  if (!Number.isSafeInteger(p.max_retries) || p.max_retries < 0 || p.max_retries > 20) {
+    throw new Error(`invalid retry.max_retries: ${p.max_retries}`);
+  }
+  if (!Number.isFinite(p.initial_delay_ms) || p.initial_delay_ms < 0) {
+    throw new Error('invalid retry.initial_delay_ms');
+  }
+  if (!Number.isFinite(p.backoff_multiplier) || p.backoff_multiplier < 1) {
+    throw new Error('invalid retry.backoff_multiplier');
+  }
+  if (!Number.isFinite(p.max_delay_ms) || p.max_delay_ms < p.initial_delay_ms) {
+    throw new Error('invalid retry.max_delay_ms');
+  }
+  if (!Number.isFinite(p.jitter_ratio) || p.jitter_ratio < 0 || p.jitter_ratio > 0.5) {
+    throw new Error('invalid retry.jitter_ratio');
+  }
+  p.respect_retry_after = p.respect_retry_after !== false;
+  if (!Number.isSafeInteger(p.attempt_base) || (p.attempt_base !== 1 && p.attempt_base !== 2)) {
+    throw new Error(`invalid retry.attempt_base: ${p.attempt_base}`);
+  }
+  return p;
+}
+
+export function parseRetryAfterMs(error, nowMs = Date.now()) {
+  if (!error || typeof error !== 'object') return null;
+  if (Number.isFinite(error.retryAfterMs) && error.retryAfterMs >= 0) {
+    return Math.min(Math.round(error.retryAfterMs), MAX_RETRY_AFTER_MS);
+  }
+  const sources = [
+    error.headers,
+    error.responseHeaders,
+    error.data?.headers,
+    error.response?.headers,
+  ];
+  let raw = error.retryAfter ?? error.data?.retryAfter ?? null;
+  for (const h of sources) {
+    if (raw !== null && raw !== undefined) break;
+    if (!h) continue;
+    if (typeof h.get === 'function') {
+      raw = h.get('retry-after') ?? h.get('Retry-After');
+    } else if (typeof h === 'object') {
+      for (const [k, v] of Object.entries(h)) {
+        if (k.toLowerCase() === 'retry-after') {
+          raw = v;
+          break;
+        }
+      }
+    }
+  }
+  if (raw === null || raw === undefined || raw === '') return null;
+  const text = String(raw).trim();
+  if (/^\d+(?:\.\d+)?$/.test(text)) {
+    return Math.min(Math.round(Number(text) * 1000), MAX_RETRY_AFTER_MS);
+  }
+  const parsedDate = Date.parse(text);
+  if (Number.isFinite(parsedDate)) {
+    return Math.min(Math.max(0, parsedDate - nowMs), MAX_RETRY_AFTER_MS);
+  }
+  return null;
+}
+
+export function classifyError(error) {
+  const status = error?.status ?? error?.statusCode ?? error?.data?.status ?? null;
+  const type = String(error?.type ?? error?.name ?? '');
+  const code = String(error?.code ?? error?.data?.code ?? '');
+  const msg = String(error?.message ?? error?.data?.message ?? '');
+  const combined = `${type} ${code} ${msg}`;
+
+  // 1. Policy rejections NEVER enter network retry
+  if (/POLICY_REJECTION|UNBOUND|SPLIT_REQUIRED|REVIEW_REQUIRED|REPLAN_REQUIRED|PROTECTED_STATE_WRITE|STATE_UNAVAILABLE/i.test(combined)) {
+    return {retryable: false, category: 'NON_RETRYABLE_POLICY', status};
+  }
+  // 2. Auth / permission errors NEVER enter network retry
+  if (status === 401 || status === 403 || /unauthorized|forbidden|invalid[_ ]api[_ ]key|authentication|auth[_ ]failed|permission denied/i.test(combined)) {
+    return {retryable: false, category: 'NON_RETRYABLE_AUTH', status};
+  }
+  // 3. Context / token length overflow NEVER enters network retry
+  if (status === 413 || /context[_ ]length|maximum context|context window|token limit|prompt is too long|too many tokens|input_too_long/i.test(combined)) {
+    return {retryable: false, category: 'NON_RETRYABLE_CONTEXT', status};
+  }
+  // 4. Rate limit (429) -> transient, honors Retry-After
+  if (status === 429) {
+    return {retryable: true, category: 'TRANSIENT_RATE_LIMIT', status};
+  }
+  // 5. Transient HTTP gateway/server errors
+  if ([408, 500, 502, 503, 504].includes(status)) {
+    return {retryable: true, category: 'TRANSIENT_HTTP', status};
+  }
+  // 6. Client 4xx (other than 408/429) are non-retryable
+  if (typeof status === 'number' && status >= 400 && status < 500) {
+    return {retryable: false, category: 'NON_RETRYABLE_CLIENT', status};
+  }
+  // 7. Transport/socket transient failures
+  if (
+    /^(?:provider\.transport)$/i.test(type)
+    || /ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|EAI_AGAIN|ENOTFOUND|socket connection was closed|connection lost|premature close|fetch failed|gateway timeout|timeout/i.test(combined)
+  ) {
+    return {retryable: true, category: 'TRANSIENT_NETWORK', status};
+  }
+  return {retryable: false, category: 'NON_RETRYABLE_UNKNOWN', status};
+}
+
+export function computeBackoffMs(retryIndex, policy, {random = Math.random} = {}) {
+  const exp = policy.initial_delay_ms * (policy.backoff_multiplier ** Math.max(0, retryIndex - 1));
+  const capped = Math.min(policy.max_delay_ms, exp);
+  const spread = capped * policy.jitter_ratio;
+  const r = Math.min(1, Math.max(0, Number(random())));
+  return Math.max(0, Math.round(capped - spread + 2 * spread * r));
+}
+
+export function decide(event, rawPolicy = DEFAULT_RETRY_POLICY, {random = Math.random, now = Date.now, actualAttempts = null} = {}) {
+  const policy = normalizeRetryPolicy(rawPolicy);
+  const {attempt, error, decision} = event ?? {};
+  const base = policy.attempt_base;
+  if (!Number.isInteger(attempt) || attempt < base || !decision || typeof decision.retry !== 'boolean') {
+    return {action: 'UNSUPPORTED', reason: 'invalid_retry_event', retryExhausted: false};
+  }
+  const cls = classifyError(error);
+  const hostDelay = Number.isFinite(decision.delay) && decision.delay >= 0 ? decision.delay : 0;
+  // With attempt_base=2: attempt=2 is retry #1 (initial request was attempt=1).
+  // With attempt_base=1: attempt=1 is retry #1 (0-indexed retry host convention).
+  const retryIndex = attempt - base + 1;
+  const maxTotalAttempts = policy.max_retries + 1;
+  const impliedPriorAttempts = retryIndex;
+  const observedAttempts = Number.isInteger(actualAttempts) && actualAttempts > 0
+    ? Math.max(actualAttempts, impliedPriorAttempts)
+    : impliedPriorAttempts;
+
+  if (!decision.retry) {
+    return {
+      action: 'KEEP',
+      reason: 'host_terminal_decision',
+      category: cls.category,
+      retryIndex,
+      maxRetries: policy.max_retries,
+      actualAttempts: observedAttempts,
+      retryExhausted: cls.retryable,
+      nextLayer: cls.retryable ? 'SESSION_RECOVERY' : null,
+      decision,
+    };
+  }
+
+  if (!cls.retryable) {
+    return {
+      action: 'STOP',
+      reason: 'non_retryable_error',
+      category: cls.category,
+      retryIndex,
+      maxRetries: policy.max_retries,
+      actualAttempts: observedAttempts,
+      retryExhausted: false,
+      nextLayer: null,
+      decision: {retry: false},
+    };
+  }
+
+  // Enforce single retry ceiling across both hook retryIndex and actual observed attempts (prevents SDK/host multiplication).
+  if (retryIndex > policy.max_retries || observedAttempts >= maxTotalAttempts) {
+    return {
+      action: 'STOP',
+      reason: 'retry_exhausted',
+      category: cls.category,
+      retryIndex,
+      maxRetries: policy.max_retries,
+      actualAttempts: observedAttempts,
+      retryExhausted: true,
+      nextLayer: 'SESSION_RECOVERY',
+      decision: {retry: false},
+    };
+  }
+
+  let delay = computeBackoffMs(retryIndex, policy, {random});
+  let retryAfterMs = null;
+  if (cls.category === 'TRANSIENT_RATE_LIMIT' && policy.respect_retry_after) {
+    retryAfterMs = parseRetryAfterMs(error, now());
+    if (retryAfterMs !== null) {
+      delay = Math.max(hostDelay, retryAfterMs);
+    } else {
+      delay = Math.max(delay, hostDelay);
+    }
+  } else {
+    delay = Math.max(delay, hostDelay);
+  }
+
+  return {
+    action: 'BACKOFF',
+    reason: retryAfterMs !== null ? 'retry_after_honored' : 'exponential_backoff_jitter',
+    category: cls.category,
+    retryIndex,
+    maxRetries: policy.max_retries,
+    actualAttempts: observedAttempts,
+    retryAfterMs,
+    retryExhausted: false,
+    nextLayer: null,
+    decision: {retry: true, delay},
+  };
 }

@@ -127,7 +127,7 @@ Agent 承担独立专业任务，Skill 提供可复用的方法，脚本负责�
 
 ### 5.3 并行、汇合与恢复
 
-按依赖、读写冲突和容量分批。并行写入须隔离且明确归属，以最终子任务结果解除依赖。子会话记录、汇合、退避和恢复见 `context-management` 与 `docs/RUNTIME_V2_INTEGRATION.md`。
+按依赖、读写冲突和容量分批。并行写入须隔离且明确归属，以最终子任务结果解除依赖。委托遇 `ECONNRESET` 等断线后，先核对真实子会话状态（确认未创建才重派、已创建则接管、结果不确定则暂停 `DISPATCH_UNKNOWN`），杜绝重复 Builder；瞬时网络重试由 Runtime V2 单一控权，重试耗尽按分层恢复（Provider Retry → Session Recovery → Task Recovery → Goal Loop）执行并受累计预算与进展约束。详见 `context-management` 与 `docs/RUNTIME_V2_INTEGRATION.md`。
 
 ### 5.4 嵌套委派
 

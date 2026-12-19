@@ -72,7 +72,21 @@
     "stop_after": 3
   },
   "retry": {
-    "max_retries": 1
+    "max_retries": 6,
+    "initial_delay_ms": 5000,
+    "backoff_multiplier": 2,
+    "max_delay_ms": 60000,
+    "jitter_ratio": 0.2,
+    "respect_retry_after": true,
+    "single_authority": "runtime_v2_retry_hook",
+    "sdk_max_retries_expected": 0,
+    "attempt_numbering": "1_based_initial_request_verify_on_host"
+  },
+  "recovery": {
+    "max_session_recoveries": 2,
+    "max_task_recoveries": 2,
+    "max_recovery_elapsed_ms": 1800000,
+    "require_progress_between_recoveries": true
   },
   "task_guard": {
     "unbound_policy": "auto_session",

@@ -1,5 +1,5 @@
 """Opt-in V2 HTTP candidate. Requires isolated server and independently verified writer check."""
-import json, os, time, subprocess, urllib.request, urllib.parse
+import json, os, time, subprocess, urllib.request, urllib.parse, urllib.error
 from pathlib import Path
 
 class Adapter:
@@ -94,6 +94,58 @@ class Adapter:
     def boundary(self,state,advice):
         # No unverified compaction or automatic session replacement.
         return False
+    def reconcile_child_dispatch(self, chief, before_children, expected_agent='builder'):
+        """Chief ECONNRESET reconciliation: inspect real child sessions before deciding whether to adopt, re-dispatch, or pause."""
+        before_set = set(before_children or ())
+        try:
+            current = self.tree([chief])
+        except Exception as exc:
+            return {
+                'state': 'DISPATCH_UNKNOWN',
+                'action': 'PAUSE_UNCERTAIN',
+                'can_redispatch': False,
+                'reason': 'host_query_failed: ' + str(exc)[:200],
+            }
+        new_children = sorted(current - {chief} - before_set)
+        if not new_children:
+            return {
+                'state': 'DISPATCH_FAILED',
+                'action': 'SAFE_TO_REDISPATCH',
+                'can_redispatch': True,
+                'reason': 'confirmed_no_child_created',
+            }
+        matched = []
+        for s in new_children:
+            try:
+                info = self.call(self.path(s))
+            except Exception as exc:
+                return {
+                    'state': 'DISPATCH_UNKNOWN',
+                    'action': 'PAUSE_UNCERTAIN',
+                    'can_redispatch': False,
+                    'reason': f'child_inspect_failed({s}): ' + str(exc)[:160],
+                }
+            if not expected_agent or info.get('agent') == expected_agent:
+                matched.append((s, info))
+        if len(matched) == 1:
+            child_id, info = matched[0]
+            outcome = info.get('outcome')
+            state = 'COMPLETED' if outcome == 'succeeded' else 'RUNNING'
+            return {
+                'state': state,
+                'action': 'ADOPT_EXISTING',
+                'can_redispatch': False,
+                'child': child_id,
+                'agent': info.get('agent'),
+                'outcome': outcome,
+            }
+        return {
+            'state': 'DISPATCH_UNKNOWN',
+            'action': 'PAUSE_UNCERTAIN',
+            'can_redispatch': False,
+            'reason': 'ambiguous_new_children',
+            'children': new_children,
+        }
     def dispatch(self,packet):
         chief=packet['chief']
         if not chief:
@@ -103,9 +155,17 @@ class Adapter:
         if self.c.get('task_guard_strict') is True:
             self.bind_session_task(chief,f"{packet['goal_id']}_chief",goal_id=packet['goal_id'],agent='chief')
         self.before={s:self.call(self.path(s)).get('time') for s in self.tree([chief]) if s!=chief}
-        # Admission is not completion. Never retry this POST on timeout.
-        self.call(self.path(chief)+'/prompt',{'text':'Follow approved Goal. Delegate implementation to Builder; return RETHINK if strategy invalid. '+json.dumps(packet,ensure_ascii=False)})
-        return {'chief':chief,'children':[],'builders':[]}
+        # Single retry authority: never auto-retry POST /prompt inside Adapter.
+        # On transport disconnect (e.g. ECONNRESET), query real child sessions before deciding.
+        try:
+            self.call(self.path(chief)+'/prompt',{'text':'Follow approved Goal. Delegate implementation to Builder; return RETHINK if strategy invalid. '+json.dumps(packet,ensure_ascii=False)})
+        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as exc:
+            rec=self.reconcile_child_dispatch(chief,self.before.keys(),expected_agent='builder')
+            if rec['action']=='ADOPT_EXISTING':
+                child=rec['child']
+                return {'chief':chief,'children':[child],'builders':[child] if rec.get('agent')=='builder' else [],'adopted':True,'dispatch_state':rec['state']}
+            raise RuntimeError(f"dispatch_transport_error state={rec['state']} action={rec['action']}: {exc}") from exc
+        return {'chief':chief,'children':[],'builders':[],'dispatch_state':'DISPATCHED'}
     def wait(self,receipt,remaining):
         end=time.monotonic()+remaining; chief=receipt['chief']
         while time.monotonic()<end:

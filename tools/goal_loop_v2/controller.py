@@ -65,6 +65,8 @@ def load_contract(path: Path, root: Path) -> tuple[dict, dict[str, str]]:
     budget = c.get('budget', {})
     for k in ('max_rounds', 'max_seconds', 'max_recorded_input', 'stall_rounds', 'verify_timeout'):
         assert type(budget.get(k)) is int and budget[k] > 0, f"invalid budget.{k}"
+    if 'max_recoveries' in budget:
+        assert type(budget['max_recoveries']) is int and budget['max_recoveries'] > 0, 'invalid budget.max_recoveries'
     verify_assets = c.get('verify_assets', [])
     assert isinstance(verify_assets, list), 'verify_assets must be a list'
     files = [path, Path(c['goal_file']), *[Path(x) for x in verify_assets]]
@@ -296,6 +298,7 @@ def get_status(workspace: str | Path, contract_path: str | Path | None = None) -
         'chief': state.get('chief') if state else None,
         'sessions': state.get('sessions', []) if state else [],
         'stall': state.get('stall', 0) if state else 0,
+        'recoveries': state.get('recoveries', 0) if state else 0,
         'regression': state.get('regression', False) if state else False,
         'reason': state.get('reason') if state else last_verify.get('reason'),
         'event_count': event_count,
@@ -320,13 +323,18 @@ class Controller:
     def save(self, phase: str, **kw) -> None:
         self.s.update(kw, phase=phase)
         atomic(self.path, self.s)
+        ev = {
+            'at': time.time(),
+            'phase': phase,
+            'round': self.s.get('round', 0),
+            'goal_id': self.c['goal_id'],
+        }
+        if 'reason' in kw and kw['reason']:
+            ev['reason'] = str(kw['reason'])[:256]
+        if 'recoveries' in self.s:
+            ev['recoveries'] = self.s['recoveries']
         with (self.dir / 'events.jsonl').open('a', encoding='utf-8') as f:
-            f.write(json.dumps({
-                'at': time.time(),
-                'phase': phase,
-                'round': self.s.get('round', 0),
-                'goal_id': self.c['goal_id'],
-            }, ensure_ascii=False) + '\n')
+            f.write(json.dumps(ev, ensure_ascii=False) + '\n')
 
     def intact(self) -> bool:
         return all(Path(p).is_file() and digest(Path(p)) == h for p, h in self.fp.items())
@@ -429,13 +437,36 @@ class Controller:
             paused = self._task_guard_paused()
             if paused:
                 return self.stop('REPLAN_REQUIRED', f"task guard still paused for {paused}; run admin.mjs approve first")
-            # Advance to RECOVERING -> READY; next loop starts by verifying workspace before any dispatch!
+            # Layered recovery budget gate: enforce max recoveries, elapsed time, recorded tokens, and effective progress.
+            b = self.c['budget']
+            max_recoveries = int(b.get('max_recoveries', 2))
+            used_recoveries = int(self.s.get('recoveries', 0))
+            if used_recoveries >= max_recoveries:
+                return self.stop('BUDGET_LIMIT', f'recoveries exhausted ({used_recoveries}/{max_recoveries})')
+            started = self.s.get('started')
+            if isinstance(started, (int, float)) and time.time() - started >= b['max_seconds']:
+                return self.stop('BUDGET_LIMIT', 'elapsed before resume')
+            usage = self.a.recorded_input(self.s.get('sessions', []))
+            if type(usage) is not int or usage < 0:
+                return self.stop('BLOCKED', 'task usage unknown before resume')
+            if usage >= b['max_recorded_input']:
+                return self.stop('BUDGET_LIMIT', 'recorded input before resume')
             next_round = int(self.s.get('round', 0))
+            if (
+                used_recoveries > 0
+                and self.s.get('last_recovery_round') == next_round
+                and int(self.s.get('stall', 0)) > 0
+            ):
+                return self.stop('STALLED', 'no effective progress between recoveries; require replan')
+            # Advance to RECOVERING -> READY; next loop starts by verifying workspace before any dispatch!
             self.save(
                 'RECOVERING',
                 recovered_from=phase,
                 reconcile_note=note[:512] if note else 'operator confirmed reconciled',
                 round=next_round,
+                recoveries=used_recoveries + 1,
+                last_recovery_round=next_round,
+                recorded_input=usage,
             )
             self.save('READY', round=next_round)
             try:
