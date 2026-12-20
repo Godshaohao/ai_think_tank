@@ -1,5 +1,18 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2026-12-20 模型级传输兼容：Model Profiles + 本地透明 Tool-Stream 代理
+
+- 基于 `09c2ba2` 落地模型级传输兼容机制（不新增 Agent / Skill / 独立插件，维持 13 Agent / 37 Skill 与单一 Runtime V2 入口）：
+  - **Phase 0 诊断探针**：新增 `tools/transport_diagnostics/probe_tool_stream.py`（零依赖 Python 3），支持在内网一键跑 4 组对照（`tools_text_only`、`tool_choice_none`、`no_tools_text`、`sentinel_protocol` 10KB Python 语法/解析率与首字节/最大间隔统计）。
+  - **Phase 1 本地透明转换代理**：新增 `tools/tool_stream_proxy/`（`profiles.py` / `protocol.py` / `server.py` / `__main__.py`），默认仅监听 `127.0.0.1`。对命中 `model_profiles` 缓冲模型的带 `tools` 请求使用每请求随机哨兵 + 头/体分离（raw unescaped body）转为普通文本流，实时隔离 `reasoning_content` 并还原为标准 OpenAI `delta.tool_calls` SSE；对非目标模型及无 `tools` 请求原样字节透传；中途断流绝不发 `finish_reason: "tool_calls"` 或 `[DONE]`。
+  - **Runtime V2 联动**：新增 `.opencode/plugins/thinktank-runtime/model-profile.mjs`，在 `policy.json` 增加 `model_profiles`（含 `dsv4.1-flash-1017-nx14` 专属配置），并在 `runtime.mjs` / `retry.mjs` 接入按 `(provider, model)` 生效的 `generation_override`（50KB HTML 放行而默认模型仍守 32 KiB）与 `DETERMINISTIC_BUFFERED_TIMEOUT`（仅对接近 60s 阈值的未代理 504 停止无效重试，快速 504 仍走指数退避）。
+- **离线与本机真实 OpenCode 2.6.4 验证（PASS）**：
+  - `tests/test_tool_stream_proxy.py`：10/10 PASS（含 50KB HTML 随机分片 Fuzz、伪 `<tool_call>` 抗碰撞、多字段 `edit`、并行调用、断流保护、`reasoning_content` 隔离、非目标模型透传与探针自检）。
+  - `tests/test-model-profile.mjs`：PASS（优先级匹配、原型键安全、50KB 放行与默认 32 KiB 隔离、60s 确定性 504 vs 3s 瞬时 504）。
+  - `tests/test_opencode_proxy_e2e.py`（**本机真实 `/usr/share/opencode/opencode-cli` v2.6.4 + 合成 Mock 504 网关**）：**5/5 PASS**——① 无代理直连复现 504 不落盘；② 经代理 + Runtime V2 `enforce` 完整落盘 10KB+ Python 与 50KB+ HTML（通过语法检查且 `events.jsonl` 记录 `loaded` / `proxyActive: true` / `session.execution.succeeded`）；③ 多行 `edit` 原地更新；④ 首轮中途断流零半成品落盘 + OpenCode 自动重试次轮恢复写盘；⑤ 普通模型（`gpt-4o-normal`）字节级透传落盘。
+  - `python3 -B tools/run_all_tests.py --with-graphviz --with-opencode-e2e`：**32/32** 套件 PASS（0 FAIL），`SHA256SUMS.txt` 全量通过，`git diff --check` 无告警。
+- **仍为 `NOT_TESTED`**：内网真实 `dsv4.1-flash-1017-nx14` 模型对随机哨兵文本协议的真实遵循率/耗时，以及内网 OpenCode 2.5.0 现场端到端验收（迁入内网后先跑 `probe_tool_stream.py` 再接代理验收，不得以本机 Mock 网关替代真模型验收）。
+
 ## 2026-12-19 Reference Dispatch 规则迁移（复用已有规格，不重复七字段）
 
 - 基于 `14069a3` 应用 `thinktank-reference-dispatch` 补丁并核对对齐全仓其余引用（不修改 Runtime、Goal Loop、Agent 权限、预算或重试逻辑，维持 13 Agent / 37 Skill）：

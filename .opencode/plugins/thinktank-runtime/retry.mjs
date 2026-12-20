@@ -1,6 +1,7 @@
 // Unified Runtime V2 Provider Retry controller (single retry authority; never replays streams).
 // Default candidate: up to 4 extra retries, initial 5s exponential backoff + jitter, honors 429 Retry-After.
 // Auth, policy rejections, and context-limit errors are strictly non-retryable.
+import {isDeterministicBufferedTimeout} from './model-profile.mjs';
 
 export const DEFAULT_RETRY_POLICY = Object.freeze({
   max_retries: 4,
@@ -141,7 +142,11 @@ export function computeBackoffMs(retryIndex, policy, {random = Math.random} = {}
   return Math.min(policy.max_delay_ms, Math.max(0, Math.round(capped - spread + 2 * spread * r)));
 }
 
-export function decide(event, rawPolicy = DEFAULT_RETRY_POLICY, {random = Math.random, now = Date.now, actualAttempts = null} = {}) {
+export function decide(
+  event,
+  rawPolicy = DEFAULT_RETRY_POLICY,
+  {random = Math.random, now = Date.now, actualAttempts = null, modelProfile = null, elapsedMs = null, proxyActive = false} = {},
+) {
   const policy = normalizeRetryPolicy(rawPolicy);
   const {attempt, error, decision} = event ?? {};
   const base = policy.attempt_base;
@@ -173,6 +178,20 @@ export function decide(event, rawPolicy = DEFAULT_RETRY_POLICY, {random = Math.r
       retryExhausted: cls.retryable,
       nextLayer: cls.retryable ? 'SESSION_RECOVERY' : null,
       decision,
+    };
+  }
+
+  if (isDeterministicBufferedTimeout(error, modelProfile, {elapsedMs, proxyActive})) {
+    return {
+      action: 'STOP',
+      reason: 'buffered_tool_timeout_non_retryable',
+      category: 'DETERMINISTIC_BUFFERED_TIMEOUT',
+      retryIndex,
+      maxRetries: policy.max_retries,
+      actualAttempts: observedAttempts,
+      retryExhausted: false,
+      nextLayer: 'TEXT_STREAM_PROXY',
+      decision: {retry: false},
     };
   }
 

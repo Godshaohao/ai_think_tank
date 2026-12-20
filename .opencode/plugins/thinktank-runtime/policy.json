@@ -92,5 +92,44 @@
     "unbound_policy": "auto_session",
     "review_after": 2,
     "stop_after": 3
+  },
+  "model_profiles": {
+    "default": {
+      "execution_mode": "native",
+      "tool_argument_streaming": "unknown",
+      "long_content_transport": "native_tool_call",
+      "dispatch_mode": "reference",
+      "retry_buffered_timeout": true,
+      "preserve_reasoning_content": true
+    },
+    "dsv4.1-flash-1017-nx14": {
+      "execution_mode": "hybrid",
+      "tool_argument_streaming": "buffered",
+      "observed_gateway_timeout_ms": 60000,
+      "long_content_transport": "text_stream",
+      "dispatch_mode": "reference",
+      "large_write_mode": "text_stream_proxy",
+      "large_edit_mode": "text_stream_proxy",
+      "large_shell_mode": "script_reference",
+      "retry_buffered_timeout": false,
+      "preserve_reasoning_content": true,
+      "generation_override": {
+        "write": [
+          64,
+          128,
+          256
+        ],
+        "edit": [
+          32,
+          64,
+          128
+        ],
+        "apply_patch": [
+          64,
+          128,
+          256
+        ]
+      }
+    }
   }
 }

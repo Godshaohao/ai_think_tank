@@ -33,7 +33,7 @@ def check_manifest():
     return f'{count} files verified'
 
 
-def offline_suites(with_graphviz=False):
+def offline_suites(with_graphviz=False, with_opencode_e2e=False):
     yield 'package', [*PYTHON, 'tools/validate_package.py']
     yield 'chief-compat', [*PYTHON, 'tools/check_chief_compat.py', '.opencode/agents/chief.md']
     yield 'runtime-guard-python', [*PYTHON, 'tests/test_runtime_guard.py']
@@ -48,6 +48,9 @@ def offline_suites(with_graphviz=False):
     yield 'codebase-index', [*PYTHON, 'tests/test_codebase_index.py']
     yield 'context-walk', [*PYTHON, 'tests/test_context_walk.py']
     yield 'domain-glossary', [*PYTHON, 'tests/test_domain_glossary.py']
+    yield 'tool-stream-proxy', [*PYTHON, '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_tool_stream_proxy.py']
+    if with_opencode_e2e:
+        yield 'opencode-proxy-e2e', [*PYTHON, '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_opencode_proxy_e2e.py']
     yield 'wiki-scripts', [*PYTHON, '.opencode/skills/llm-wiki-engineering/tests/test_scripts.py']
     if with_graphviz:
         yield 'architecture-navigator', [
@@ -80,11 +83,15 @@ def main():
     parser.add_argument('--json', action='store_true', help='emit the summary as JSON')
     parser.add_argument('--with-graphviz', action='store_true',
                         help='require the Architecture Navigator suite (needs dot)')
+    parser.add_argument('--with-opencode-e2e', action='store_true',
+                        help='run real OpenCode CLI loopback proxy E2E suite (requires opencode-cli)')
     args = parser.parse_args()
     optional = {'architecture-browser': 'NOT_TESTED: separate Playwright/Chromium check'}
     if not args.with_graphviz:
         optional['architecture-navigator'] = 'NOT_TESTED: use --with-graphviz with dot installed'
-    results = [run_suite(name, argv) for name, argv in offline_suites(args.with_graphviz)]
+    if not args.with_opencode_e2e:
+        optional['opencode-proxy-e2e'] = 'NOT_TESTED: use --with-opencode-e2e with opencode-cli installed'
+    results = [run_suite(name, argv) for name, argv in offline_suites(args.with_graphviz, args.with_opencode_e2e)]
     passed = sum(result['exit_code'] == 0 for result in results)
     failed = len(results) - passed
     if args.json:

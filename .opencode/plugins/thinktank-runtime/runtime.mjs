@@ -4,6 +4,7 @@ import {randomUUID} from 'node:crypto';
 import {assess,policy as generationPolicy} from './generation.mjs';
 import {classify,policy as contextPolicy,usage} from './context.mjs';
 import {decide,normalizeRetryPolicy} from './retry.mjs';
+import {normalizeModelProfiles,extractModelIdentity,resolveModelProfile,effectiveGenerationPolicy} from './model-profile.mjs';
 import {ledger,TaskGuardStateError} from './task-guard.mjs';
 import {appendRuntimeEvent,dispatchLedger} from './dispatch.mjs';
 import {createRecoveryExecutor} from './recovery-executor.mjs';
@@ -85,10 +86,13 @@ export async function setupRuntime(ctx,{
  persistEvents=true, random=Math.random, now=Date.now,
  recoveryAdapter,
  verifiedHostVersion=process.env.THINKTANK_RUNTIME_HOST_VERSION,
+ proxyActive=/^(?:1|true)$/i.test(String(process.env.THINKTANK_TOOL_STREAM_PROXY??'')),
+ defaultModelProfile=process.env.THINKTANK_MODEL_PROFILE??null,
 }={}){
  if(mode==='disabled')return;
  if(!['observe','enforce'].includes(mode))throw Error('invalid runtime mode');
  const strict=Boolean(strictOrchestration);
+ const isProxyActive=Boolean(proxyActive);
  const hostVersion=ctx.app?.version;
  const supported=hostVersion?.startsWith('2.5.')||
   (hostVersion==='2.6.4'&&(mode==='observe'||verifiedHostVersion===hostVersion));
@@ -98,6 +102,13 @@ export async function setupRuntime(ctx,{
  if(!Number.isSafeInteger(quota)||quota<0)throw Error('invalid evidence quota');
  for(const [t,lim] of Object.entries(config.output??{})){if(!Number.isSafeInteger(lim)||lim<128)throw Error('invalid output limit '+t);}
  const gp=generationPolicy(config.generation),cp=contextPolicy(config.context),rp=normalizeRetryPolicy(config.retry);
+ const mp=normalizeModelProfiles(config.model_profiles);
+ const gpCache=new Map();
+ const getGpForProfile=(key,prof)=>{
+  if(key==='default'||!prof?.generation_override)return gp;
+  if(!gpCache.has(key))gpCache.set(key,effectiveGenerationPolicy(config.generation,prof,{proxyActive:isProxyActive}));
+  return gpCache.get(key);
+ };
  if(!['disabled','observe','enforce'].includes(taskMode))throw Error('invalid task guard mode');
  if(strict&&taskMode==='enforce'&&mode!=='enforce')throw Error('task enforcement requires runtime enforcement');
  const taskPolicy={...(config.task_guard??{}),...(unboundPolicy?{unbound_policy:unboundPolicy}:{})};
@@ -113,8 +124,17 @@ export async function setupRuntime(ctx,{
   directory:dir,workspace:workspaceRoot,taskLedger:ownership,policy:recoveryPolicy,adapter:recoveryAdapter,now,
  }):null;
  const registrations=[],abort=new AbortController(),seen=new Set(),failures=new Map();
- const requestAttempts=new Map(),inflightDispatches=new Map(),terminalEvents=new Map();
+ const requestAttempts=new Map(),requestStartedAt=new Map(),sessionModels=new Map();
+ const inflightDispatches=new Map(),terminalEvents=new Map();
  const completedSessions=new Set(),failedSessions=new Set();
+ const recordModel=(sid,ev)=>{
+  const id=extractModelIdentity(ev);
+  if(sid&&id)sessionModels.set(sid,id);
+ };
+ const activeProfileFor=sid=>{
+  const id=(sid&&sessionModels.get(sid))||(defaultModelProfile?{model:defaultModelProfile}:null);
+  return resolveModelProfile(id,mp);
+ };
  let streamHealthy=true,stored=0;
  const emit=x=>{
   report(x);
@@ -198,7 +218,9 @@ export async function setupRuntime(ctx,{
     }
    }
   }
-  const r=assess(e.tool,e.input,gp);
+  recordModel(e.sessionID,e);
+  const {key:profKey,profile:activeProf}=activeProfileFor(e.sessionID);
+  const r=assess(e.tool,e.input,getGpForProfile(profKey,activeProf));
   if(r) {
   emit({kind:'generation',...r});
   if(tasks){
@@ -342,25 +364,32 @@ export async function setupRuntime(ctx,{
    e.result={...e.result,content:[{type:'text',text:clipped},...nonText]};
   }
  });
- await hook(ctx.session,'context',e=>{emit({kind:'context_preflight',session:e.sessionID,agent:e.agent,serializedBytes:bytes(JSON.stringify([e.system,e.messages,e.tools])),unit:'bytes_not_tokens'});if(mode==='enforce'&&streamHealthy)e.system.push({type:'text',text:'Use bounded logical write units; delegate substantial implementation to Builder; read only relevant evidence. Do not repeat identical failed operations.'});});
+ await hook(ctx.session,'context',e=>{recordModel(e.sessionID,e);emit({kind:'context_preflight',session:e.sessionID,agent:e.agent,serializedBytes:bytes(JSON.stringify([e.system,e.messages,e.tools])),unit:'bytes_not_tokens'});if(mode==='enforce'&&streamHealthy)e.system.push({type:'text',text:'Use bounded logical write units; delegate substantial implementation to Builder; read only relevant evidence. Do not repeat identical failed operations.'});});
  await hook(ctx.session,'compaction',e=>emit({kind:'compaction_request',session:e.sessionID}));
  await hook(ctx.session,'prompt',e=>emit({kind:'prompt_admission',session:e.sessionID}));
  await hook(ctx.session,'model.request',e=>{
   const sid=typeof e.sessionID==='string'&&e.sessionID?e.sessionID:null;
+  recordModel(sid,e);
   let count=null;
   if(sid){
    count=(requestAttempts.get(sid)??0)+1;
    requestAttempts.set(sid,count);
+   requestStartedAt.set(sid,now());
   }
   emit({kind:'model_request',session:sid??'unknown',requestKind:e.kind,actualAttempts:count});
  });
  await hook(ctx.session,'retry',async e=>{
   const sid=typeof e.sessionID==='string'&&e.sessionID?e.sessionID:null;
+  recordModel(sid,e);
   const observed=sid?(requestAttempts.get(sid)??0):0;
-  const r=decide(e,rp,{random,now,actualAttempts:observed||null});
+  const started=sid?requestStartedAt.get(sid):null;
+  const elapsedMs=Number.isFinite(started)?Math.max(0,now()-started):null;
+  const {key:profKey,profile:activeProf}=activeProfileFor(sid);
+  const r=decide(e,rp,{random,now,actualAttempts:observed||null,modelProfile:activeProf,elapsedMs,proxyActive:isProxyActive});
   emit({
    kind:'retry',
    session:sid??'unknown',
+   modelProfile:profKey,
    attempt:e.attempt,
    actualAttempts:r.actualAttempts??observed,
    action:r.action,
@@ -439,14 +468,17 @@ export async function setupRuntime(ctx,{
      enqueueRecovery('reconcile',{session});
     }
     if(e.type==='session.step.ended'){
+     recordModel(session,d);
      const n=usage(d.tokens,cp.usageMode);
      emit({kind:'context',session,input:n,usageMode:cp.usageMode,action:classify(n,d.agent,cp)});
      failures.set(session,0);
      requestAttempts.set(session,0);
+     requestStartedAt.delete(session);
     }
     if(e.type==='session.step.failed'){
      // Always reset per-step attempt counter so a failed step never poisons the next turn into 0-retry exhaustion.
      requestAttempts.set(session,0);
+     requestStartedAt.delete(session);
      if(d.error?.type==='provider.transport'){
       const n=(failures.get(session)??0)+1;
       failures.set(session,n);
@@ -455,7 +487,8 @@ export async function setupRuntime(ctx,{
      }
     }
     if(e.type==='session.deleted'){
-     failures.delete(session);requestAttempts.delete(session);terminalEvents.delete(session);
+     failures.delete(session);requestAttempts.delete(session);requestStartedAt.delete(session);
+     sessionModels.delete(session);terminalEvents.delete(session);
      completedSessions.delete(session);failedSessions.delete(session);
      syncDispatchLifecycle(session,'DISPATCH_FAILED',e.type);
     }
@@ -466,7 +499,8 @@ export async function setupRuntime(ctx,{
  startupReconcile=enqueueRecovery('reconcile',{});
  emit({kind:'loaded',mode,taskMode:strict?taskMode:'disabled',strictOrchestration:strict,
   unboundPolicy:tasks?.policy.unbound_policy??'disabled',
-  maxRetries:rp.max_retries,version:ctx.app.version,recoveryExecutor:recovery?.available===true});
+  maxRetries:rp.max_retries,version:ctx.app.version,recoveryExecutor:recovery?.available===true,
+  modelProfiles:Object.keys(mp).length,proxyActive:isProxyActive});
  return cleanup;
  }catch(e){await cleanup();throw e;}
 }
