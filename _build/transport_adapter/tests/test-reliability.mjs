@@ -3,7 +3,7 @@ import {mkdtempSync, readdirSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setupTransportAdapter} from '../adapter.mjs';
-import {createProtocolCodec} from '../codecs/index.mjs';
+import {createProtocolCodec} from '../codecs/registry.mjs';
 import {createAsyncTelemetry, resolveTelemetryPath} from '../telemetry.mjs';
 
 function makeMockCtx() {

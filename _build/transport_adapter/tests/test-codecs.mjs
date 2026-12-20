@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {extractToolSchemas, extractToolSchemasStrict, validateToolCall} from '../validation.mjs';
-import {createProtocolCodec} from '../codecs/index.mjs';
+import {createProtocolCodec} from '../codecs/registry.mjs';
 import {createDsmlTranscoder, getActiveWasmHandles} from '../codecs/dsml-transcoder.mjs';
 import {rewriteChatRequestBody} from '../request.mjs';
 import {createResponseTransform} from '../response.mjs';

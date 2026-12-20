@@ -448,17 +448,18 @@ class OpenCode264CodecHostTests(unittest.TestCase):
         plugins_dir = oc_dir / "plugins"
         plugins_dir.mkdir(parents=True, exist_ok=True)
 
-        ta_dst = plugins_dir / "transport-adapter"
-        if not ta_dst.exists():
-            ta_dst.mkdir(parents=True)
-            for fname in ("index.ts", "adapter.mjs", "request.mjs", "history.mjs", "validation.mjs", "sse.mjs", "response.mjs", "telemetry.mjs"):
-                shutil.copyfile(ADAPTER_DIR / fname, ta_dst / fname)
-            shutil.copytree(ADAPTER_DIR / "codecs", ta_dst / "codecs")
-
         if with_runtime_guard:
+            # P2.5: thinktank-runtime embeds the production transport adapter; mount only the single production plugin.
             rt_dst = plugins_dir / "thinktank-runtime"
             if not rt_dst.exists():
                 shutil.copytree(REPO_ROOT / ".opencode" / "plugins" / "thinktank-runtime", rt_dst)
+        else:
+            ta_dst = plugins_dir / "transport-adapter"
+            if not ta_dst.exists():
+                ta_dst.mkdir(parents=True)
+                for fname in ("index.ts", "adapter.mjs", "request.mjs", "history.mjs", "validation.mjs", "sse.mjs", "response.mjs", "telemetry.mjs"):
+                    shutil.copyfile(ADAPTER_DIR / fname, ta_dst / fname)
+                shutil.copytree(ADAPTER_DIR / "codecs", ta_dst / "codecs")
 
         agents_src = REPO_ROOT / ".opencode" / "agents"
         agents_dst = oc_dir / "agents"
@@ -504,7 +505,6 @@ class OpenCode264CodecHostTests(unittest.TestCase):
                     {
                         "THINKTANK_RUNTIME_MODE": "enforce",
                         "THINKTANK_RUNTIME_HOST_VERSION": "2.6.4",
-                        "THINKTANK_TOOL_STREAM_PROXY": "1",
                         "THINKTANK_MODEL_PROFILE": model,
                     }
                 )
@@ -677,7 +677,7 @@ class OpenCode264CodecHostTests(unittest.TestCase):
             self.assertEqual(summaries[0]["streaming_mode"], "incremental")
             self.assertEqual(summaries[0]["dialect"], "v41")
             self.assertLess(summaries[0]["parser_peak_buffered_bytes"], 512)
-            self.assertGreater(summaries[0]["sdk_accumulated_arg_bytes"], 15000)
+            self.assertGreater(summaries[0]["emitted_arg_json_bytes"], 15000)
             self.assertEqual(summaries[0]["usage"]["total_tokens"], 4020)
 
         # 9c: finish_reason="length" MUST fail closed with ZERO files written!

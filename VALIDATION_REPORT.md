@@ -1,5 +1,25 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2026-12-20 Transport Adapter P2.5 — 可靠性收敛、三级独立开关与生产 Runtime 灰度集成
+
+- 基于 `c8e3297`（P2.4）与用户在内网真实 OpenCode 2.5.0 + `dsv4.1-flash-1017-nx14` 的实测证据，完成正式生产灰度集成：**保持 13 Agent / 37 Skill / 1 个生产插件入口（`.opencode/plugins/thinktank-runtime/`）**，保留 `tools/tool_stream_proxy/` 作为独立应急备用方案。
+- **P0 缺陷先复现后修复（已验证）**：
+  1. **SSE 结束条件收紧（`response.mjs`）**：修复前 `c8e3297` 在 `stop` 后无 `[DONE]`、`[DONE]` 缺失 `finish_reason`、未知 `finish_reason: "error"` 三种异常结束下均误返 `TOOL_CALL_VALIDATED` 并释放了延迟闭合 `}`。P2.5 统一引入 `classifyUpstreamEnding()`，默认 `sse_end_contract: "stop_and_done"`（支持显式 `done_only`），严格要求干净 `stop` + `[DONE]` 才释放闭合符；`stop` 无 `[DONE]`、`[DONE]` 无 `finish_reason`、未知终态、`length`、`content_filter` 与用户取消均释放 0 个 `}`。同时保留 V4.1 空格兼容与干净 `stop + [DONE]` 下所有内部 `</parameter>`/`</invoke>` 均闭合时省略外层 `</｜DSML｜ calls>` 的安全放行。
+  2. **WASM Handle 生命周期统一托管（`adapter.mjs` + `response.mjs`）**：修复前 `c8e3297` 在中止/清理分支出现 `wasmHandles=1` 泄漏。P2.5 将幂等 `transcoder.dispose()` 纳入 `RequestContext.registerDisposer()` 与 `AbortSignal` 监听；50 路混合（正常/中止/503/取消）压力测试后 `activeCount=0, registeredSlots=0, hostReqIds=0, wasmHandles=0`。
+  3. **遥测字段语义纠偏（`response.mjs` + `dsml-transcoder.mjs`）**：将易混淆的 `sdk_accumulated_arg_bytes` 更名为 `emitted_arg_json_bytes`，新增 `wasm_handles_active`，保留 `parser_peak_buffered_bytes` 与 `rss_mb`。
+- **三级独立开关与防双重转换（`policy.json` + `runtime.mjs` + `adapter.mjs`）**：
+  - 全局开关 `THINKTANK_TRANSPORT_ENABLED` 默认 `0`（生产关闭），优先级高于一切 Profile；关闭时不加载 WASM（子进程实测 `isWasmLoaded() === false`）、不注册 `http.request`/`http.response`/`session.retry` 传输 Hook、不注入 DSML Prompt、不影响 Runtime Guard / Context / Recovery / Goal V2。
+  - 引擎开关 `THINKTANK_TRANSPORT_ENGINE=rust|js`（`js` 模式子进程实测 `isWasmLoaded() === false`）；模式开关 `THINKTANK_TRANSPORT_STREAMING_MODE=incremental|buffered`；模型级白名单（默认 `native`，未知及非目标模型原样透传）。
+  - 防双重转换：`THINKTANK_TRANSPORT_ENABLED=1` 与 `THINKTANK_TOOL_STREAM_PROXY=1` 同开立即 fail-fast 报 `TRANSPORT_PROXY_CONFLICT`；并在进程级 `WeakSet` 标记已改写 `Request`，避免误留旧独立插件时重复改写。启动配置校验冻结，日志严禁输出 API Key。
+  - Codec 工厂统一命名为 `codecs/registry.mjs`，确保 `tools/validate_package.py` 单一插件入口校验零放松。
+- **验证状态（严格区分 5 态）**：
+  - `OFFLINE_PASS`：`python3 -B tools/run_all_tests.py` 全量 **31/31** 套件通过（含 `package`、`manifest`、`tests/test-transport-integration.mjs`）；`_build/transport_adapter` 离线单测（`test-codecs.mjs` / `test-reliability.mjs` / `test-perf.mjs`）全部通过。
+  - `MOCK_HOST_PASS`：本机真实 `/usr/share/opencode/opencode-cli` v2.6.4 + Mock 网关：
+    - `tests/test_opencode_production_transport.py` **3/3 PASS**（仅挂载单一 `.opencode/plugins/thinktank-runtime/`：① `ENABLED=0` 原生透传；② `rust` 与 `js` 双引擎 15KB V4.1 写盘 + Runtime Guard 拦截 `.thinktank/runtime-v2/task-guard.json` + `goal_loop_v2 verify` PASS；③ `stop` 缺 `[DONE]` 零残缺落盘 + 双 Chief 并发隔离）。
+    - `_build/transport_adapter/tests/test_opencode_264_host.py` **9/9 PASS**（含 `test_1` 单一生产插件 + Runtime Guard `enforce` 跑通 Read/2K·5K·15K·50K Write/Edit/Shell）。
+  - `REAL_MODEL_HOST_PASS`（**仅限用户先前在内网 OpenCode 2.5.0 + `dsv4.1-flash-1017-nx14` 对 P2.4 隔离版实测已覆项**）：353.7s 真实长参数生成（2,039 SSE 事件）、20/20 连续工具调用、3/3 15KB Write、50KB 分块 Write、双 Session 并发、Subagent、Compaction、非目标模型透传。
+  - `NOT_TESTED`（**P2.5 生产合并版迁入内网 OpenCode 2.5.0 后的灰度必验项**）：生产单一插件开启/关闭/JS 回退实机切换、Runtime Guard 共存、多工具中途断流与真实网络异常后 `wasmHandles/activeCount` 归零、真实业务 Chief → Builder → Verifier + Goal V2 全链路，以及单次 50KB 长 Write 实测。
+
 ## 2026-12-20 模型级传输兼容：Model Profiles + 本地透明 Tool-Stream 代理
 
 - 基于 `09c2ba2` 落地模型级传输兼容机制（不新增 Agent / Skill / 独立插件，维持 13 Agent / 37 Skill 与单一 Runtime V2 入口）：

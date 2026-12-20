@@ -1,7 +1,7 @@
 // Request-side rewrite (P2.4): strict tool schema extraction, strict tool_choice validation,
 // V3.2/V4/V4.1 dialect selection, parallel tool result reordering, and rewrite timing.
 import {extractToolSchemasStrict} from './validation.mjs';
-import {createProtocolCodec} from './codecs/index.mjs';
+import {createProtocolCodec} from './codecs/registry.mjs';
 import {convertMessagesForCodec} from './history.mjs';
 
 export function parseToolChoiceStrict(raw, toolMap) {

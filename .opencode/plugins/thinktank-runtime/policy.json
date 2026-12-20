@@ -131,5 +131,23 @@
         ]
       }
     }
+  },
+  "transport_adapter": {
+    "enabled": false,
+    "default_mode": "native",
+    "engine": "rust",
+    "streaming_mode": "incremental",
+    "sse_end_contract": "stop_and_done",
+    "allow_omitted_outer_close": true,
+    "profiles": [
+      {
+        "model": "dsv4.1-flash-1017-nx14",
+        "mode": "text-tool",
+        "codec": "dsml",
+        "dsmlDialect": "v41",
+        "streamingMode": "incremental",
+        "engine": "rust"
+      }
+    ]
   }
 }

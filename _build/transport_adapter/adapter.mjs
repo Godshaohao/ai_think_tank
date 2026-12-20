@@ -13,12 +13,30 @@ import {readFileSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {rewriteChatRequestBody} from './request.mjs';
 import {createResponseTransform, transformNonStreamingJson, DEFAULT_MAX_BUFFER_BYTES} from './response.mjs';
-import {SUPPORTED_CODECS} from './codecs/index.mjs';
-import {getActiveWasmHandles} from './codecs/dsml-transcoder.mjs';
+import {SUPPORTED_CODECS} from './codecs/registry.mjs';
+import {getActiveWasmHandles, isWasmLoaded} from './codecs/dsml-transcoder.mjs';
 import {createAsyncTelemetry} from './telemetry.mjs';
 
 const DEFAULT_STALE_REQUEST_MS = 10 * 60 * 1000; // 10 min orphan expiry for requests that fail before http.response
 const NON_RETRYABLE_ADAPTER_CODE_RE = /\b(?:TOOL_PROTOCOL_MISMATCH|TOOL_SCHEMA_INVALID|BUFFER_LIMIT_EXCEEDED|CORRELATION_UNAVAILABLE|CORRELATION_AMBIGUOUS|CORRELATION_CONFLICT|INVALID_TOOL_CHOICE|UNSUPPORTED_TOOL_SCHEMA|upstream_truncated_length|upstream_content_filter)\b/;
+const SUPPORTED_MODES = Object.freeze(['text-tool', 'native']);
+const SUPPORTED_STREAMING_MODES = Object.freeze(['incremental', 'buffered']);
+const SUPPORTED_ENGINES = Object.freeze(['rust', 'js']);
+const SUPPORTED_SSE_CONTRACTS = Object.freeze(['stop_and_done', 'done_only']);
+const REWRITTEN_REQUESTS_SYM = Symbol.for('thinktank.transport.rewrittenRequests');
+const rewrittenRequests =
+  globalThis[REWRITTEN_REQUESTS_SYM] instanceof WeakSet
+    ? globalThis[REWRITTEN_REQUESTS_SYM]
+    : (globalThis[REWRITTEN_REQUESTS_SYM] = new WeakSet());
+
+function parseStrictBool(raw, fallback, name) {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  if (typeof raw === 'boolean') return raw;
+  const s = String(raw).trim().toLowerCase();
+  if (s === '1' || s === 'true' || s === 'yes' || s === 'on') return true;
+  if (s === '0' || s === 'false' || s === 'no' || s === 'off') return false;
+  throw new Error(`Invalid boolean configuration for ${name}: ${String(raw)}`);
+}
 
 function parseCsvList(raw, fallback = []) {
   if (typeof raw !== 'string' || !raw.trim()) return [...fallback];
@@ -43,21 +61,39 @@ function loadRawProfiles(rawSpec) {
 
 function normalizeProfile(entry, defaults) {
   const mode = String(entry.mode ?? 'text-tool').trim().toLowerCase();
+  if (!SUPPORTED_MODES.includes(mode)) {
+    throw new Error(`Invalid mode in transport profile: ${mode} (expected: ${SUPPORTED_MODES.join(', ')})`);
+  }
   const codec = String(entry.codec ?? defaults.codecName).trim().toLowerCase();
   if (mode === 'text-tool' && !SUPPORTED_CODECS.includes(codec)) {
-    throw new Error(`Invalid codec in transport profile: ${codec}`);
+    throw new Error(`Invalid codec in transport profile: ${codec} (expected: ${SUPPORTED_CODECS.join(', ')})`);
   }
-  const rawStreaming = String(entry.streamingMode ?? defaults.streamingMode ?? (codec === 'dsml' ? 'incremental' : 'buffered')).trim().toLowerCase();
-  const streamingMode = rawStreaming === 'buffered' ? 'buffered' : (codec === 'dsml' ? 'incremental' : 'buffered');
-  const rawEngine = String(entry.engine ?? defaults.engine ?? 'rust').trim().toLowerCase();
-  const engine = rawEngine === 'js' ? 'js' : 'rust';
-  return {
+  const rawStreaming = String(
+    defaults.explicitStreamingMode
+    ?? entry.streamingMode
+    ?? defaults.streamingMode
+    ?? (codec === 'dsml' ? 'incremental' : 'buffered'),
+  ).trim().toLowerCase();
+  if (!SUPPORTED_STREAMING_MODES.includes(rawStreaming)) {
+    throw new Error(`Invalid streamingMode in transport profile: ${rawStreaming} (expected: ${SUPPORTED_STREAMING_MODES.join(', ')})`);
+  }
+  const streamingMode = codec === 'dsml' ? rawStreaming : 'buffered';
+  const rawEngine = String(defaults.explicitEngine ?? entry.engine ?? defaults.engine ?? 'rust').trim().toLowerCase();
+  if (!SUPPORTED_ENGINES.includes(rawEngine)) {
+    throw new Error(`Invalid engine in transport profile: ${rawEngine} (expected: ${SUPPORTED_ENGINES.join(', ')})`);
+  }
+  const rawContract = String(defaults.explicitSseEndContract ?? entry.sseEndContract ?? defaults.sseEndContract ?? 'stop_and_done').trim().toLowerCase();
+  if (!SUPPORTED_SSE_CONTRACTS.includes(rawContract)) {
+    throw new Error(`Invalid sseEndContract in transport profile: ${rawContract} (expected: ${SUPPORTED_SSE_CONTRACTS.join(', ')})`);
+  }
+  return Object.freeze({
     provider: typeof entry.provider === 'string' && entry.provider.trim() ? entry.provider.trim() : null,
     model: typeof entry.model === 'string' && entry.model.trim() ? entry.model.trim() : null,
     mode,
     codec,
     streamingMode,
-    engine,
+    engine: rawEngine,
+    sseEndContract: rawContract,
     dsmlDialect: String(entry.dsmlDialect ?? defaults.dsmlDialect ?? 'auto').trim().toLowerCase(),
     dsmlBar: String(entry.dsmlBar ?? defaults.dsmlBar).trim().toLowerCase(),
     dsmlEnvelope: String(entry.dsmlEnvelope ?? defaults.dsmlEnvelope).trim().toLowerCase(),
@@ -69,28 +105,83 @@ function normalizeProfile(entry, defaults) {
         ? entry.requestKinds
         : [...defaults.requestKinds],
     ),
-  };
+  });
 }
 
 export function loadAdapterConfig(env = process.env, overrides = {}) {
+  const policyDefaults = overrides.policyDefaults && typeof overrides.policyDefaults === 'object'
+    ? overrides.policyDefaults
+    : {};
+
+  // Level 1: Global master switch (THINKTANK_TRANSPORT_ENABLED=0 overrides ALL model profiles!).
+  const policyEnabled = parseStrictBool(policyDefaults.enabled, false, 'policy.transport_adapter.enabled');
+  const envEnabledRaw = env.THINKTANK_TRANSPORT_ENABLED;
   const enabled = overrides.enabled !== undefined
-    ? Boolean(overrides.enabled)
-    : /^(?:1|true|yes)$/i.test(String(env.THINKTANK_TRANSPORT_ENABLED ?? ''));
+    ? parseStrictBool(overrides.enabled, false, 'overrides.enabled')
+    : (envEnabledRaw !== undefined && envEnabledRaw !== ''
+      ? parseStrictBool(envEnabledRaw, false, 'THINKTANK_TRANSPORT_ENABLED')
+      : policyEnabled);
+
+  const proxyActive = overrides.proxyActive !== undefined
+    ? Boolean(overrides.proxyActive)
+    : parseStrictBool(env.THINKTANK_TOOL_STREAM_PROXY, false, 'THINKTANK_TOOL_STREAM_PROXY');
+
+  // Prevent double DSML conversion when external local proxy AND in-process adapter are both enabled.
+  if (enabled && proxyActive) {
+    throw new Error(
+      'TRANSPORT_PROXY_CONFLICT: THINKTANK_TRANSPORT_ENABLED=1 cannot be used together with THINKTANK_TOOL_STREAM_PROXY=1 (double DSML conversion prevented; disable one of them)',
+    );
+  }
+
   const requestKinds = overrides.requestKinds instanceof Set
     ? overrides.requestKinds
     : new Set(Array.isArray(overrides.requestKinds) ? overrides.requestKinds : parseCsvList(env.THINKTANK_TRANSPORT_KINDS ?? 'primary', ['primary']));
-  const codecName = String(overrides.codec ?? env.THINKTANK_TRANSPORT_CODEC ?? 'dsml').trim().toLowerCase();
+  const codecName = String(overrides.codec ?? env.THINKTANK_TRANSPORT_CODEC ?? policyDefaults.codec ?? 'dsml').trim().toLowerCase();
   if (!SUPPORTED_CODECS.includes(codecName)) {
     throw new Error(`Invalid THINKTANK_TRANSPORT_CODEC: ${codecName} (expected: ${SUPPORTED_CODECS.join(', ')})`);
   }
   const dsmlBar = String(overrides.dsmlBar ?? env.THINKTANK_TRANSPORT_DSML_BAR ?? 'fullwidth').trim().toLowerCase();
   const dsmlEnvelope = String(overrides.dsmlEnvelope ?? env.THINKTANK_TRANSPORT_DSML_ENVELOPE ?? '').trim().toLowerCase();
   const dsmlDialect = String(overrides.dsmlDialect ?? env.THINKTANK_TRANSPORT_DSML_DIALECT ?? 'auto').trim().toLowerCase();
-  const streamingMode = overrides.streamingMode ?? (env.THINKTANK_TRANSPORT_STREAMING_MODE || null);
-  const engine = String(overrides.engine ?? env.THINKTANK_TRANSPORT_ENGINE ?? 'rust').trim().toLowerCase();
+
+  // Level 2: Explicit env/override streamingMode & engine override profile defaults (e.g. instant JS fallback!).
+  const explicitStreamingModeRaw = overrides.streamingMode ?? (env.THINKTANK_TRANSPORT_STREAMING_MODE || null);
+  const explicitStreamingMode = explicitStreamingModeRaw ? String(explicitStreamingModeRaw).trim().toLowerCase() : null;
+  if (explicitStreamingMode && !SUPPORTED_STREAMING_MODES.includes(explicitStreamingMode)) {
+    throw new Error(`Invalid THINKTANK_TRANSPORT_STREAMING_MODE: ${explicitStreamingMode} (expected: ${SUPPORTED_STREAMING_MODES.join(', ')})`);
+  }
+  const streamingMode = explicitStreamingMode ?? String(policyDefaults.streaming_mode ?? 'incremental').trim().toLowerCase();
+  if (!SUPPORTED_STREAMING_MODES.includes(streamingMode)) {
+    throw new Error(`Invalid policy streaming_mode: ${streamingMode} (expected: ${SUPPORTED_STREAMING_MODES.join(', ')})`);
+  }
+
+  const explicitEngineRaw = overrides.engine ?? (env.THINKTANK_TRANSPORT_ENGINE || null);
+  const explicitEngine = explicitEngineRaw ? String(explicitEngineRaw).trim().toLowerCase() : null;
+  if (explicitEngine && !SUPPORTED_ENGINES.includes(explicitEngine)) {
+    throw new Error(`Invalid THINKTANK_TRANSPORT_ENGINE: ${explicitEngine} (expected: ${SUPPORTED_ENGINES.join(', ')})`);
+  }
+  const engine = explicitEngine ?? String(policyDefaults.engine ?? 'rust').trim().toLowerCase();
+  if (!SUPPORTED_ENGINES.includes(engine)) {
+    throw new Error(`Invalid policy engine: ${engine} (expected: ${SUPPORTED_ENGINES.join(', ')})`);
+  }
+
+  const explicitContractRaw = overrides.sseEndContract ?? (env.THINKTANK_TRANSPORT_SSE_END_CONTRACT || null);
+  const explicitSseEndContract = explicitContractRaw ? String(explicitContractRaw).trim().toLowerCase() : null;
+  if (explicitSseEndContract && !SUPPORTED_SSE_CONTRACTS.includes(explicitSseEndContract)) {
+    throw new Error(`Invalid THINKTANK_TRANSPORT_SSE_END_CONTRACT: ${explicitSseEndContract} (expected: ${SUPPORTED_SSE_CONTRACTS.join(', ')})`);
+  }
+  const sseEndContract = explicitSseEndContract ?? String(policyDefaults.sse_end_contract ?? 'stop_and_done').trim().toLowerCase();
+  if (!SUPPORTED_SSE_CONTRACTS.includes(sseEndContract)) {
+    throw new Error(`Invalid policy sse_end_contract: ${sseEndContract} (expected: ${SUPPORTED_SSE_CONTRACTS.join(', ')})`);
+  }
+
   const allowOmittedOuterClose = overrides.allowOmittedOuterClose !== undefined
-    ? Boolean(overrides.allowOmittedOuterClose)
-    : !/^(?:0|false)$/i.test(String(env.THINKTANK_TRANSPORT_ALLOW_OMITTED_OUTER_CLOSE ?? '1'));
+    ? parseStrictBool(overrides.allowOmittedOuterClose, true, 'overrides.allowOmittedOuterClose')
+    : parseStrictBool(
+      env.THINKTANK_TRANSPORT_ALLOW_OMITTED_OUTER_CLOSE,
+      parseStrictBool(policyDefaults.allow_omitted_outer_close, true, 'policy.allow_omitted_outer_close'),
+      'THINKTANK_TRANSPORT_ALLOW_OMITTED_OUTER_CLOSE',
+    );
   const rawMaxBuf = Number(overrides.maxBufferBytes ?? env.THINKTANK_TRANSPORT_MAX_BUFFER_BYTES ?? DEFAULT_MAX_BUFFER_BYTES);
   const maxBufferBytes = Number.isSafeInteger(rawMaxBuf) && rawMaxBuf >= 4096 ? rawMaxBuf : DEFAULT_MAX_BUFFER_BYTES;
   const rawStaleMs = Number(overrides.staleRequestTimeoutMs ?? env.THINKTANK_TRANSPORT_STALE_MS ?? DEFAULT_STALE_REQUEST_MS);
@@ -98,10 +189,10 @@ export function loadAdapterConfig(env = process.env, overrides = {}) {
   const telemetryPath = overrides.telemetryPath ?? (env.THINKTANK_TRANSPORT_TELEMETRY || null);
   const telemetryIsolateByPid = overrides.telemetryIsolateByPid !== undefined
     ? Boolean(overrides.telemetryIsolateByPid)
-    : /^(?:1|true|yes)$/i.test(String(env.THINKTANK_TRANSPORT_TELEMETRY_PER_PID ?? '0'));
+    : parseStrictBool(env.THINKTANK_TRANSPORT_TELEMETRY_PER_PID, false, 'THINKTANK_TRANSPORT_TELEMETRY_PER_PID');
   const preserveReasoningContent = overrides.preserveReasoningContent !== undefined
     ? Boolean(overrides.preserveReasoningContent)
-    : !/^(?:0|false)$/i.test(String(env.THINKTANK_TRANSPORT_PRESERVE_REASONING ?? '1'));
+    : parseStrictBool(env.THINKTANK_TRANSPORT_PRESERVE_REASONING, true, 'THINKTANK_TRANSPORT_PRESERVE_REASONING');
 
   const defaults = {
     codecName,
@@ -109,12 +200,17 @@ export function loadAdapterConfig(env = process.env, overrides = {}) {
     dsmlEnvelope,
     dsmlDialect,
     streamingMode,
+    explicitStreamingMode,
     engine,
+    explicitEngine,
+    sseEndContract,
+    explicitSseEndContract,
     allowOmittedOuterClose,
     requestKinds,
   };
   const profiles = [];
 
+  // Level 3: Profile precedence: explicit profiles > explicit models > policy.json profiles.
   const explicitProfiles = loadRawProfiles(overrides.profiles ?? env.THINKTANK_TRANSPORT_PROFILES);
   if (explicitProfiles) {
     for (const p of explicitProfiles) {
@@ -131,23 +227,34 @@ export function loadAdapterConfig(env = process.env, overrides = {}) {
       : Array.isArray(overrides.providers)
         ? overrides.providers
         : parseCsvList(env.THINKTANK_TRANSPORT_PROVIDER ?? '');
-    for (const rawModel of models) {
-      if (rawModel.includes('/')) {
-        const [p, m] = rawModel.split('/', 2);
-        profiles.push(normalizeProfile({provider: p, model: m, mode: 'text-tool'}, defaults));
-      } else if (providers.length > 0) {
-        for (const p of providers) {
-          profiles.push(normalizeProfile({provider: p, model: rawModel, mode: 'text-tool'}, defaults));
+    if (models.length > 0) {
+      for (const rawModel of models) {
+        if (rawModel.includes('/')) {
+          const [p, m] = rawModel.split('/', 2);
+          profiles.push(normalizeProfile({provider: p, model: m, mode: 'text-tool'}, defaults));
+        } else if (providers.length > 0) {
+          for (const p of providers) {
+            profiles.push(normalizeProfile({provider: p, model: rawModel, mode: 'text-tool'}, defaults));
+          }
+        } else {
+          profiles.push(normalizeProfile({provider: null, model: rawModel, mode: 'text-tool'}, defaults));
         }
-      } else {
-        profiles.push(normalizeProfile({provider: null, model: rawModel, mode: 'text-tool'}, defaults));
+      }
+    } else if (Array.isArray(policyDefaults.profiles)) {
+      for (const p of policyDefaults.profiles) {
+        if (p && typeof p === 'object') profiles.push(normalizeProfile(p, defaults));
       }
     }
   }
 
-  return {
+  return Object.freeze({
     enabled,
-    profiles,
+    proxyActive,
+    defaultMode: 'native',
+    engine,
+    streamingMode,
+    sseEndContract,
+    profiles: Object.freeze(profiles),
     requestKinds,
     maxBufferBytes,
     staleRequestTimeoutMs,
@@ -155,7 +262,7 @@ export function loadAdapterConfig(env = process.env, overrides = {}) {
     telemetryIsolateByPid,
     preserveReasoningContent,
     emitChunkSize: overrides.emitChunkSize ?? 16384,
-  };
+  });
 }
 
 export function extractEventModel(event) {
@@ -238,10 +345,27 @@ export async function setupTransportAdapter(ctx, opts = {}) {
   const log = telemetry.log;
 
   if (!cfg.enabled) {
-    return async () => {};
+    log({
+      step: 'transport-disabled',
+      enabled: false,
+      default_mode: cfg.defaultMode,
+      wasm_loaded: isWasmLoaded(),
+      proxy_active: cfg.proxyActive,
+    });
+    const noop = async () => { await telemetry.flush(); };
+    noop.diagnostics = () => ({
+      enabled: false,
+      activeCount: 0,
+      registeredSlots: 0,
+      hostReqIds: 0,
+      wasmHandles: getActiveWasmHandles(),
+      wasmLoaded: isWasmLoaded(),
+      telemetry: telemetry.stats(),
+    });
+    return noop;
   }
   if (cfg.profiles.length === 0) {
-    throw new Error('THINKTANK_TRANSPORT_MODEL or THINKTANK_TRANSPORT_PROFILES is required when THINKTANK_TRANSPORT_ENABLED=1');
+    throw new Error('THINKTANK_TRANSPORT_MODEL, THINKTANK_TRANSPORT_PROFILES, or policy.transport_adapter.profiles is required when THINKTANK_TRANSPORT_ENABLED=1');
   }
 
   const byHostReqId = new Map();
@@ -315,6 +439,18 @@ export async function setupTransportAdapter(ctx, opts = {}) {
       signals: sigList,
       state: 'REGISTERED',
       cleaned: false,
+      aborted: sigList.some(s => s.aborted === true),
+      isAborted() {
+        return this.aborted || this.signals.some(s => s.aborted === true);
+      },
+      registerDisposer(fn) {
+        if (typeof fn !== 'function') return;
+        if (this.cleaned) {
+          try { fn(); } catch {}
+          return;
+        }
+        detachFns.push(fn);
+      },
       transition(nextState) {
         if (this.cleaned) return false;
         this.state = nextState;
@@ -364,6 +500,7 @@ export async function setupTransportAdapter(ctx, opts = {}) {
       addSignalEntry(sig, reqCtx);
       if (typeof sig.addEventListener === 'function') {
         const onAbort = () => {
+          reqCtx.aborted = true;
           if (reqCtx.cleaned) return;
           const prevState = reqCtx.state;
           if (reqCtx.cleanup('CANCELLED')) {
@@ -375,11 +512,16 @@ export async function setupTransportAdapter(ctx, opts = {}) {
               prev_state: prevState,
               lifecycle_state: 'CANCELLED',
               active_requests: activeContexts.size,
+              wasm_handles_active: getActiveWasmHandles(),
             });
           }
         };
-        sig.addEventListener('abort', onAbort, {once: true});
-        detachFns.push(() => sig.removeEventListener('abort', onAbort));
+        if (sig.aborted) {
+          onAbort();
+        } else {
+          sig.addEventListener('abort', onAbort, {once: true});
+          detachFns.push(() => sig.removeEventListener('abort', onAbort));
+        }
       }
     }
     return reqCtx;
@@ -426,6 +568,7 @@ export async function setupTransportAdapter(ctx, opts = {}) {
     sweepStaleOrphans(now());
     const r = e.request;
     if (!r || r.method !== 'POST' || !r.body) return;
+    if (rewrittenRequests.has(r)) return;
     let pathname = '';
     try {
       pathname = new URL(r.url).pathname;
@@ -516,6 +659,7 @@ export async function setupTransportAdapter(ctx, opts = {}) {
       headers,
       body: JSON.stringify(rw.rewrittenBody),
     });
+    rewrittenRequests.add(rewrittenReq);
     e.request = rewrittenReq;
     b.cancel().catch(() => {});
 
@@ -533,6 +677,7 @@ export async function setupTransportAdapter(ctx, opts = {}) {
         dialect: rw.dialect,
         engine: profile.engine,
         streamingMode: profile.streamingMode,
+        sseEndContract: profile.sseEndContract,
         allowOmittedOuterClose: profile.allowOmittedOuterClose,
         token: rw.token,
         toolMap: rw.toolMap,
@@ -762,18 +907,34 @@ export async function setupTransportAdapter(ctx, opts = {}) {
 
   log({
     step: 'registered',
-    profiles: cfg.profiles.map(p => ({provider: p.provider, model: p.model, mode: p.mode, codec: p.codec})),
+    enabled: true,
+    default_mode: cfg.defaultMode,
+    engine: cfg.engine,
+    streaming_mode: cfg.streamingMode,
+    sse_end_contract: cfg.sseEndContract,
+    wasm_loaded: isWasmLoaded(),
+    proxy_active: cfg.proxyActive,
+    profiles: cfg.profiles.map(p => ({
+      provider: p.provider,
+      model: p.model,
+      mode: p.mode,
+      codec: p.codec,
+      dialect: p.dsmlDialect,
+      streamingMode: p.streamingMode,
+      engine: p.engine,
+    })),
     maxBufferBytes: cfg.maxBufferBytes,
     staleRequestTimeoutMs: cfg.staleRequestTimeoutMs,
     telemetry: telemetry.stats(),
-    isolatedBuild: true,
   });
 
   const getRuntimeDiagnostics = () => ({
+    enabled: true,
     activeCount: activeContexts.size,
     registeredSlots: registeredBySessionKind.size,
     hostReqIds: byHostReqId.size,
     wasmHandles: getActiveWasmHandles(),
+    wasmLoaded: isWasmLoaded(),
     telemetry: telemetry.stats(),
   });
 

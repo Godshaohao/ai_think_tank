@@ -8,6 +8,8 @@ import {normalizeModelProfiles,extractModelIdentity,resolveModelProfile,effectiv
 import {ledger,TaskGuardStateError} from './task-guard.mjs';
 import {appendRuntimeEvent,dispatchLedger} from './dispatch.mjs';
 import {createRecoveryExecutor} from './recovery-executor.mjs';
+import {loadAdapterConfig,setupTransportAdapter} from './transport/adapter.mjs';
+import {isWasmLoaded,getActiveWasmHandles} from './transport/codecs/dsml-transcoder.mjs';
 const base=JSON.parse(readFileSync(new URL('./policy.json',import.meta.url),'utf8'));
 const bytes=s=>Buffer.byteLength(s,'utf8');
 const MAX_SEEN_EVENTS=50000;
@@ -88,15 +90,39 @@ export async function setupRuntime(ctx,{
  verifiedHostVersion=process.env.THINKTANK_RUNTIME_HOST_VERSION,
  proxyActive=/^(?:1|true)$/i.test(String(process.env.THINKTANK_TOOL_STREAM_PROXY??'')),
  defaultModelProfile=process.env.THINKTANK_MODEL_PROFILE??null,
+ transportEnv=process.env,
+ transportOverrides={},
 }={}){
- if(mode==='disabled')return;
- if(!['observe','enforce'].includes(mode))throw Error('invalid runtime mode');
- const strict=Boolean(strictOrchestration);
  const isProxyActive=Boolean(proxyActive);
+ const transportCfg=loadAdapterConfig(transportEnv,{
+  policyDefaults:config.transport_adapter,
+  proxyActive:isProxyActive,
+  ...transportOverrides,
+ });
+ const transportEnabled=transportCfg.enabled;
+ if(mode==='disabled'&&!transportEnabled)return;
+ if(mode!=='disabled'&&!['observe','enforce'].includes(mode))throw Error('invalid runtime mode');
+ const strict=Boolean(strictOrchestration);
  const hostVersion=ctx.app?.version;
  const supported=hostVersion?.startsWith('2.5.')||
-  (hostVersion==='2.6.4'&&(mode==='observe'||verifiedHostVersion===hostVersion));
+  (hostVersion==='2.6.4'&&(mode==='observe'||mode==='disabled'||verifiedHostVersion===hostVersion));
  if(!supported)throw Error('unverified host version');
+ if(mode==='disabled'&&transportEnabled){
+  const tCleanup=await setupTransportAdapter(ctx,{
+   env:transportEnv,
+   policyDefaults:config.transport_adapter,
+   proxyActive:isProxyActive,
+   report,
+   now,
+   ...transportOverrides,
+  });
+  report({kind:'loaded',mode:'disabled',transportEnabled:true,transportEngine:transportCfg.engine,
+   transportStreamingMode:transportCfg.streamingMode,transportSseEndContract:transportCfg.sseEndContract,
+   transportProfiles:transportCfg.profiles.map(p=>({provider:p.provider,model:p.model,mode:p.mode,codec:p.codec,engine:p.engine,streamingMode:p.streamingMode})),
+   transportWasmLoaded:isWasmLoaded(),version:ctx.app.version,proxyActive:isProxyActive});
+  return tCleanup;
+ }
+ const textStreamActive=isProxyActive||transportEnabled;
  const overflowPolicy=config.output_overflow_policy??'truncate_without_evidence';
  if(!['truncate_without_evidence','passthrough'].includes(overflowPolicy))throw Error('invalid output overflow policy');
  if(!Number.isSafeInteger(quota)||quota<0)throw Error('invalid evidence quota');
@@ -106,7 +132,7 @@ export async function setupRuntime(ctx,{
  const gpCache=new Map();
  const getGpForProfile=(key,prof)=>{
   if(key==='default'||!prof?.generation_override)return gp;
-  if(!gpCache.has(key))gpCache.set(key,effectiveGenerationPolicy(config.generation,prof,{proxyActive:isProxyActive}));
+  if(!gpCache.has(key))gpCache.set(key,effectiveGenerationPolicy(config.generation,prof,{proxyActive:textStreamActive}));
   return gpCache.get(key);
  };
  if(!['disabled','observe','enforce'].includes(taskMode))throw Error('invalid task guard mode');
@@ -145,8 +171,10 @@ export async function setupRuntime(ctx,{
  const hook=async(domain,name,fn)=>{const r=await domain.hook(name,fn);registrations.push(r);};
  const recoveryWork=new Set(),recoveryQueues=new Map();
  let startupReconcile=Promise.resolve();
+ let transportCleanup=null;
  const cleanup=async()=>{
   abort.abort();
+  if(transportCleanup){const fn=transportCleanup;transportCleanup=null;try{await fn();}catch{}}
   for(const r of registrations.reverse())await r.dispose();
   await Promise.allSettled([...recoveryWork]);
  };
@@ -385,7 +413,7 @@ export async function setupRuntime(ctx,{
   const started=sid?requestStartedAt.get(sid):null;
   const elapsedMs=Number.isFinite(started)?Math.max(0,now()-started):null;
   const {key:profKey,profile:activeProf}=activeProfileFor(sid);
-  const r=decide(e,rp,{random,now,actualAttempts:observed||null,modelProfile:activeProf,elapsedMs,proxyActive:isProxyActive});
+  const r=decide(e,rp,{random,now,actualAttempts:observed||null,modelProfile:activeProf,elapsedMs,proxyActive:textStreamActive});
   emit({
    kind:'retry',
    session:sid??'unknown',
@@ -496,11 +524,29 @@ export async function setupRuntime(ctx,{
   }catch{if(!abort.signal.aborted)emit({kind:'event_stream_failed'});}
   finally{streamHealthy=false;}
  })();
+ if(transportEnabled){
+  transportCleanup=await setupTransportAdapter(ctx,{
+   env:transportEnv,
+   policyDefaults:config.transport_adapter,
+   proxyActive:isProxyActive,
+   report,
+   now,
+   ...transportOverrides,
+  });
+ }
  startupReconcile=enqueueRecovery('reconcile',{});
  emit({kind:'loaded',mode,taskMode:strict?taskMode:'disabled',strictOrchestration:strict,
   unboundPolicy:tasks?.policy.unbound_policy??'disabled',
   maxRetries:rp.max_retries,version:ctx.app.version,recoveryExecutor:recovery?.available===true,
-  modelProfiles:Object.keys(mp).length,proxyActive:isProxyActive});
+  modelProfiles:Object.keys(mp).length,proxyActive:isProxyActive,
+  transportEnabled,
+  transportEngine:transportEnabled?transportCfg.engine:'disabled',
+  transportStreamingMode:transportEnabled?transportCfg.streamingMode:'native',
+  transportSseEndContract:transportEnabled?transportCfg.sseEndContract:null,
+  transportProfiles:transportEnabled?transportCfg.profiles.map(p=>({provider:p.provider,model:p.model,mode:p.mode,codec:p.codec,engine:p.engine,streamingMode:p.streamingMode})):[],
+  transportWasmLoaded:isWasmLoaded(),
+  transportWasmHandles:getActiveWasmHandles()});
+ cleanup.transportDiagnostics=()=>transportCleanup?.diagnostics?.()??{enabled:false,activeCount:0,registeredSlots:0,hostReqIds:0,wasmHandles:getActiveWasmHandles(),wasmLoaded:isWasmLoaded()};
  return cleanup;
  }catch(e){await cleanup();throw e;}
 }

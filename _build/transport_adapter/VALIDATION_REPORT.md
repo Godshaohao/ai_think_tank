@@ -1,10 +1,29 @@
-# Transport Adapter P2.4（Rust WASM 增量解析 + 延迟 JSON 闭合）验收报告
+# Transport Adapter P2.5（可靠性收敛、三级开关与生产灰度集成）验收报告
 
-> **审查基线**：`10b61776a90ba139ba259ee63d5aed5ab68bcd11`（P2.3A）
+> **审查基线**：`c8e3297`（P2.4）
 > **严格 5 态分类**：`OFFLINE_PASS` / `MOCK_HOST_PASS` / `REAL_MODEL_HOST_PASS` / `FAIL` / `NOT_TESTED`。
-> 全部内网真实模型关键项达到 `REAL_MODEL_HOST_PASS` 且 `FAIL = 0` 前，继续保持 `_build/transport_adapter/` 隔离部署，**禁止合并至生产 `.opencode/plugins/thinktank-runtime/`**，不删除 `tools/tool_stream_proxy/`，不宣称 60 秒超时问题已经解决。
+> 生产已按**默认关闭（`THINKTANK_TRANSPORT_ENABLED=0`）**合入 `.opencode/plugins/thinktank-runtime/transport/`（单一生产插件入口，13 Agent / 37 Skill）；保留 `tools/tool_stream_proxy/` 应急备用；禁止将 Mock 测试与旧版 P2.4 实测直接等同于 P2.5 生产全量验收。
 
-## 1. 上一版内网实测 `unclosed_dsml_calls` 问题根因与处置
+## 1. P2.5 P0 缺陷先复现后修复证据
+
+| 缺陷编号 | 修复前复现（基线 `c8e3297`） | 修复实现（P2.5） | 修复后验证 |
+|---|---|---|---|
+| **P0-1：异常结束误放行** | `stop` 无 `[DONE]`、`[DONE]` 缺 `finish_reason`、未知 `finish_reason: "error"` 三场景均误报 `TOOL_CALL_VALIDATED` 且释放 `hasCloseBrace: true` | `response.mjs` 新增 `classifyUpstreamEnding()`，默认 `sse_end_contract: "stop_and_done"`（可选 `done_only`），严格要求干净 `stop` + `[DONE]` 才释放延迟闭合 `}` | `OFFLINE_PASS`（5 类异常结束全部零 `}`）+ `MOCK_HOST_PASS`（OpenCode 2.6.4 `stop` 缺 `[DONE]` 保护 `keep.txt` 不被覆写） |
+| **P0-2：WASM 句柄泄漏** | 请求中途 `abort` + 清理后残留 `wasmHandles = 1` | `adapter.mjs` 新增 `reqCtx.registerDisposer()` + `AbortSignal` 监听；`response.mjs` 将幂等 `transcoder.dispose()` 纳入统一清理 | `OFFLINE_PASS`（50 路正常/中止/503/取消混合压测后 `activeCount=0, registeredSlots=0, hostReqIds=0, wasmHandles=0`） |
+| **P0-3：指标命名纠偏** | `sdk_accumulated_arg_bytes` 易被误解为直接读取宿主 SDK 内存 | 更名为 `emitted_arg_json_bytes`，新增 `wasm_handles_active`，保留 `parser_peak_buffered_bytes` 与 `rss_mb` | `OFFLINE_PASS`（`tests/test-transport-integration.mjs` + `tests/test-perf.mjs`） |
+
+## 2. P2.5 验收矩阵（严格 5 态）
+
+| 分组 | 验收项 | 状态 | 证据与适用范围 |
+|---|---|---|---|
+| **三级开关与零污染关闭** | 默认 `ENABLED=0`（零 WASM 加载 `isWasmLoaded()===false`、零 Hook 注册、零 Prompt 注入）；`ENGINE=js` 零 WASM 加载；`ENABLED=1` 与 `THINKTANK_TOOL_STREAM_PROXY=1` 冲突 fail-fast（`TRANSPORT_PROXY_CONFLICT`）；非法配置拒绝启动；启动日志零 API Key | `OFFLINE_PASS` + `MOCK_HOST_PASS` | `tests/test-transport-integration.mjs`（含独立子进程验证）+ `tests/test_opencode_production_transport.py::test_1` |
+| **单一生产插件集成** | `.opencode/plugins/thinktank-runtime/transport/`（13 Agent / 37 Skill / 1 插件入口），`codecs/registry.mjs` 通过 `validate_package.py`，Runtime Guard 拦截受保护路径/超大 Shell 不被绕过，`goal_loop_v2 verify` 独立验收通过 | `OFFLINE_PASS` + `MOCK_HOST_PASS` | `tools/run_all_tests.py` **31/31 PASS**；`tests/test_opencode_production_transport.py` **3/3 PASS**；`test_opencode_264_host.py` **9/9 PASS** |
+| **内网真机已覆能力（P2.4 隔离实测）** | 353.7s 真实长参数生成（2,039 SSE 事件）、20/20 连续工具调用、Read/Write/Edit/Shell、3/3 15KB Write、50KB 分块 Write、双 Session 并发、Subagent、Compaction、非目标模型透传 | `REAL_MODEL_HOST_PASS` | 用户于内网 OpenCode 2.5.0 + `dsv4.1-flash-1017-nx14` 实机验证记录（基于 P2.4 隔离版） |
+| **内网 P2.5 生产灰度待验项** | 单一 `thinktank-runtime` 启停/JS 回退实机切换；Runtime Guard 共存；同轮多工具中途断流与真实网络异常后 `activeCount/wasmHandles` 归零；真实业务 Chief → Builder → Verifier + Goal V2 全链路；单次 50KB 长 Write | `NOT_TESTED` | 待打包迁入内网 OpenCode 2.5.0 后执行灰度清单 |
+
+## 3. 历史 P2.4 基线与性能记录（归档参照）
+
+### 3.1 P2.4 `unclosed_dsml_calls` 分治策略（P2.5 完整保留）
 
 上一版内网真机 15 KB `write` 复测出现 2/3 失败（`upstream_stream_ok: True`, `finish_reason: stop`, `unclosed_dsml_calls`），经核查 `codecs/dsml.mjs` 原代码确认该报错实际混叠了三种不同场景，P2.4 做了精确分治：
 

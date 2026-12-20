@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import {performance} from 'node:perf_hooks';
 import {setupTransportAdapter} from '../adapter.mjs';
-import {createProtocolCodec} from '../codecs/index.mjs';
+import {createProtocolCodec} from '../codecs/registry.mjs';
 
 function makeMockCtx() {
   const hooks = new Map();

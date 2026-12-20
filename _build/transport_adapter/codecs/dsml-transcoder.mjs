@@ -50,6 +50,10 @@ function getWasmExports() {
   }
 }
 
+export function isWasmLoaded() {
+  return cachedWasmExports !== null;
+}
+
 export function getActiveWasmHandles() {
   if (!cachedWasmExports) return 0;
   return cachedWasmExports.tx_active_handles();
@@ -714,7 +718,7 @@ export function createDsmlTranscoder({
     get peakBufferedBytes() {
       return low.peakBufferedBytes;
     },
-    get sdkAccumulatedArgBytes() {
+    get emittedArgJsonBytes() {
       return totalEmittedArgBytes;
     },
     get callCount() {

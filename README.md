@@ -29,6 +29,11 @@
 - **设计文档**：PRD、专家矩阵、测试计划、运行兼容与安全、安装说明。
 - **知识专家 v3 扩展**：新增口述采集、语义 Change Set 审查、独立行为验收及离线审查工具；集成说明与演示材料见 `docs/knowledge-expert-v3/`、`examples/knowledge_expert_v3/`。
 - **唯一 Goal V2 控制器**：`PYTHONPATH=tools python3 -B -m goal_loop_v2` 统一提供 `verify`（单次外部独立验收，不依赖模型/Adapter）、`run`、`status`、`resume`；旧版 V1 `tools/goal_loop.py` 已彻底退役，详见 `docs/GOAL_LOOP_V2.md`。
+- **生产 Runtime V2 内置 Transport Adapter（默认关闭，灰度显式启用）**：收敛于单一生产插件入口 `.opencode/plugins/thinktank-runtime/transport/`（不新增独立插件，不删备用 `tools/tool_stream_proxy/`）。默认 `THINKTANK_TRANSPORT_ENABLED=0`（零 WASM 加载、零 HTTP Hook 注册、零 Prompt 注入）；针对内网 `dsv4.1-flash-1017-nx14` 灰度启用及回退（`tcsh`/`csh` 重启 OpenCode 生效，且禁止与 `THINKTANK_TOOL_STREAM_PROXY=1` 同时开启）：
+  - 启用（Rust WASM 增量模式）：`setenv THINKTANK_TRANSPORT_ENABLED 1`
+  - 一键关闭（恢复原生链路）：`setenv THINKTANK_TRANSPORT_ENABLED 0`
+  - 回退纯 JS 引擎（不加载 WASM）：`setenv THINKTANK_TRANSPORT_ENGINE js`
+  - 回退完整缓冲模式：`setenv THINKTANK_TRANSPORT_STREAMING_MODE buffered`
 
 - **项目理解**：`information-architecture` 维护术语身份、历史和来源，`context-management` 支持冷启动走读与检查点恢复。`tools/codebase_index.py` 提供 Python 源码位置及静态引用供架构审查。
 
