@@ -1,28 +1,56 @@
-// Dynamic Tool Schema extraction and structural pre-validation.
+// Dynamic Tool Schema extraction and PARTIAL structural pre-validation (P2.3).
 //
-// Scope boundary: performs structural pre-validation (required, types, nested objects/arrays,
-// key-order-independent enum/const, allOf/anyOf/oneOf/not, pattern, numeric/length bounds,
-// uniqueItems, boolean schemas) while passing `$ref`/`$defs` through so final execution-time
-// validation stays aligned with OpenCode's native tool executor (no conflicting dual standard).
+// Explicit Scope Boundary:
+// This module performs structural pre-validation (tool allowlist, required keys, primitive/nested
+// types, key-order-independent enum/const, allOf/anyOf/oneOf/not, pattern, numeric/length bounds,
+// uniqueItems, and Boolean schemas). Complex JSON Schema features ($ref, $defs, patternProperties,
+// dependentRequired, if/then/else) are intentionally deferred to OpenCode's native tool executor
+// so we never create a conflicting dual validation standard.
 import {createHash, randomBytes} from 'node:crypto';
 
-export function extractToolSchemas(tools) {
+export function extractToolSchemasStrict(tools) {
   const map = new Map();
-  if (!Array.isArray(tools)) return map;
-  for (const t of tools) {
-    if (!t || typeof t !== 'object') continue;
+  if (!Array.isArray(tools)) return {ok: true, map, reason: null};
+  for (let i = 0; i < tools.length; i++) {
+    const t = tools[i];
+    if (!t || typeof t !== 'object') {
+      return {ok: false, map, reason: `invalid_tool_entry_at_${i}`};
+    }
+    if (t.type !== undefined && t.type !== 'function') {
+      return {ok: false, map, reason: `unsupported_tool_type:${String(t.type)}`};
+    }
     const fn = t.type === 'function' ? t.function : t;
-    if (!fn || typeof fn !== 'object' || typeof fn.name !== 'string' || !fn.name.trim()) continue;
-    const params = fn.parameters && typeof fn.parameters === 'object'
-      ? fn.parameters
-      : {type: 'object', properties: {}};
-    map.set(fn.name, {
-      name: fn.name,
+    if (!fn || typeof fn !== 'object' || typeof fn.name !== 'string' || !fn.name.trim()) {
+      return {ok: false, map, reason: `missing_tool_name_at_${i}`};
+    }
+    const name = fn.name.trim();
+    if (map.has(name)) {
+      return {ok: false, map, reason: `duplicate_tool_name:${name}`};
+    }
+    // Preserve Boolean schemas (`parameters: false` or `parameters: true`) faithfully!
+    let params;
+    if (typeof fn.parameters === 'boolean') {
+      params = fn.parameters;
+    } else if (fn.parameters && typeof fn.parameters === 'object' && !Array.isArray(fn.parameters)) {
+      params = fn.parameters;
+    } else if (fn.parameters === undefined || fn.parameters === null) {
+      params = {type: 'object', properties: {}};
+    } else {
+      return {ok: false, map, reason: `invalid_tool_parameters_schema:${name}`};
+    }
+    map.set(name, {
+      name,
       description: typeof fn.description === 'string' ? fn.description : '',
       parameters: params,
     });
   }
-  return map;
+  return {ok: true, map, reason: null};
+}
+
+export function extractToolSchemas(tools) {
+  const res = extractToolSchemasStrict(tools);
+  if (!res.ok) throw new Error(res.reason);
+  return res.map;
 }
 
 export function canonicalStringify(val) {
@@ -49,7 +77,7 @@ export function validateValueAgainstSchema(val, schema, path = '$') {
   if (schema === true || schema === null || schema === undefined) return {ok: true, reason: null};
   if (schema === false) return {ok: false, reason: `boolean_schema_false:${path}`};
   if (typeof schema !== 'object') return {ok: true, reason: null};
-  // Defer $ref resolution to OpenCode's native tool executor rather than false-rejecting valid schemas.
+  // Defer complex JSON Schema keywords to OpenCode's native executor.
   if (typeof schema.$ref === 'string') return {ok: true, reason: null};
 
   if (Object.hasOwn(schema, 'const')) {
@@ -104,7 +132,7 @@ export function validateValueAgainstSchema(val, schema, path = '$') {
           return {ok: false, reason: `pattern_mismatch:${path}`};
         }
       } catch {
-        // Ignore invalid regex in third-party schema; let native executor decide.
+        // Defer invalid regex to native executor.
       }
     }
   }
@@ -139,7 +167,7 @@ export function validateValueAgainstSchema(val, schema, path = '$') {
         seen.add(key);
       }
     }
-    if (schema.items && typeof schema.items === 'object' && !Array.isArray(schema.items)) {
+    if (schema.items !== undefined && !Array.isArray(schema.items)) {
       for (let i = 0; i < val.length; i++) {
         const res = validateValueAgainstSchema(val[i], schema.items, `${path}[${i}]`);
         if (!res.ok) return res;
@@ -155,11 +183,12 @@ export function validateValueAgainstSchema(val, schema, path = '$') {
       }
     }
     const props = schema.properties && typeof schema.properties === 'object' ? schema.properties : {};
+    const hasComplexObjectRule = Boolean(schema.patternProperties || schema.dependentRequired || schema.if);
     for (const [k, v] of Object.entries(val)) {
       if (Object.hasOwn(props, k)) {
         const res = validateValueAgainstSchema(v, props[k], `${path}.${k}`);
         if (!res.ok) return res;
-      } else if (schema.additionalProperties === false) {
+      } else if (!hasComplexObjectRule && schema.additionalProperties === false) {
         return {ok: false, reason: `additional_property_forbidden:${path}.${k}`};
       } else if (schema.additionalProperties && typeof schema.additionalProperties === 'object') {
         const res = validateValueAgainstSchema(v, schema.additionalProperties, `${path}.${k}`);
@@ -182,7 +211,7 @@ export function validateToolCall(name, args, toolMap) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) {
     return {ok: false, reason: 'arguments_not_object'};
   }
-  return validateValueAgainstSchema(args, schema.parameters ?? {type: 'object'}, name);
+  return validateValueAgainstSchema(args, schema.parameters, name);
 }
 
 export function buildValidatedCall(name, args, toolMap) {

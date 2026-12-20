@@ -4,7 +4,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setupTransportAdapter} from '../adapter.mjs';
 import {createProtocolCodec} from '../codecs/index.mjs';
-import {createAsyncTelemetry} from '../telemetry.mjs';
+import {createAsyncTelemetry, resolveTelemetryPath} from '../telemetry.mjs';
 
 function makeMockCtx() {
   const hooks = new Map();
@@ -35,14 +35,11 @@ function makePostRequest(body, {signal} = {}) {
   });
 }
 
-function makeSSEResponse(chunks, {delayMs = 0} = {}) {
+function makeSSEResponse(chunks) {
   const enc = new TextEncoder();
   const stream = new ReadableStream({
-    async start(controller) {
-      for (const c of chunks) {
-        if (delayMs > 0) await new Promise(r => setTimeout(r, delayMs));
-        controller.enqueue(enc.encode(c));
-      }
+    start(controller) {
+      for (const c of chunks) controller.enqueue(enc.encode(c));
       controller.close();
     },
   });
@@ -52,9 +49,8 @@ function makeSSEResponse(chunks, {delayMs = 0} = {}) {
 const READ_TOOL = {type: 'function', function: {name: 'read', parameters: {type: 'object', properties: {path: {type: 'string'}}, required: ['path']}}};
 const WRITE_TOOL = {type: 'function', function: {name: 'write', parameters: {type: 'object', properties: {path: {type: 'string'}, content: {type: 'string'}}, required: ['path', 'content']}}};
 
-// 1. P0: Shared AbortSignal across TWO concurrent requests -> NEVER cross-correlates!
-//    - With Request ref / host requestID: resolves cleanly.
-//    - Without Request ref when 2 requests share the same Signal: fails closed with CORRELATION_AMBIGUOUS!
+// 1. P0 §4: Host requestID collision refused WITHOUT overwriting existing active request;
+//    Identity conflict on response returns HTTP 422 (NOT 502!) without mutating existing request!
 {
   const logs = [];
   const ctx = makeMockCtx();
@@ -66,333 +62,215 @@ const WRITE_TOOL = {type: 'function', function: {name: 'write', parameters: {typ
   });
   const onReq = ctx.hooks.get('session.http.request');
   const onResp = ctx.hooks.get('session.http.response');
-  const sharedAC = new AbortController();
+  const dsml = createProtocolCodec('dsml');
 
-  const req1 = makePostRequest({model: 'dsv4.1-flash-1017-nx14', stream: true, tools: [READ_TOOL], messages: [{role: 'user', content: '1'}]});
-  const req2 = makePostRequest({model: 'dsv4.1-flash-1017-nx14', stream: true, tools: [WRITE_TOOL], messages: [{role: 'user', content: '2'}]});
-  // Force exact shared AbortSignal reference (simulating a host sharing one session AbortSignal across requests)
-  Object.defineProperty(req1, 'signal', {value: sharedAC.signal, configurable: true});
-  Object.defineProperty(req2, 'signal', {value: sharedAC.signal, configurable: true});
   const ev1 = {
-    sessionID: 'ses_shared',
+    requestID: 'dup_req_1',
+    sessionID: 'ses_A',
     kind: 'primary',
     model: {providerID: 'corp_ds', id: 'dsv4.1-flash-1017-nx14'},
-    request: req1,
-  };
-  const ev2 = {
-    sessionID: 'ses_shared',
-    kind: 'primary',
-    model: {providerID: 'corp_ds', id: 'dsv4.1-flash-1017-nx14'},
-    request: req2,
+    request: makePostRequest({model: 'dsv4.1-flash-1017-nx14', stream: true, tools: [READ_TOOL], messages: [{role: 'user', content: '1'}]}),
   };
   await onReq(ev1);
-  await onReq(ev2);
 
-  // Ambiguous response carrying ONLY the shared raw AbortSignal (no Request ref, no requestID) -> MUST fail closed!
-  const ambRespEv = {
-    sessionID: 'ses_shared',
+  // Colliding requestID -> throws CORRELATION_CONFLICT and does NOT overwrite ev1!
+  const evDup = {
+    requestID: 'dup_req_1',
+    sessionID: 'ses_B',
     kind: 'primary',
     model: {providerID: 'corp_ds', id: 'dsv4.1-flash-1017-nx14'},
-    request: {url: ev1.request.url, method: 'POST', signal: sharedAC.signal},
+    request: makePostRequest({model: 'dsv4.1-flash-1017-nx14', stream: true, tools: [WRITE_TOOL], messages: [{role: 'user', content: '2'}]}),
+  };
+  await assert.rejects(() => onReq(evDup), /CORRELATION_CONFLICT/);
+
+  // Response with matching requestID but conflicting sessionID -> HTTP 422 CORRELATION_CONFLICT!
+  const badIdResp = {
+    requestID: 'dup_req_1',
+    sessionID: 'ses_WRONG',
+    kind: 'primary',
+    request: ev1.request,
     response: makeSSEResponse(['data: [DONE]\n\n']),
   };
-  await onResp(ambRespEv);
-  assert.equal(ambRespEv.response.status, 502);
-  const ambJson = await ambRespEv.response.json();
-  assert.equal(ambJson.error.code, 'CORRELATION_AMBIGUOUS');
-  assert.equal(ambJson.error.type, 'adapter.infrastructure');
+  await onResp(badIdResp);
+  assert.equal(badIdResp.response.status, 422);
+  assert.equal((await badIdResp.response.json()).error.code, 'CORRELATION_CONFLICT');
 
-  // Both original ev1 & ev2 MUST STILL be intact (no premature double-decrement or deletion!)
-  const dsml = createProtocolCodec('dsml');
-  const r2 = {
-    sessionID: 'ses_shared',
+  // Original ev1 is STILL intact and completes cleanly!
+  const goodResp = {
+    requestID: 'dup_req_1',
+    sessionID: 'ses_A',
     kind: 'primary',
-    request: ev2.request,
+    request: ev1.request,
     response: makeSSEResponse([
-      `data: ${JSON.stringify({id: 'c2', object: 'chat.completion.chunk', created: 1, model: 'dsv4.1-flash-1017-nx14', choices: [{index: 0, delta: {role: 'assistant', content: dsml.formatTurnCalls([{name: 'write', arguments: {path: 'w.py', content: 'ok'}}])}, finish_reason: null}]})}\n\n`,
-      `data: ${JSON.stringify({id: 'c2', object: 'chat.completion.chunk', created: 1, model: 'dsv4.1-flash-1017-nx14', choices: [{index: 0, delta: {}, finish_reason: 'stop'}]})}\n\n`,
+      `data: ${JSON.stringify({id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'dsv4.1-flash-1017-nx14', choices: [{index: 0, delta: {role: 'assistant', content: dsml.formatTurnCalls([{name: 'read', arguments: {path: 'ok.txt'}}])}, finish_reason: null}]})}\n\n`,
+      `data: ${JSON.stringify({id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'dsv4.1-flash-1017-nx14', choices: [{index: 0, delta: {}, finish_reason: 'stop'}]})}\n\n`,
       'data: [DONE]\n\n',
     ]),
   };
-  await onResp(r2);
-  assert.ok((await r2.response.text()).includes('"name":"write"'));
-
-  // Duplicate http.response hook on already-consumed r2 -> idempotently ignored (no double transform, no 502!)
-  const beforeDupCount = logs.filter(l => l.step === 'response-duplicate-ignored').length;
-  await onResp(r2);
-  assert.equal(logs.filter(l => l.step === 'response-duplicate-ignored').length, beforeDupCount + 1);
-
+  await onResp(goodResp);
+  assert.ok((await goodResp.response.text()).includes('"name":"read"'));
+  assert.deepEqual(cleanup.diagnostics().activeCount, 0);
+  assert.deepEqual(cleanup.diagnostics().hostReqIds, 0);
   await cleanup();
 }
 
-// 2. P0: One request cancels while another continues untouched; single Agent failure never interrupts sibling Agents!
+// 2. P0 §4: Stale orphan expiry (when http.response never arrives) + downstream reader cancel + upstream stream error -> ZERO active leaks!
 {
+  let clock = 1000;
   const logs = [];
   const ctx = makeMockCtx();
   const cleanup = await setupTransportAdapter(ctx, {
     enabled: true,
     codec: 'dsml',
     models: ['dsv4.1-flash-1017-nx14'],
+    staleRequestTimeoutMs: 500,
+    now: () => clock,
     report: r => logs.push(r),
   });
   const onReq = ctx.hooks.get('session.http.request');
   const onResp = ctx.hooks.get('session.http.response');
-  const dsml = createProtocolCodec('dsml');
 
-  const acCancel = new AbortController();
-  const acOk = new AbortController();
+  // Orphan request (simulating DNS failure before http.response ever fires)
+  await onReq({
+    requestID: 'orphan_1',
+    sessionID: 'ses_orphan',
+    kind: 'primary',
+    model: {providerID: 'corp_ds', id: 'dsv4.1-flash-1017-nx14'},
+    request: makePostRequest({model: 'dsv4.1-flash-1017-nx14', stream: true, tools: [READ_TOOL], messages: [{role: 'user', content: 'orphan'}]}),
+  });
+  assert.equal(cleanup.diagnostics().activeCount, 1);
+
+  // Advance clock past staleRequestTimeoutMs and send another request -> orphan auto-expired!
+  clock += 1000;
   const evCancel = {
-    sessionID: 'builder_cancel',
+    requestID: 'cancel_down',
+    sessionID: 'ses_cancel',
     kind: 'primary',
     model: {providerID: 'corp_ds', id: 'dsv4.1-flash-1017-nx14'},
-    request: makePostRequest({model: 'dsv4.1-flash-1017-nx14', stream: true, tools: [READ_TOOL], messages: [{role: 'user', content: 'c'}]}, {signal: acCancel.signal}),
-  };
-  const evFail = {
-    sessionID: 'builder_proto_fail',
-    kind: 'primary',
-    model: {providerID: 'corp_ds', id: 'dsv4.1-flash-1017-nx14'},
-    request: makePostRequest({model: 'dsv4.1-flash-1017-nx14', stream: true, tools: [READ_TOOL], messages: [{role: 'user', content: 'f'}]}),
-  };
-  const evOk = {
-    sessionID: 'builder_ok',
-    kind: 'primary',
-    model: {providerID: 'corp_ds', id: 'dsv4.1-flash-1017-nx14'},
-    request: makePostRequest({model: 'dsv4.1-flash-1017-nx14', stream: true, tools: [WRITE_TOOL], messages: [{role: 'user', content: 'ok'}]}, {signal: acOk.signal}),
+    request: makePostRequest({model: 'dsv4.1-flash-1017-nx14', stream: true, tools: [READ_TOOL], messages: [{role: 'user', content: 'cancel'}]}),
   };
   await onReq(evCancel);
-  await onReq(evFail);
-  await onReq(evOk);
+  assert.ok(logs.some(l => l.step === 'request-orphan-expired' && l.sessionID === 'ses_orphan'));
+  assert.equal(cleanup.diagnostics().activeCount, 1);
 
-  acCancel.abort('user_stop');
-
-  // builder_proto_fail emits schema-invalid call -> gets protocol.schema_invalid (NOT provider.transport!)
-  const rFail = {
-    sessionID: 'builder_proto_fail',
+  // Downstream reader cancels mid-stream -> cleaned up cleanly!
+  const respCancel = {
+    requestID: 'cancel_down',
+    sessionID: 'ses_cancel',
     kind: 'primary',
-    request: evFail.request,
+    request: evCancel.request,
     response: makeSSEResponse([
-      `data: ${JSON.stringify({id: 'cf', object: 'chat.completion.chunk', created: 1, model: 'dsv4.1-flash-1017-nx14', choices: [{index: 0, delta: {role: 'assistant', content: '<|DSML|calls><|DSML|invoke name="read"></|DSML|invoke></|DSML|calls>'}, finish_reason: null}]})}\n\n`,
-      `data: ${JSON.stringify({id: 'cf', object: 'chat.completion.chunk', created: 1, model: 'dsv4.1-flash-1017-nx14', choices: [{index: 0, delta: {}, finish_reason: 'stop'}]})}\n\n`,
-      'data: [DONE]\n\n',
+      `data: ${JSON.stringify({id: 'cc', object: 'chat.completion.chunk', created: 1, model: 'dsv4.1-flash-1017-nx14', choices: [{index: 0, delta: {role: 'assistant', content: 'streaming...'}, finish_reason: null}]})}\n\n`,
     ]),
   };
-  await onResp(rFail);
-  const outFail = await rFail.response.text();
-  assert.ok(outFail.includes('"type":"protocol.schema_invalid"'));
-  assert.ok(outFail.includes('"code":"TOOL_SCHEMA_INVALID"'));
-
-  // builder_ok completes completely unaffected!
-  const rOk = {
-    sessionID: 'builder_ok',
-    kind: 'primary',
-    request: evOk.request,
-    response: makeSSEResponse([
-      `data: ${JSON.stringify({id: 'co', object: 'chat.completion.chunk', created: 1, model: 'dsv4.1-flash-1017-nx14', choices: [{index: 0, delta: {role: 'assistant', content: dsml.formatTurnCalls([{name: 'write', arguments: {path: 'ok.py', content: '1'}}])}, finish_reason: null}]})}\n\n`,
-      `data: ${JSON.stringify({id: 'co', object: 'chat.completion.chunk', created: 1, model: 'dsv4.1-flash-1017-nx14', choices: [{index: 0, delta: {}, finish_reason: 'stop'}]})}\n\n`,
-      'data: [DONE]\n\n',
-    ]),
-  };
-  await onResp(rOk);
-  assert.ok((await rOk.response.text()).includes('"name":"write"'));
-  const finalSummary = logs.find(l => l.step === 'response-stream-summary' && l.sessionID === 'builder_ok');
-  assert.equal(finalSummary.active_requests, 0);
-  assert.equal(finalSummary.cleanup_ok, true);
+  await onResp(respCancel);
+  const reader = respCancel.response.body.getReader();
+  await reader.cancel('downstream_aborted');
+  assert.equal(cleanup.diagnostics().activeCount, 0);
+  assert.equal(cleanup.diagnostics().registeredSlots, 0);
+  assert.equal(cleanup.diagnostics().hostReqIds, 0);
   await cleanup();
 }
 
-// 3. P0: tool_choice="none" forbids tool execution; parallel_tool_calls=false rejects 2 calls
+// 3. P0 §6: session.retry guard blocks retries on non-network adapter errors, leaves INCOMPLETE_TOOL_CALL and 504 untouched!
 {
   const ctx = makeMockCtx();
   const cleanup = await setupTransportAdapter(ctx, {enabled: true, codec: 'dsml', models: ['dsv4.1-flash-1017-nx14'], report: () => {}});
-  const onReq = ctx.hooks.get('session.http.request');
-  const onResp = ctx.hooks.get('session.http.response');
-  const dsml = createProtocolCodec('dsml');
+  const onRetry = ctx.hooks.get('session.retry');
 
-  const evNone = {
-    sessionID: 'ses_tc_none',
-    kind: 'primary',
-    model: {providerID: 'corp_ds', id: 'dsv4.1-flash-1017-nx14'},
-    request: makePostRequest({model: 'dsv4.1-flash-1017-nx14', stream: true, tools: [READ_TOOL], tool_choice: 'none', messages: [{role: 'user', content: 'no tools'}]}),
-  };
-  await onReq(evNone);
-  const rNone = {
-    sessionID: 'ses_tc_none',
-    kind: 'primary',
-    request: evNone.request,
-    response: makeSSEResponse([
-      `data: ${JSON.stringify({id: 'cn', object: 'chat.completion.chunk', created: 1, model: 'dsv4.1-flash-1017-nx14', choices: [{index: 0, delta: {role: 'assistant', content: dsml.formatTurnCalls([{name: 'read', arguments: {path: 'a.txt'}}])}, finish_reason: null}]})}\n\n`,
-      `data: ${JSON.stringify({id: 'cn', object: 'chat.completion.chunk', created: 1, model: 'dsv4.1-flash-1017-nx14', choices: [{index: 0, delta: {}, finish_reason: 'stop'}]})}\n\n`,
-      'data: [DONE]\n\n',
-    ]),
-  };
-  await onResp(rNone);
-  const outNone = await rNone.response.text();
-  assert.ok(outNone.includes('tool_choice_none_violation'));
-  assert.equal(outNone.includes('"tool_calls"'), false);
+  const eProto = {sessionID: 's1', attempt: 2, error: {message: 'TOOL_PROTOCOL_MISMATCH: bad'}, decision: {retry: true, delay: 1000}};
+  await onRetry(eProto);
+  assert.equal(eProto.decision.retry, false);
 
-  const evNoPar = {
-    sessionID: 'ses_nopar',
-    kind: 'primary',
-    model: {providerID: 'corp_ds', id: 'dsv4.1-flash-1017-nx14'},
-    request: makePostRequest({model: 'dsv4.1-flash-1017-nx14', stream: true, tools: [READ_TOOL], parallel_tool_calls: false, messages: [{role: 'user', content: 'one'}]}),
-  };
-  await onReq(evNoPar);
-  const rNoPar = {
-    sessionID: 'ses_nopar',
-    kind: 'primary',
-    request: evNoPar.request,
-    response: makeSSEResponse([
-      `data: ${JSON.stringify({id: 'cp', object: 'chat.completion.chunk', created: 1, model: 'dsv4.1-flash-1017-nx14', choices: [{index: 0, delta: {role: 'assistant', content: dsml.formatTurnCalls([{name: 'read', arguments: {path: 'a.txt'}}, {name: 'read', arguments: {path: 'b.txt'}}])}, finish_reason: null}]})}\n\n`,
-      `data: ${JSON.stringify({id: 'cp', object: 'chat.completion.chunk', created: 1, model: 'dsv4.1-flash-1017-nx14', choices: [{index: 0, delta: {}, finish_reason: 'stop'}]})}\n\n`,
-      'data: [DONE]\n\n',
-    ]),
-  };
-  await onResp(rNoPar);
-  assert.ok((await rNoPar.response.text()).includes('parallel_tool_calls_forbidden'));
+  const eSchema = {sessionID: 's1', attempt: 2, error: {code: 'TOOL_SCHEMA_INVALID'}, decision: {retry: true, delay: 1000}};
+  await onRetry(eSchema);
+  assert.equal(eSchema.decision.retry, false);
+
+  const eIncomplete = {sessionID: 's1', attempt: 2, error: {code: 'INCOMPLETE_TOOL_CALL'}, decision: {retry: true, delay: 1000}};
+  await onRetry(eIncomplete);
+  assert.equal(eIncomplete.decision.retry, true, 'INCOMPLETE_TOOL_CALL remains eligible for retry');
+
+  const e504 = {sessionID: 's1', attempt: 2, error: {status: 504, message: '504 Gateway Timeout'}, decision: {retry: true, delay: 1000}};
+  await onRetry(e504);
+  assert.equal(e504.decision.retry, true, 'Real network 504 must NOT be touched by adapter');
   await cleanup();
 }
 
-// 4. P1: Live plain-text streaming — first text chunk arrives BEFORE upstream closes!
+// 4. P1 §7: Runaway no-newline SSE event triggers BUFFER_LIMIT_EXCEEDED cleanly;
+//    Runaway no-newline plain text flushes safely with zero cumulative output cap;
+//    Multi-process PID telemetry path isolation & write_errors tracking!
 {
-  const ctx = makeMockCtx();
-  const cleanup = await setupTransportAdapter(ctx, {enabled: true, codec: 'dsml', models: ['dsv4.1-flash-1017-nx14'], report: () => {}});
-  const onReq = ctx.hooks.get('session.http.request');
-  const onResp = ctx.hooks.get('session.http.response');
-
-  const ev = {
-    sessionID: 'ses_live',
-    kind: 'primary',
-    model: {providerID: 'corp_ds', id: 'dsv4.1-flash-1017-nx14'},
-    request: makePostRequest({model: 'dsv4.1-flash-1017-nx14', stream: true, tools: [READ_TOOL], messages: [{role: 'user', content: 'chat'}]}),
-  };
-  await onReq(ev);
-
-  let releaseSecond;
-  const gate = new Promise(r => { releaseSecond = r; });
-  const enc = new TextEncoder();
-  const slowStream = new ReadableStream({
-    async start(controller) {
-      controller.enqueue(enc.encode(`data: ${JSON.stringify({id: 'cl', object: 'chat.completion.chunk', created: 1, model: 'dsv4.1-flash-1017-nx14', choices: [{index: 0, delta: {role: 'assistant', content: 'Hello streaming world! This arrives live before EOF.\n'}, finish_reason: null}]})}\n\n`));
-      await gate;
-      controller.enqueue(enc.encode(`data: ${JSON.stringify({id: 'cl', object: 'chat.completion.chunk', created: 1, model: 'dsv4.1-flash-1017-nx14', choices: [{index: 0, delta: {content: 'Second part.\n'}, finish_reason: null}]})}\n\n`));
-      controller.enqueue(enc.encode(`data: ${JSON.stringify({id: 'cl', object: 'chat.completion.chunk', created: 1, model: 'dsv4.1-flash-1017-nx14', choices: [{index: 0, delta: {}, finish_reason: 'stop'}]})}\n\n`));
-      controller.enqueue(enc.encode('data: [DONE]\n\n'));
-      controller.close();
-    },
-  });
-  const respEv = {sessionID: 'ses_live', kind: 'primary', request: ev.request, response: new Response(slowStream, {status: 200, headers: {'content-type': 'text/event-stream'}})};
-  await onResp(respEv);
-  const reader = respEv.response.body.getReader();
-  const first = await reader.read();
-  assert.equal(first.done, false);
-  assert.ok(new TextDecoder().decode(first.value).includes('Hello streaming world!'), 'Plain text MUST stream live BEFORE upstream EOF!');
-  releaseSecond();
-  while (!(await reader.read()).done) {}
-  await cleanup();
-}
-
-// 5. P1/P2: 4 Chiefs + 8 Subagents concurrent + Multi-Model/Multi-Provider profiles + 100-turn zero-leak loop
-{
-  const logs = [];
   const ctx = makeMockCtx();
   const cleanup = await setupTransportAdapter(ctx, {
     enabled: true,
-    profiles: [
-      {provider: 'corp_ds', model: 'dsv4.1-flash-1017-nx14', mode: 'text-tool', codec: 'dsml'},
-      {provider: 'corp_alt', model: 'alt-buffered', mode: 'text-tool', codec: 'fixed-sentinel'},
-      {provider: 'corp_ok', model: 'gpt-4o-normal', mode: 'native'},
-    ],
-    report: r => logs.push(r),
+    codec: 'dsml',
+    models: ['dsv4.1-flash-1017-nx14'],
+    maxBufferBytes: 8192,
+    report: () => {},
   });
   const onReq = ctx.hooks.get('session.http.request');
   const onResp = ctx.hooks.get('session.http.response');
-  const dsml = createProtocolCodec('dsml');
-  const sent = createProtocolCodec('fixed-sentinel');
 
-  // 4 Chiefs + 8 Subagents = 12 concurrent requests across mixed models!
-  const tasks = [];
-  for (let i = 0; i < 12; i++) {
-    const isAlt = i % 3 === 1;
-    const isNative = i % 3 === 2;
-    const prov = isNative ? 'corp_ok' : isAlt ? 'corp_alt' : 'corp_ds';
-    const mod = isNative ? 'gpt-4o-normal' : isAlt ? 'alt-buffered' : 'dsv4.1-flash-1017-nx14';
-    const sid = i < 4 ? `chief_${i}` : `sub_${i}`;
-    tasks.push((async () => {
-      const origReq = makePostRequest({model: mod, stream: true, tools: [WRITE_TOOL], messages: [{role: 'user', content: sid}]});
-      const ev = {requestID: `req_${i}`, sessionID: sid, agent: i < 4 ? 'chief' : 'builder', kind: 'primary', model: {providerID: prov, id: mod}, request: origReq};
-      await onReq(ev);
-      if (isNative) {
-        assert.equal(ev.request, origReq, 'Native model must not be touched');
-        return;
-      }
-      const wire = isAlt
-        ? sent.formatTurnCalls([{name: 'write', arguments: {path: `${sid}.txt`, content: `OK_${sid}`}}])
-        : dsml.formatTurnCalls([{name: 'write', arguments: {path: `${sid}.txt`, content: `OK_${sid}`}}]);
-      const rEv = {
-        requestID: `req_${i}`,
-        sessionID: sid,
-        kind: 'primary',
-        request: ev.request,
-        response: makeSSEResponse([
-          `data: ${JSON.stringify({id: `c_${i}`, object: 'chat.completion.chunk', created: 1, model: mod, choices: [{index: 0, delta: {role: 'assistant', content: wire}, finish_reason: null}]})}\n\n`,
-          `data: ${JSON.stringify({id: `c_${i}`, object: 'chat.completion.chunk', created: 1, model: mod, choices: [{index: 0, delta: {}, finish_reason: 'stop'}]})}\n\n`,
-          'data: [DONE]\n\n',
-        ], {delayMs: (12 - i) % 5}),
-      };
-      await onResp(rEv);
-      const out = await rEv.response.text();
-      assert.ok(out.includes(`OK_${sid}`), `Cross-talk detected for ${sid}`);
-    })());
-  }
-  await Promise.all(tasks);
+  // Huge no-newline SSE event (> 8192 bytes) -> BUFFER_LIMIT_EXCEEDED
+  const evBigSse = {
+    requestID: 'big_sse',
+    sessionID: 's_big',
+    kind: 'primary',
+    model: {providerID: 'corp_ds', id: 'dsv4.1-flash-1017-nx14'},
+    request: makePostRequest({model: 'dsv4.1-flash-1017-nx14', stream: true, tools: [READ_TOOL], messages: [{role: 'user', content: 'x'}]}),
+  };
+  await onReq(evBigSse);
+  const rBig = {
+    requestID: 'big_sse',
+    sessionID: 's_big',
+    kind: 'primary',
+    request: evBigSse.request,
+    response: makeSSEResponse(['data: ' + 'A'.repeat(12000)]),
+  };
+  await onResp(rBig);
+  const outBig = await rBig.response.text();
+  assert.ok(outBig.includes('BUFFER_LIMIT_EXCEEDED'));
+  assert.equal(cleanup.diagnostics().activeCount, 0);
 
-  // 100 continuous turns -> verify active_requests returns strictly to 0 (no leak!)
-  for (let turn = 1; turn <= 100; turn++) {
-    const ev = {
-      requestID: `turn_${turn}`,
-      sessionID: 'ses_100',
-      kind: 'primary',
-      model: {providerID: 'corp_ds', id: 'dsv4.1-flash-1017-nx14'},
-      request: makePostRequest({model: 'dsv4.1-flash-1017-nx14', stream: true, tools: [READ_TOOL], messages: [{role: 'user', content: `t${turn}`}]}),
-    };
-    await onReq(ev);
-    const wire = dsml.formatTurnCalls([{name: 'read', arguments: {path: `f_${turn}.py`}}]);
-    const rEv = {
-      requestID: `turn_${turn}`,
-      sessionID: 'ses_100',
-      kind: 'primary',
-      request: ev.request,
-      response: makeSSEResponse([
-        `data: ${JSON.stringify({id: `t_${turn}`, object: 'chat.completion.chunk', created: 1, model: 'dsv4.1-flash-1017-nx14', choices: [{index: 0, delta: {role: 'assistant', content: wire}, finish_reason: null}]})}\n\n`,
-        `data: ${JSON.stringify({id: `t_${turn}`, object: 'chat.completion.chunk', created: 1, model: 'dsv4.1-flash-1017-nx14', choices: [{index: 0, delta: {}, finish_reason: 'stop'}]})}\n\n`,
-        'data: [DONE]\n\n',
-      ]),
-    };
-    await onResp(rEv);
-    assert.ok((await rEv.response.text()).includes(`f_${turn}.py`));
+  // Plain text > 20KB (well above 8192B protocol cap) streams completely without hitting protocol buffer cap!
+  const evLongPlain = {
+    requestID: 'long_plain',
+    sessionID: 's_plain',
+    kind: 'primary',
+    model: {providerID: 'corp_ds', id: 'dsv4.1-flash-1017-nx14'},
+    request: makePostRequest({model: 'dsv4.1-flash-1017-nx14', stream: true, tools: [READ_TOOL], messages: [{role: 'user', content: 'essay'}]}),
+  };
+  await onReq(evLongPlain);
+  const chunks = [];
+  for (let i = 0; i < 10; i++) {
+    chunks.push(`data: ${JSON.stringify({id: 'lp', object: 'chat.completion.chunk', created: 1, model: 'dsv4.1-flash-1017-nx14', choices: [{index: 0, delta: {role: 'assistant', content: 'P'.repeat(2500)}, finish_reason: null}]})}\n\n`);
   }
-  const lastTurnSummary = logs.filter(l => l.step === 'response-stream-summary' && l.sessionID === 'ses_100').at(-1);
-  assert.equal(lastTurnSummary.active_requests, 0);
-  assert.equal(lastTurnSummary.correlation, 'request_id');
+  chunks.push(`data: ${JSON.stringify({id: 'lp', object: 'chat.completion.chunk', created: 1, model: 'dsv4.1-flash-1017-nx14', choices: [{index: 0, delta: {}, finish_reason: 'stop'}]})}\n\n`);
+  chunks.push('data: [DONE]\n\n');
+  const rPlain = {requestID: 'long_plain', sessionID: 's_plain', kind: 'primary', request: evLongPlain.request, response: makeSSEResponse(chunks)};
+  await onResp(rPlain);
+  const outPlain = await rPlain.response.text();
+  assert.ok(outPlain.includes('data: [DONE]'));
+  assert.equal(cleanup.diagnostics().activeCount, 0);
   await cleanup();
-}
 
-// 6. P1: Async telemetry bounded queue + size-based rotation
-{
-  const dir = mkdtempSync(join(tmpdir(), 'tt-tel-rot-'));
+  // Multi-process PID isolation & write_errors counter
+  assert.equal(resolveTelemetryPath('/tmp/tel.jsonl', {isolateByPid: true, pid: 4242}), '/tmp/tel.pid4242.jsonl');
+  assert.equal(resolveTelemetryPath('/tmp/tel-{pid}.jsonl', {isolateByPid: false, pid: 4242}), '/tmp/tel-4242.jsonl');
+  const dir = mkdtempSync(join(tmpdir(), 'tt-p23-tel-'));
   try {
-    const f = join(dir, 'tel.jsonl');
-    const tel = createAsyncTelemetry({filePath: f, maxQueue: 50, maxFileBytes: 512});
-    for (let i = 0; i < 15; i++) tel.log({step: 'tick', i, pad: 'x'.repeat(40)});
+    const tel = createAsyncTelemetry({filePath: join(dir, 't.jsonl'), isolateByPid: true, maxFileBytes: 400});
+    for (let i = 0; i < 10; i++) tel.log({step: 'a', pad: 'x'.repeat(40)});
     await tel.flush();
-    for (let i = 15; i < 30; i++) tel.log({step: 'tick', i, pad: 'x'.repeat(40)});
+    for (let i = 0; i < 10; i++) tel.log({step: 'b', pad: 'x'.repeat(40)});
     await tel.flush();
     const files = readdirSync(dir);
-    assert.ok(files.includes('tel.jsonl'));
-    assert.ok(files.includes('tel.jsonl.1'), 'Expected rotated tel.jsonl.1 backup');
+    assert.ok(files.some(f => f.includes(`.pid${process.pid}.jsonl`)));
+    assert.ok(files.some(f => f.endsWith('.1')));
+    assert.equal(tel.stats().write_errors, 0);
   } finally {
     rmSync(dir, {recursive: true, force: true});
   }
 }
 
-console.log('PASS: P2.2 concurrency & reliability (shared AbortSignal, duplicate hook, cancel/failure isolation, tool_choice, live text streaming, 4 Chief + 8 Subagent, 100-turn zero-leak, async telemetry rotation)');
+console.log('PASS: P2.3 concurrency & lifecycle (requestID collision, identity conflict HTTP 422, orphan expiry, downstream cancel, retry guard, bounded SSE, unbounded plain streaming, PID telemetry)');

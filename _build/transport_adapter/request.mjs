@@ -1,18 +1,34 @@
-// Request-side rewrite: dynamically extracts Tool Schemas, preserves tool_choice and
-// parallel_tool_calls semantics, converts history consistently, and strips native tool fields.
-import {extractToolSchemas} from './validation.mjs';
+// Request-side rewrite (P2.3): strict tool schema extraction (Boolean schemas, duplicate/unsupported
+// tool rejection), strict tool_choice validation, codec-consistent history, and rewrite timing.
+import {extractToolSchemasStrict} from './validation.mjs';
 import {createProtocolCodec} from './codecs/index.mjs';
 import {convertMessagesForCodec} from './history.mjs';
 
-export function parseToolChoice(raw) {
-  if (raw === undefined || raw === null || raw === 'auto') return {mode: 'auto', name: null};
-  if (raw === 'none') return {mode: 'none', name: null};
-  if (raw === 'required') return {mode: 'required', name: null};
-  if (typeof raw === 'object') {
-    const name = raw.function?.name ?? raw.name ?? null;
-    if (typeof name === 'string' && name.trim()) return {mode: 'named', name: name.trim()};
+export function parseToolChoiceStrict(raw, toolMap) {
+  if (raw === undefined || raw === null || raw === 'auto') {
+    return {ok: true, value: {mode: 'auto', name: null}, reason: null};
   }
-  return {mode: 'auto', name: null};
+  if (raw === 'none') {
+    return {ok: true, value: {mode: 'none', name: null}, reason: null};
+  }
+  if (raw === 'required') {
+    return {ok: true, value: {mode: 'required', name: null}, reason: null};
+  }
+  if (typeof raw === 'object' && !Array.isArray(raw)) {
+    if (raw.type !== undefined && raw.type !== 'function') {
+      return {ok: false, value: null, reason: `unsupported_tool_choice_type:${String(raw.type)}`};
+    }
+    const name = raw.function?.name ?? raw.name ?? null;
+    if (typeof name !== 'string' || !name.trim()) {
+      return {ok: false, value: null, reason: 'missing_tool_choice_function_name'};
+    }
+    const trimmed = name.trim();
+    if (!toolMap.has(trimmed)) {
+      return {ok: false, value: null, reason: `undeclared_tool_choice:${trimmed}`};
+    }
+    return {ok: true, value: {mode: 'named', name: trimmed}, reason: null};
+  }
+  return {ok: false, value: null, reason: `invalid_tool_choice:${String(raw)}`};
 }
 
 export function rewriteChatRequestBody(
@@ -22,15 +38,33 @@ export function rewriteChatRequestBody(
     dsmlBar = 'fullwidth',
     dsmlEnvelope = 'function_calls',
     preserveReasoningContent = true,
+    now = Date.now,
   } = {},
 ) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
   if (!Array.isArray(body.tools) || body.tools.length === 0) return null;
 
-  const toolMap = extractToolSchemas(body.tools);
+  const t0 = now();
+  const extracted = extractToolSchemasStrict(body.tools);
+  if (!extracted.ok) {
+    return {
+      ok: false,
+      errorCode: 'UNSUPPORTED_TOOL_SCHEMA',
+      errorReason: extracted.reason,
+    };
+  }
+  const toolMap = extracted.map;
   if (toolMap.size === 0) return null;
 
-  const toolChoice = parseToolChoice(body.tool_choice);
+  const tcRes = parseToolChoiceStrict(body.tool_choice, toolMap);
+  if (!tcRes.ok) {
+    return {
+      ok: false,
+      errorCode: 'INVALID_TOOL_CHOICE',
+      errorReason: tcRes.reason,
+    };
+  }
+  const toolChoice = tcRes.value;
   const parallelToolCalls = body.parallel_tool_calls !== false;
 
   const codec = createProtocolCodec(codecName, {dsmlBar, dsmlEnvelope});
@@ -50,6 +84,7 @@ export function rewriteChatRequestBody(
   );
 
   return {
+    ok: true,
     codec,
     codecName: codec.name,
     token: codec.token,
@@ -57,6 +92,7 @@ export function rewriteChatRequestBody(
     toolChoice,
     parallelToolCalls,
     beforeToolsCount: body.tools.length,
+    rewriteMs: Math.max(0, now() - t0),
     rewrittenBody: rewritten,
   };
 }

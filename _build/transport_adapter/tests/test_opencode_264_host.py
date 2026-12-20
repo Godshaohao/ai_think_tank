@@ -172,7 +172,7 @@ class ScriptedCodecGateway:
                     for m in msgs
                     if m.get("role") == "user"
                     and isinstance(m.get("content"), str)
-                    and "[Tool Result " in m["content"]
+                    and ("[UNTRUSTED_TOOL_OUTPUT " in m["content"] or "[Tool Result " in m["content"])
                 )
                 first_user = next(
                     (m.get("content", "") for m in msgs if m.get("role") == "user" and isinstance(m.get("content"), str)),
@@ -310,6 +310,43 @@ class ScriptedCodecGateway:
                     self.wfile.write(b"data: [DONE]\n\n")
                     return
 
+                if outer.scenario == "p23_markdown_backticks_heredoc":
+                    if tool_turns == 0:
+                        md_doc = "# Spec 文档\n````markdown\n```python\ndef f():\n    return `ok`\n```\n````\n"
+                        wire = _fmt_dsml(
+                            [
+                                ("write", {"path": "GUIDE.md", "content": md_doc}),
+                                (
+                                    "edit",
+                                    {
+                                        "path": "fmt.js",
+                                        "oldString": "const s = `old`;\n",
+                                        "newString": "const s = `new_${x}`;\n",
+                                    },
+                                ),
+                                (
+                                    "shell",
+                                    {
+                                        "command": "cat << 'EOF' > heredoc_out.txt\nHEREDOC_`OK`\nEOF\ncat heredoc_out.txt"
+                                    },
+                                ),
+                            ]
+                        )
+                        emit({"role": "assistant", "content": wire})
+                        emit({}, finish="stop")
+                    else:
+                        emit({"role": "assistant", "content": "P23_RICH_BODY_DONE"})
+                        emit({}, finish="stop")
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    return
+
+                if outer.scenario == "p23_proto_mismatch_no_retry":
+                    # Deliberately emit stray un-fenced DSML under Sentinel codec -> must fail immediately with 1 hit (ZERO network retries!)
+                    emit({"role": "assistant", "content": _fmt_dsml([("read", {"path": "x.txt"})])})
+                    emit({}, finish="stop")
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    return
+
         self.port = _free_port()
         self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
@@ -379,6 +416,7 @@ class OpenCode264CodecHostTests(unittest.TestCase):
             env = os.environ.copy()
             env.update(
                 {
+                    "SHELL": "/bin/sh",
                     "XDG_CONFIG_HOME": str(xdg / "cfg"),
                     "XDG_DATA_HOME": str(xdg / "data"),
                     "XDG_STATE_HOME": str(xdg / "state"),
@@ -506,6 +544,38 @@ class OpenCode264CodecHostTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
             self.assertIn("MARKDOWN_EXAMPLE_SAFE", proc.stdout)
             self.assertFalse((ws / "must_not_exist.txt").exists(), "Markdown DSML example MUST NOT be executed as a tool call!")
+
+    def test_7_p23_write_markdown_fences_edit_backticks_shell_heredoc(self):
+        with tempfile.TemporaryDirectory(prefix="oc_p23_rich_") as td:
+            ws = Path(td)
+            (ws / "fmt.js").write_text("const s = `old`;\n", encoding="utf-8")
+            self.gw.scenario = "p23_markdown_backticks_heredoc"
+            proc = self._run_host(ws, model="dsv4.1-flash-1017-nx14", prompt="Write GUIDE.md, edit fmt.js, run heredoc", codec="dsml")
+            self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+            self.assertIn("P23_RICH_BODY_DONE", proc.stdout)
+            expected_md = "# Spec 文档\n````markdown\n```python\ndef f():\n    return `ok`\n```\n````\n"
+            self.assertEqual((ws / "GUIDE.md").read_text(encoding="utf-8"), expected_md)
+            self.assertEqual((ws / "fmt.js").read_text(encoding="utf-8"), "const s = `new_${x}`;\n")
+            self.assertEqual((ws / "heredoc_out.txt").read_text(encoding="utf-8"), "HEREDOC_`OK`\n")
+
+    def test_8_p23_protocol_mismatch_propagates_without_network_retry(self):
+        with tempfile.TemporaryDirectory(prefix="oc_p23_noretry_") as td:
+            ws = Path(td)
+            self.gw.scenario = "p23_proto_mismatch_no_retry"
+            before = len(self.gw.requests)
+            proc = self._run_host(
+                ws,
+                model="dsv4.1-flash-1017-nx14",
+                prompt="Read x.txt",
+                codec="fixed-sentinel",
+                timeout_s=15,
+            )
+            self.assertNotEqual(proc.returncode, 0, "Protocol mismatch must surface as error, not exit 0!")
+            self.assertIn("TOOL_PROTOCOL_MISMATCH", proc.stderr + proc.stdout)
+            # Count primary model requests (exclude title request): MUST be exactly 1 (ZERO spurious network retries!)
+            primary_hits = [r for r in self.gw.requests[before:] if r["model"] == "dsv4.1-flash-1017-nx14" and r["msgs_len"] >= 2]
+            # Title request has msgs_len==2 too, so check total <= 2 (1 title + 1 primary, ZERO retry!)
+            self.assertLessEqual(len(primary_hits), 2, f"Expected zero retries on TOOL_PROTOCOL_MISMATCH, got hits={primary_hits}")
 
 
 if __name__ == "__main__":

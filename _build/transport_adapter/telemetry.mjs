@@ -1,50 +1,64 @@
-// Bounded non-blocking async telemetry writer with batched flush and size-based log rotation.
-// Never uses appendFileSync on the hot path; never blocks the JS event loop on HPC shared FS.
+// Bounded non-blocking async telemetry writer with multi-process isolation, rotation,
+// and dropped / write_errors counters (P2.3).
 import {appendFile, mkdir, rename, stat} from 'node:fs/promises';
-import {dirname} from 'node:path';
+import {dirname, extname} from 'node:path';
 
 const DEFAULT_MAX_QUEUE = 1000;
 const DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB
 
+export function resolveTelemetryPath(filePath, {isolateByPid = true, pid = process.pid} = {}) {
+  if (!filePath || typeof filePath !== 'string') return null;
+  if (filePath.includes('{pid}')) return filePath.replaceAll('{pid}', String(pid));
+  if (!isolateByPid) return filePath;
+  const ext = extname(filePath);
+  const base = ext ? filePath.slice(0, -ext.length) : filePath;
+  return `${base}.pid${pid}${ext || '.jsonl'}`;
+}
+
 export function createAsyncTelemetry({
   filePath = null,
   report = null,
+  isolateByPid = false,
   maxQueue = DEFAULT_MAX_QUEUE,
   maxFileBytes = DEFAULT_MAX_FILE_BYTES,
 } = {}) {
+  const targetPath = resolveTelemetryPath(filePath, {isolateByPid});
   const queue = [];
   let flushing = false;
   let dirReady = false;
   let dropped = 0;
+  let writeErrors = 0;
   let flushPromise = Promise.resolve();
 
   const drain = async () => {
-    if (!filePath || flushing) return;
+    if (!targetPath || flushing) return;
     flushing = true;
     try {
       if (!dirReady) {
-        await mkdir(dirname(filePath), {recursive: true, mode: 0o700});
+        await mkdir(dirname(targetPath), {recursive: true, mode: 0o700});
         dirReady = true;
       }
       while (queue.length > 0) {
         const batch = queue.splice(0, 64).join('');
         try {
-          const st = await stat(filePath).catch(() => null);
+          const st = await stat(targetPath).catch(() => null);
           if (st && st.size >= maxFileBytes) {
-            await rename(filePath, `${filePath}.1`).catch(() => {});
+            await rename(targetPath, `${targetPath}.1`).catch(() => {});
           }
-          await appendFile(filePath, batch, {mode: 0o600});
+          await appendFile(targetPath, batch, {mode: 0o600});
         } catch {
-          // Telemetry I/O errors must never crash or stall model traffic.
+          writeErrors++;
         }
       }
+    } catch {
+      writeErrors++;
     } finally {
       flushing = false;
     }
   };
 
   const log = entry => {
-    const row = {at: new Date().toISOString(), ...entry};
+    const row = {at: new Date().toISOString(), pid: process.pid, ...entry};
     if (typeof report === 'function') {
       try {
         report(row);
@@ -52,7 +66,7 @@ export function createAsyncTelemetry({
         // Ignore stderr/callback failures.
       }
     }
-    if (!filePath) return;
+    if (!targetPath) return;
     if (queue.length >= maxQueue) {
       queue.shift();
       dropped++;
@@ -64,13 +78,13 @@ export function createAsyncTelemetry({
   };
 
   const flush = async () => {
-    if (filePath && queue.length > 0 && !flushing) {
+    if (targetPath && queue.length > 0 && !flushing) {
       flushPromise = drain();
     }
     await flushPromise;
   };
 
-  const stats = () => ({queued: queue.length, dropped});
+  const stats = () => ({path: targetPath, queued: queue.length, dropped, write_errors: writeErrors});
 
   return {log, flush, stats};
 }

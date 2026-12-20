@@ -1,19 +1,11 @@
-// Live-Text Streaming + Atomic Protocol-Only Bounded Buffering Response Transform (P2.2).
+// Unified Incremental Live-Text + Atomic Protocol Response Transform (P2.3).
 //
-// Invariants:
-// 1. `reasoning_content` / `reasoning` streams LIVE immediately (strictly isolated from tool parsing).
-// 2. Ordinary plain text AND Markdown fenced code blocks stream LIVE immediately (minimal prefix holdback).
-// 3. Only once an un-fenced protocol trigger appears does it enter bounded `BUFFERING_PROTOCOL`
-//    (<= maxBufferBytes), validating ALL tool calls atomically after clean EOF before emitting
-//    ANY `delta.tool_calls` (zero partial tool execution risk!).
-// 4. Enforces host `tool_choice` (`none` / `required` / named) and `parallel_tool_calls: false`.
-// 5. Distinguishes error categories cleanly (`protocol.mismatch`, `protocol.schema_invalid`,
-//    `protocol.incomplete_call`, `adapter.resource_limit`, `provider.transport`) so Runtime Retry
-//    never treats model protocol/schema mistakes as network outages.
+// Uses the EXACT SAME OutsideProtocolScanner as complete codec parsing (`parseCompleteContent`),
+// guaranteeing 100% identical outputs across 1-byte, random-chunk, and full-SSE inputs.
 import {IncrementalSSEParser, formatSSEChunk, formatSSEUsageOnly} from './sse.mjs';
-import {DSML_MARKER_RE} from './codecs/dsml.mjs';
+import {OutsideProtocolScanner} from './codecs/scanner.mjs';
 
-export const DEFAULT_MAX_BUFFER_BYTES = 4 * 1024 * 1024; // 4 MiB per-request default
+export const DEFAULT_MAX_BUFFER_BYTES = 4 * 1024 * 1024; // 4 MiB per-request protocol buffer
 
 const ERROR_TYPE_BY_OUTCOME = Object.freeze({
   TOOL_PROTOCOL_MISMATCH: 'protocol.mismatch',
@@ -72,29 +64,6 @@ function enforceHostConstraints(parsed, reqCtx) {
   return {ok: true};
 }
 
-function findEarliestTrigger(text, triggers) {
-  let best = -1;
-  for (const t of triggers) {
-    const idx = text.indexOf(t);
-    if (idx >= 0 && (best < 0 || idx < best)) best = idx;
-  }
-  return best;
-}
-
-function maxPartialPrefixHold(text, markers) {
-  let hold = 0;
-  for (const m of markers) {
-    const limit = Math.min(text.length, m.length - 1);
-    for (let k = limit; k > hold; k--) {
-      if (text.endsWith(m.slice(0, k))) {
-        hold = k;
-        break;
-      }
-    }
-  }
-  return hold;
-}
-
 export function createResponseTransform(
   reqCtx,
   {
@@ -106,11 +75,8 @@ export function createResponseTransform(
     now = Date.now,
   } = {},
 ) {
-  const sse = new IncrementalSSEParser();
+  const sse = new IncrementalSSEParser({maxEventBytes: maxBufferBytes});
   const encoder = new TextEncoder();
-  const triggers = Array.isArray(reqCtx.codec?.triggerPrefixes) && reqCtx.codec.triggerPrefixes.length > 0
-    ? reqCtx.codec.triggerPrefixes
-    : ['<|DSML|', '<\uff5cDSML\uff5c', '<<<TT_'];
 
   let chunkId = `chatcmpl-tt-${reqCtx.requestId}`;
   let created = Math.floor(now() / 1000);
@@ -123,19 +89,9 @@ export function createResponseTransform(
   let invalidJsonEvents = 0;
   let transformedEvents = 0;
 
-  // Live-streaming state machine:
-  // - LIVE_TEXT: streams plain text and fenced Markdown code blocks live immediately.
-  // - BUFFERING_PROTOCOL: entered only when an un-fenced protocol trigger is detected;
-  //   buffers up to maxBufferBytes until clean EOF + atomic validation.
-  let streamState = 'LIVE_TEXT';
-  let liveBuf = '';
-  let atLineStart = true;
-  let inFenceChar = null; // '`' or '~'
-  let inFenceLen = 0;
-  let inInlineTicks = 0;
-
   const protoParts = [];
   let bufferedBytes = 0;
+  let peakBufferedBytes = 0;
   let bufferOverflowed = false;
   let liveTextBytesEmitted = 0;
 
@@ -146,6 +102,7 @@ export function createResponseTransform(
   let transformedLastAt = null;
   let lastEmitAt = tStart;
   let finalized = false;
+  let activeController = null;
 
   const finishLifecycle = (terminalState, summaryExtra) => {
     if (finalized) return;
@@ -166,11 +123,13 @@ export function createResponseTransform(
       active_requests: typeof getActiveCount === 'function' ? getActiveCount() : null,
       rss_mb: rssMb,
       request_elapsed_ms: Math.max(0, now() - tStart),
+      rewrite_ms: reqCtx.rewriteMs ?? null,
       upstream_sse_events: upstreamEvents,
       invalid_json_events: invalidJsonEvents,
       transformed_sse_events: transformedEvents,
       live_text_bytes_emitted: liveTextBytesEmitted,
       buffered_bytes: bufferedBytes,
+      peak_buffered_bytes: peakBufferedBytes,
       upstream_first_sse_ms: upstreamFirstAt !== null ? upstreamFirstAt - tStart : null,
       upstream_last_sse_ms: upstreamLastAt !== null ? upstreamLastAt - tStart : null,
       transformed_first_sse_ms: transformedFirstAt !== null ? transformedFirstAt - tStart : null,
@@ -223,173 +182,29 @@ export function createResponseTransform(
     });
   };
 
-  const appendToProtoBuffer = (str, controller, t) => {
-    if (!str) return;
-    const nBytes = Buffer.byteLength(str, 'utf8');
-    if (bufferedBytes + nBytes > maxBufferBytes) {
-      bufferOverflowed = true;
-      return;
-    }
-    bufferedBytes += nBytes;
-    protoParts.push(str);
-    if (t - lastEmitAt >= 2000) {
-      lastEmitAt = t;
-      controller.enqueue(encoder.encode(': tt-keepalive\n\n'));
-    }
-  };
-
-  // Incrementally scan `liveBuf` line-by-line / char-by-char so plain text & Markdown code fences
-  // stream live immediately while un-fenced protocol triggers switch to bounded BUFFERING_PROTOCOL.
-  const drainLiveBuffer = (controller, t, {isEof = false} = {}) => {
-    const holdMarkers = [...triggers, '```', '~~~'];
-    while (liveBuf.length > 0 && streamState === 'LIVE_TEXT') {
-      // Case A: inside fenced code block -> stream line-by-line until closing fence!
-      if (inFenceChar !== null) {
-        const nl = liveBuf.indexOf('\n');
-        if (nl < 0) {
-          if (!isEof) break; // wait for complete line to recognize closing fence cleanly
-          emitDelta(controller, {content: liveBuf});
-          liveBuf = '';
-          break;
-        }
-        const lineWithNl = liveBuf.slice(0, nl + 1);
-        liveBuf = liveBuf.slice(nl + 1);
-        const trimmed = lineWithNl.replace(/\r?\n$/, '').replace(/^ {0,3}/, '');
-        if (trimmed.length >= inFenceLen && trimmed.startsWith(inFenceChar.repeat(inFenceLen)) && new RegExp(`^\\${inFenceChar}+\\s*$`).test(trimmed)) {
-          inFenceChar = null;
-          inFenceLen = 0;
-        }
-        atLineStart = true;
-        emitDelta(controller, {content: lineWithNl});
-        continue;
+  const scanner = new OutsideProtocolScanner({
+    triggers: reqCtx.codec?.triggerPrefixes ?? [],
+    onPlainText: text => {
+      if (activeController && text) emitDelta(activeController, {content: text});
+    },
+    onProtocolChunk: chunk => {
+      if (!chunk || bufferOverflowed) return;
+      const nBytes = Buffer.byteLength(chunk, 'utf8');
+      if (bufferedBytes + nBytes > maxBufferBytes) {
+        bufferOverflowed = true;
+        protoParts.length = 0;
+        return;
       }
-
-      // Case B: inside inline backtick span -> stream until matching closing backticks!
-      if (inInlineTicks > 0) {
-        const delim = '`'.repeat(inInlineTicks);
-        const closeIdx = liveBuf.indexOf(delim);
-        if (closeIdx >= 0) {
-          const piece = liveBuf.slice(0, closeIdx + delim.length);
-          liveBuf = liveBuf.slice(closeIdx + delim.length);
-          inInlineTicks = 0;
-          atLineStart = piece.endsWith('\n');
-          emitDelta(controller, {content: piece});
-          continue;
-        }
-        if (isEof) {
-          emitDelta(controller, {content: liveBuf});
-          liveBuf = '';
-          inInlineTicks = 0;
-          break;
-        }
-        const hold = Math.min(liveBuf.length, inInlineTicks);
-        const safe = liveBuf.length - hold;
-        if (safe > 0) {
-          const piece = liveBuf.slice(0, safe);
-          liveBuf = liveBuf.slice(safe);
-          atLineStart = piece.endsWith('\n');
-          emitDelta(controller, {content: piece});
-        }
-        break;
+      bufferedBytes += nBytes;
+      if (bufferedBytes > peakBufferedBytes) peakBufferedBytes = bufferedBytes;
+      protoParts.push(chunk);
+      const t = now();
+      if (activeController && t - lastEmitAt >= 2000) {
+        lastEmitAt = t;
+        activeController.enqueue(encoder.encode(': tt-keepalive\n\n'));
       }
-
-      // Case C: normal prose outside fences/inline code
-      // Check if line starts with potential fence (`   ``` ` or `~~~`)
-      if (atLineStart) {
-        const mLead = liveBuf.match(/^ {0,3}(`{1,}|~{1,})/);
-        if (mLead) {
-          const run = mLead[1];
-          const ch = run[0];
-          const nl = liveBuf.indexOf('\n');
-          if (run.length < 3 && mLead[0].length === liveBuf.length && !isEof) {
-            break; // wait for more chars to know if it's a 3+ fence
-          }
-          if (run.length >= 3) {
-            if (nl < 0 && !isEof) break; // wait for end of opening fence info line
-            const lineWithNl = nl >= 0 ? liveBuf.slice(0, nl + 1) : liveBuf;
-            const info = lineWithNl.slice(mLead[0].length).replace(/\r?\n$/, '');
-            if (ch === '~' || !info.includes('`')) {
-              liveBuf = nl >= 0 ? liveBuf.slice(nl + 1) : '';
-              inFenceChar = ch;
-              inFenceLen = run.length;
-              atLineStart = true;
-              emitDelta(controller, {content: lineWithNl});
-              continue;
-            }
-          }
-        } else if (/^ {1,3}$/.test(liveBuf) && !isEof) {
-          break; // wait to see if leading spaces precede a fence
-        }
-      }
-
-      // Find earliest event of interest: un-fenced protocol trigger, newline (for next line's fence check), or backtick
-      const trigIdx = findEarliestTrigger(liveBuf, triggers);
-      const tickIdx = liveBuf.indexOf('`');
-      const nlIdx = liveBuf.indexOf('\n');
-
-      // Pick the earliest of trigger / backtick / newline
-      let nextSpecial = liveBuf.length;
-      let kind = 'none';
-      if (trigIdx >= 0 && trigIdx < nextSpecial) { nextSpecial = trigIdx; kind = 'trigger'; }
-      if (tickIdx >= 0 && tickIdx < nextSpecial) { nextSpecial = tickIdx; kind = 'tick'; }
-      if (nlIdx >= 0 && nlIdx < nextSpecial) { nextSpecial = nlIdx; kind = 'nl'; }
-
-      if (kind === 'trigger') {
-        if (nextSpecial > 0) {
-          const before = liveBuf.slice(0, nextSpecial);
-          emitDelta(controller, {content: before});
-          liveBuf = liveBuf.slice(nextSpecial);
-        }
-        streamState = 'BUFFERING_PROTOCOL';
-        appendToProtoBuffer(liveBuf, controller, t);
-        liveBuf = '';
-        break;
-      }
-
-      if (kind === 'nl') {
-        const piece = liveBuf.slice(0, nlIdx + 1);
-        liveBuf = liveBuf.slice(nlIdx + 1);
-        atLineStart = true;
-        emitDelta(controller, {content: piece});
-        continue;
-      }
-
-      if (kind === 'tick') {
-        if (tickIdx > 0) {
-          const before = liveBuf.slice(0, tickIdx);
-          liveBuf = liveBuf.slice(tickIdx);
-          atLineStart = false;
-          emitDelta(controller, {content: before});
-        }
-        // Count consecutive backticks
-        let endTicks = 0;
-        while (endTicks < liveBuf.length && liveBuf[endTicks] === '`') endTicks++;
-        if (endTicks === liveBuf.length && !isEof) break; // wait to finish backtick run
-        const ticks = liveBuf.slice(0, endTicks);
-        liveBuf = liveBuf.slice(endTicks);
-        inInlineTicks = endTicks;
-        atLineStart = false;
-        emitDelta(controller, {content: ticks});
-        continue;
-      }
-
-      // No trigger, no newline, no backtick in `liveBuf`: flush everything except potential marker prefix holdback!
-      if (isEof) {
-        emitDelta(controller, {content: liveBuf});
-        liveBuf = '';
-        break;
-      }
-      const hold = maxPartialPrefixHold(liveBuf, holdMarkers);
-      const flushLen = liveBuf.length - hold;
-      if (flushLen > 0) {
-        const piece = liveBuf.slice(0, flushLen);
-        liveBuf = liveBuf.slice(flushLen);
-        atLineStart = false;
-        emitDelta(controller, {content: piece});
-      }
-      break;
-    }
-  };
+    },
+  });
 
   const processEventData = (dataStr, controller) => {
     const t = now();
@@ -423,7 +238,6 @@ export function createResponseTransform(
     }
     const delta = choice.delta && typeof choice.delta === 'object' ? choice.delta : {};
 
-    // 1. Always forward reasoning_content / reasoning live immediately.
     const reasoningOut = {};
     if (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0) {
       reasoningOut.reasoning_content = delta.reasoning_content;
@@ -435,70 +249,76 @@ export function createResponseTransform(
       emitDelta(controller, reasoningOut);
     }
 
-    // 2. Live plain-text streaming vs bounded protocol-only buffering.
     if (typeof delta.content === 'string' && delta.content.length > 0) {
-      if (streamState === 'LIVE_TEXT') {
-        liveBuf += delta.content;
-        drainLiveBuffer(controller, t, {isEof: false});
-      } else {
-        appendToProtoBuffer(delta.content, controller, t);
-      }
+      activeController = controller;
+      scanner.push(delta.content);
     }
   };
 
   return new TransformStream({
     transform(chunk, controller) {
-      if (bufferOverflowed) return;
-      for (const ev of sse.push(chunk)) {
-        processEventData(ev, controller);
-        if (bufferOverflowed) break;
+      try {
+        if (bufferOverflowed || sse.overflowed) return;
+        for (const ev of sse.push(chunk)) {
+          processEventData(ev, controller);
+          if (bufferOverflowed || sse.overflowed) break;
+        }
+      } catch (err) {
+        emitErrorAndAbort(controller, {
+          outcome: 'UPSTREAM_TRANSPORT_ERROR',
+          reason: `stream_transform_exception:${err?.message ?? 'unknown'}`,
+          upstreamOk: false,
+        });
       }
     },
     flush(controller) {
-      if (bufferOverflowed) {
-        emitErrorAndAbort(controller, {
-          outcome: 'BUFFER_LIMIT_EXCEEDED',
-          reason: `buffer_limit_exceeded:${maxBufferBytes}`,
-          upstreamOk: false,
-        });
-        return;
-      }
+      try {
+        activeController = controller;
+        if (bufferOverflowed || sse.overflowed) {
+          emitErrorAndAbort(controller, {
+            outcome: 'BUFFER_LIMIT_EXCEEDED',
+            reason: `buffer_limit_exceeded:${maxBufferBytes}`,
+            upstreamOk: false,
+          });
+          return;
+        }
 
-      const {events: tailEvents, hadUnterminatedLine} = sse.flush();
-      for (const ev of tailEvents) {
-        processEventData(ev, controller);
-      }
+        const {events: tailEvents, hadUnterminatedLine, overflowed} = sse.flush();
+        if (overflowed) {
+          emitErrorAndAbort(controller, {
+            outcome: 'BUFFER_LIMIT_EXCEEDED',
+            reason: `sse_event_limit_exceeded:${maxBufferBytes}`,
+            upstreamOk: false,
+          });
+          return;
+        }
+        for (const ev of tailEvents) {
+          processEventData(ev, controller);
+        }
 
-      const hasCleanFinish =
-        upstreamEvents > 0
-        && !hadUnterminatedLine
-        && invalidJsonEvents === 0
-        && (seenDone || upstreamFinishReason === 'stop' || upstreamFinishReason === 'tool_calls')
-        && upstreamFinishReason !== 'length';
+        const hasCleanFinish =
+          upstreamEvents > 0
+          && !hadUnterminatedLine
+          && invalidJsonEvents === 0
+          && (seenDone || upstreamFinishReason === 'stop' || upstreamFinishReason === 'tool_calls')
+          && upstreamFinishReason !== 'length';
 
-      if (!hasCleanFinish) {
-        const protoText = protoParts.join('');
-        const looksLikeTool =
-          streamState === 'BUFFERING_PROTOCOL'
-          || DSML_MARKER_RE.test(liveBuf)
-          || liveBuf.includes('<<<TT_CALL_')
-          || protoText.length > 0;
-        const outcome = looksLikeTool ? 'INCOMPLETE_TOOL_CALL' : 'UPSTREAM_TRANSPORT_ERROR';
-        const reason = upstreamFinishReason === 'length'
-          ? 'upstream_truncated_length'
-          : hadUnterminatedLine
-            ? 'unterminated_sse_line'
-            : invalidJsonEvents > 0
-              ? `malformed_sse_json_events:${invalidJsonEvents}`
-              : 'missing_upstream_done_or_finish_reason';
-        emitErrorAndAbort(controller, {outcome, reason, upstreamOk: false});
-        return;
-      }
+        if (!hasCleanFinish) {
+          const outcome = scanner.inProtocol ? 'INCOMPLETE_TOOL_CALL' : 'UPSTREAM_TRANSPORT_ERROR';
+          const reason = upstreamFinishReason === 'length'
+            ? 'upstream_truncated_length'
+            : hadUnterminatedLine
+              ? 'unterminated_sse_line'
+              : invalidJsonEvents > 0
+                ? `malformed_sse_json_events:${invalidJsonEvents}`
+                : 'missing_upstream_done_or_finish_reason';
+          emitErrorAndAbort(controller, {outcome, reason, upstreamOk: false});
+          return;
+        }
 
-      // Case 1: Pure plain text response (never entered BUFFERING_PROTOCOL)
-      if (streamState === 'LIVE_TEXT') {
-        drainLiveBuffer(controller, now(), {isEof: true});
-        if (streamState === 'LIVE_TEXT') {
+        scanner.flush();
+
+        if (!scanner.inProtocol) {
           const constraint = enforceHostConstraints({status: 'TEXT_RESPONSE_OK', calls: []}, reqCtx);
           if (!constraint.ok) {
             emitErrorAndAbort(controller, {outcome: constraint.outcome, reason: constraint.reason, upstreamOk: true});
@@ -520,72 +340,77 @@ export function createResponseTransform(
           });
           return;
         }
-      }
 
-      // Case 2: Protocol content buffered -> parse & validate ALL calls atomically!
-      const protoContent = protoParts.join('');
-      protoParts.length = 0;
-      const parsed = reqCtx.codec.parseCompleteContent(protoContent, reqCtx.toolMap);
+        // Entered protocol region -> parse & validate ALL calls atomically via the EXACT SAME codec parser!
+        const protoContent = protoParts.join('');
+        protoParts.length = 0;
+        const parsed = reqCtx.codec.parseProtocolRegion(protoContent, reqCtx.toolMap);
 
-      if (parsed.status !== 'TEXT_RESPONSE_OK' && parsed.status !== 'TOOL_CALL_VALIDATED') {
-        emitErrorAndAbort(controller, {
-          outcome: parsed.status,
-          reason: parsed.reason ?? 'protocol_or_schema_error',
-          upstreamOk: true,
-        });
-        return;
-      }
-
-      const constraint = enforceHostConstraints(parsed, reqCtx);
-      if (!constraint.ok) {
-        emitErrorAndAbort(controller, {outcome: constraint.outcome, reason: constraint.reason, upstreamOk: true});
-        return;
-      }
-
-      reqCtx.transition?.('VALIDATED');
-      if (parsed.text) {
-        const step = Math.max(256, emitChunkSize);
-        for (let pos = 0; pos < parsed.text.length; pos += step) {
-          emitDelta(controller, {content: parsed.text.slice(pos, pos + step)});
+        if (parsed.status !== 'TEXT_RESPONSE_OK' && parsed.status !== 'TOOL_CALL_VALIDATED') {
+          emitErrorAndAbort(controller, {
+            outcome: parsed.status,
+            reason: parsed.reason ?? 'protocol_or_schema_error',
+            upstreamOk: true,
+          });
+          return;
         }
-      }
 
-      const validatedCalls = parsed.calls ?? [];
-      for (let i = 0; i < validatedCalls.length; i++) {
-        emitChunkedToolCall(d => emitDelta(controller, d), i, validatedCalls[i], emitChunkSize);
-      }
+        const constraint = enforceHostConstraints(parsed, reqCtx);
+        if (!constraint.ok) {
+          emitErrorAndAbort(controller, {outcome: constraint.outcome, reason: constraint.reason, upstreamOk: true});
+          return;
+        }
 
-      const finalFinish = validatedCalls.length > 0 ? 'tool_calls' : (upstreamFinishReason || 'stop');
-      emitDelta(controller, {}, finalFinish);
-      if (lastUsage) {
-        enqueueChunk(controller, formatSSEUsageOnly({id: chunkId, created, model, usage: lastUsage}));
-      }
-      controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+        reqCtx.transition?.('VALIDATED');
+        if (parsed.text) {
+          const step = Math.max(256, emitChunkSize);
+          for (let pos = 0; pos < parsed.text.length; pos += step) {
+            emitDelta(controller, {content: parsed.text.slice(pos, pos + step)});
+          }
+        }
 
-      finishLifecycle('COMPLETED', {
-        outcome: parsed.status,
-        upstream_stream_ok: true,
-        local_synthesis_ok: true,
-        incomplete_abort: false,
-        finish_reason: finalFinish,
-        tool_calls: validatedCalls.map((c, idx) => ({
-          index: idx,
-          id: c.id,
-          name: c.name,
-          arg_bytes: c.argBytes,
-          arg_sha256: c.argSha256,
-          schema_valid: true,
-        })),
-      });
+        const validatedCalls = parsed.calls ?? [];
+        for (let i = 0; i < validatedCalls.length; i++) {
+          emitChunkedToolCall(d => emitDelta(controller, d), i, validatedCalls[i], emitChunkSize);
+        }
+
+        const finalFinish = validatedCalls.length > 0 ? 'tool_calls' : (upstreamFinishReason || 'stop');
+        emitDelta(controller, {}, finalFinish);
+        if (lastUsage) {
+          enqueueChunk(controller, formatSSEUsageOnly({id: chunkId, created, model, usage: lastUsage}));
+        }
+        controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+
+        finishLifecycle('COMPLETED', {
+          outcome: parsed.status,
+          upstream_stream_ok: true,
+          local_synthesis_ok: true,
+          incomplete_abort: false,
+          finish_reason: finalFinish,
+          tool_calls: validatedCalls.map((c, idx) => ({
+            index: idx,
+            id: c.id,
+            name: c.name,
+            arg_bytes: c.argBytes,
+            arg_sha256: c.argSha256,
+            schema_valid: true,
+          })),
+        });
+      } catch (err) {
+        emitErrorAndAbort(controller, {
+          outcome: 'UPSTREAM_TRANSPORT_ERROR',
+          reason: `stream_flush_exception:${err?.message ?? 'unknown'}`,
+          upstreamOk: false,
+        });
+      }
     },
     cancel(reason) {
-      liveBuf = '';
       protoParts.length = 0;
       finishLifecycle('CANCELLED', {
         outcome: 'UPSTREAM_TRANSPORT_ERROR',
         upstream_stream_ok: false,
         local_synthesis_ok: false,
-        incomplete_abort: streamState === 'BUFFERING_PROTOCOL',
+        incomplete_abort: scanner.inProtocol,
         cancelled: true,
         cancel_reason: String(reason ?? 'cancelled'),
         tool_calls: [],
@@ -598,7 +423,7 @@ export function transformNonStreamingJson(data, reqCtx, {onSummary = null, onLif
   const choices = Array.isArray(data?.choices) ? data.choices : [];
   if (choices.length === 0) {
     onLifecycleEnd?.('COMPLETED');
-    return {ok: true, data};
+    return {ok: true, status: 200, data};
   }
   const choice = choices[0];
   const msg = choice.message && typeof choice.message === 'object' ? choice.message : {};
@@ -613,7 +438,7 @@ export function transformNonStreamingJson(data, reqCtx, {onSummary = null, onLif
       },
     };
     onSummary?.({requestId: reqCtx.requestId, outcome: 'INCOMPLETE_TOOL_CALL', upstream_stream_ok: false, local_synthesis_ok: false});
-    return {ok: false, error: err};
+    return {ok: false, status: 422, error: err};
   }
 
   const parsed = reqCtx.codec.parseCompleteContent(content, reqCtx.toolMap);
@@ -627,7 +452,7 @@ export function transformNonStreamingJson(data, reqCtx, {onSummary = null, onLif
       },
     };
     onSummary?.({requestId: reqCtx.requestId, outcome: parsed.status, upstream_stream_ok: true, local_synthesis_ok: false});
-    return {ok: false, error: err};
+    return {ok: false, status: 422, error: err};
   }
 
   const constraint = enforceHostConstraints(parsed, reqCtx);
@@ -641,7 +466,7 @@ export function transformNonStreamingJson(data, reqCtx, {onSummary = null, onLif
       },
     };
     onSummary?.({requestId: reqCtx.requestId, outcome: constraint.outcome, upstream_stream_ok: true, local_synthesis_ok: false});
-    return {ok: false, error: err};
+    return {ok: false, status: 422, error: err};
   }
 
   const nextMsg = {...msg};
@@ -667,5 +492,5 @@ export function transformNonStreamingJson(data, reqCtx, {onSummary = null, onLif
     finish_reason: finalFinish,
     tool_calls: calls.map((c, idx) => ({index: idx, id: c.id, name: c.name, arg_bytes: c.argBytes, arg_sha256: c.argSha256, schema_valid: true})),
   });
-  return {ok: true, data: out};
+  return {ok: true, status: 200, data: out};
 }

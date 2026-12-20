@@ -1,12 +1,16 @@
-// Strict incremental UTF-8 SSE line/event parser and chunk serializer.
-// Tracks incomplete trailing lines/events so abnormal EOF is never misclassified as clean completion.
+// Strict bounded UTF-8 SSE line/event parser and chunk serializer (P2.3).
+// Enforces maxEventBytes on incomplete lines/events so a runaway no-newline chunk cannot OOM.
+
+export const DEFAULT_MAX_SSE_EVENT_BYTES = 4 * 1024 * 1024; // 4 MiB per SSE event
 
 export class IncrementalSSEParser {
-  constructor() {
+  constructor({maxEventBytes = DEFAULT_MAX_SSE_EVENT_BYTES} = {}) {
     this._decoder = new TextDecoder('utf-8', {fatal: false});
     this._lineBuf = '';
     this._dataLines = [];
-    this.malformedEvents = 0;
+    this._pendingEventBytes = 0;
+    this.maxEventBytes = Math.max(4096, maxEventBytes);
+    this.overflowed = false;
   }
 
   _consumeLine(rawLine, outEvents) {
@@ -15,6 +19,7 @@ export class IncrementalSSEParser {
       if (this._dataLines.length > 0) {
         outEvents.push(this._dataLines.join('\n'));
         this._dataLines = [];
+        this._pendingEventBytes = 0;
       }
       return;
     }
@@ -22,30 +27,41 @@ export class IncrementalSSEParser {
     if (line.startsWith('data:')) {
       let val = line.slice(5);
       if (val.startsWith(' ')) val = val.slice(1);
+      this._pendingEventBytes += Buffer.byteLength(val, 'utf8');
+      if (this._pendingEventBytes > this.maxEventBytes) {
+        this.overflowed = true;
+        this._dataLines = [];
+        return;
+      }
       this._dataLines.push(val);
     }
   }
 
   push(uint8Chunk) {
+    if (this.overflowed) return [];
     const text = typeof uint8Chunk === 'string'
       ? uint8Chunk
       : this._decoder.decode(uint8Chunk, {stream: true});
     const outEvents = [];
     this._lineBuf += text;
+    if (Buffer.byteLength(this._lineBuf, 'utf8') + this._pendingEventBytes > this.maxEventBytes) {
+      this.overflowed = true;
+      this._lineBuf = '';
+      this._dataLines = [];
+      return [];
+    }
     let nlIdx;
     while ((nlIdx = this._lineBuf.indexOf('\n')) >= 0) {
       const line = this._lineBuf.slice(0, nlIdx);
       this._lineBuf = this._lineBuf.slice(nlIdx + 1);
       this._consumeLine(line, outEvents);
+      if (this.overflowed) return [];
     }
     return outEvents;
   }
 
-  hasPendingIncompleteData() {
-    return this._lineBuf.trim().length > 0 || this._dataLines.length > 0;
-  }
-
   flush() {
+    if (this.overflowed) return {events: [], hadUnterminatedLine: true, overflowed: true};
     const outEvents = [];
     const rest = this._decoder.decode();
     if (rest) this._lineBuf += rest;
@@ -58,7 +74,8 @@ export class IncrementalSSEParser {
       outEvents.push(this._dataLines.join('\n'));
       this._dataLines = [];
     }
-    return {events: outEvents, hadUnterminatedLine};
+    this._pendingEventBytes = 0;
+    return {events: outEvents, hadUnterminatedLine, overflowed: this.overflowed};
   }
 }
 
