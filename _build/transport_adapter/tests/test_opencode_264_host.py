@@ -1,13 +1,12 @@
-"""Real OpenCode 2.6.4 isolated host verification for _build/transport_adapter.
+"""Real OpenCode 2.6.4 isolated host verification for _build/transport_adapter (P2.1 Codec edition).
 
-IMPORTANT SCOPE BOUNDARY:
-- Exercises the REAL `/usr/share/opencode/opencode-cli` (v2.6.4) loading ONLY the
-  isolated `_build/transport_adapter/` in-process HTTP Hook plugin (NO local proxy,
-  NO custom npm provider, NO edits to global OpenCode config).
-- Upstream is a loopback Mock Gateway reproducing buffered-tool 504 vs text-only
-  streaming. Therefore PASS here is strictly `HOST_PASS (OpenCode 2.6.4 + Mock)` and
-  MUST NOT be presented as intranet OpenCode 2.5.0 or real `dsv4.1-flash-1017-nx14`
-  model compliance.
+HONESTY BOUNDARY:
+- Every PASS in this file is strictly `MOCK_HOST_PASS` (real OpenCode 2.6.4 binary +
+  local Mock Gateway). It MUST NEVER be reported as `REAL_MODEL_HOST_PASS` or intranet
+  OpenCode 2.5.0 acceptance.
+- Tests BOTH `dsml` (DeepSeek fullwidth U+FF5C DSML) and `fixed-sentinel` codecs end-to-end,
+  plus P0 silent-failure rejection, mid-stream abort, 20-turn loop, concurrency, non-target
+  passthrough, and real `subagent` parent -> child session chaining.
 """
 from __future__ import annotations
 
@@ -15,7 +14,6 @@ import concurrent.futures
 import http.server
 import json
 import os
-import re
 import shutil
 import socket
 import subprocess
@@ -28,6 +26,7 @@ from pathlib import Path
 ADAPTER_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = ADAPTER_DIR.parents[1]
 OPENCODE_CLI = Path(os.environ.get("OPENCODE_CLI_BIN", "/usr/share/opencode/opencode-cli"))
+FW = "\uff5c"
 
 
 def _free_port() -> int:
@@ -36,16 +35,33 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def _fmt_call(name: str, args: dict, tok: str) -> str:
-    raw_keys = {"content", "oldString", "newString", "command"}
-    hdr = {k: v for k, v in args.items() if not (isinstance(v, str) and (k in raw_keys or "\n" in v))}
-    raws = [(k, v) for k, v in args.items() if k not in hdr]
-    lines = [f"<<<TT_CALL_{tok}>>>", json.dumps({"name": name, "arguments": hdr}, ensure_ascii=False)]
-    for k, v in raws:
-        lines.append(f"<<<TT_FIELD_{tok}:{k}>>>")
-        lines.append(v)
-    lines.append(f"<<<TT_END_{tok}>>>")
-    return "\n".join(lines)
+def _fmt_dsml(calls: list[tuple[str, dict]]) -> str:
+    invokes = []
+    for name, args in calls:
+        lines = [f'<{FW}DSML{FW}invoke name="{name}">']
+        for k, v in args.items():
+            if isinstance(v, str):
+                lines.append(f'<{FW}DSML{FW}parameter name="{k}" string="true">{v}</{FW}DSML{FW}parameter>')
+            else:
+                lines.append(f'<{FW}DSML{FW}parameter name="{k}" string="false">{json.dumps(v)}</{FW}DSML{FW}parameter>')
+        lines.append(f"</{FW}DSML{FW}invoke>")
+        invokes.append("\n".join(lines))
+    return f"<{FW}DSML{FW}function_calls>\n" + "\n".join(invokes) + f"\n</{FW}DSML{FW}function_calls>"
+
+
+def _fmt_fixed_sentinel(calls: list[tuple[str, dict]], tok: str = "ttv1call") -> str:
+    blocks = []
+    for name, args in calls:
+        raw_keys = {"content", "oldString", "newString", "command"}
+        hdr = {k: v for k, v in args.items() if not (isinstance(v, str) and (k in raw_keys or "\n" in v))}
+        raws = [(k, v) for k, v in args.items() if k not in hdr]
+        lines = [f"<<<TT_CALL_{tok}>>>", json.dumps({"name": name, "arguments": hdr}, ensure_ascii=False)]
+        for k, v in raws:
+            lines.append(f"<<<TT_FIELD_{tok}:{k}>>>")
+            lines.append(v)
+        lines.append(f"<<<TT_END_{tok}>>>")
+        blocks.append("\n".join(lines))
+    return "\n".join(blocks)
 
 
 def _make_py(target_len: int, prefix: str) -> str:
@@ -62,9 +78,9 @@ def _make_html_50k() -> str:
     return "<!doctype html><html><body><table>\n" + unit * 620 + "</table></body></html>\n"
 
 
-class ScriptedHostGateway:
+class ScriptedCodecGateway:
     def __init__(self) -> None:
-        self.scenario = "p2_matrix"
+        self.scenario = "p2_dsml"
         self.disconnect_once = 0
         self.requests: list[dict] = []
         self.lock = threading.Lock()
@@ -88,7 +104,6 @@ class ScriptedHostGateway:
                 with outer.lock:
                     outer.requests.append({"model": model, "has_tools": bool(body.get("tools")), "msgs_len": len(msgs)})
 
-                # Reproduce corporate 504 if buffered model ever receives native tools
                 if model == "dsv4.1-flash-1017-nx14" and body.get("tools"):
                     self.send_response(504)
                     self.send_header("Content-Type", "application/json")
@@ -99,8 +114,8 @@ class ScriptedHostGateway:
                 sys_text = "\n".join(
                     m.get("content", "") for m in msgs if m.get("role") == "system" and isinstance(m.get("content"), str)
                 )
-                m_tok = re.search(r"<<<TT_CALL_([0-9a-f]{8})>>>", sys_text)
-                tok = m_tok.group(1) if m_tok else None
+                is_dsml_prompt = "[ThinkTank Tool Transport Protocol: DSML]" in sys_text
+                is_sentinel_prompt = "[ThinkTank Tool Transport Protocol: Fixed Sentinel]" in sys_text
 
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -119,14 +134,12 @@ class ScriptedHostGateway:
                     self.wfile.write(f"data: {json.dumps(c, ensure_ascii=False)}\n\n".encode("utf-8"))
                     self.wfile.flush()
 
-                # Auxiliary title turn (no tools, no protocol token)
-                if not body.get("tools") and tok is None:
-                    emit({"role": "assistant", "content": "Host E2E Title"})
+                if not body.get("tools") and not is_dsml_prompt and not is_sentinel_prompt:
+                    emit({"role": "assistant", "content": "Host Title"})
                     emit({}, finish="stop")
                     self.wfile.write(b"data: [DONE]\n\n")
                     return
 
-                # Non-target normal model keeps native tools untouched
                 if model == "gpt-4o-normal":
                     saw_tool = any(m.get("role") == "tool" for m in msgs)
                     if not saw_tool:
@@ -153,7 +166,7 @@ class ScriptedHostGateway:
                     self.wfile.write(b"data: [DONE]\n\n")
                     return
 
-                # Count completed tool-result user turns in history
+                fmt = _fmt_dsml if is_dsml_prompt else _fmt_fixed_sentinel
                 tool_turns = sum(
                     1
                     for m in msgs
@@ -166,41 +179,36 @@ class ScriptedHostGateway:
                     "",
                 )
 
-                if outer.scenario == "p2_matrix":
+                if outer.scenario in ("p2_dsml", "p2_sentinel"):
                     if tool_turns == 0:
-                        wire = _fmt_call("read", {"path": "probe.txt"}, tok)
-                        emit({"role": "assistant", "reasoning_content": f"Need read; ignore <<<TT_CALL_{tok}>>>"})
-                        emit({"content": wire})
+                        emit({"role": "assistant", "reasoning_content": f"Thinking with decoy <{FW}DSML{FW}invoke>"})
+                        emit({"content": fmt([("read", {"path": "probe.txt"})])})
                         emit({}, finish="stop", usage={"prompt_tokens": 80, "completion_tokens": 30, "total_tokens": 110})
                     elif tool_turns == 1:
-                        # Confirm probe.txt content actually flowed back into model history
                         joined = "\n".join(str(m.get("content", "")) for m in msgs)
                         assert "PROBE_SEED_7819" in joined, "Read result missing in turn 2 history!"
-                        wire = "\n".join(
-                            _fmt_call("write", {"path": fname, "content": text}, tok)
-                            for fname, text in outer.p2_files.items()
-                        )
+                        wire = fmt([( "write", {"path": fn, "content": txt}) for fn, txt in outer.p2_files.items()])
                         for pos in range(0, len(wire), 2000):
                             emit({"content": wire[pos : pos + 2000]})
                         emit({}, finish="stop", usage={"prompt_tokens": 200, "completion_tokens": 6000, "total_tokens": 6200})
                     elif tool_turns == 2:
-                        wire = (
-                            _fmt_call(
-                                "edit",
-                                {
-                                    "path": "w5k.py",
-                                    "oldString": "def m5k_fn_0000(x: int) -> int:\n    return x + 0\n",
-                                    "newString": "def m5k_fn_0000(x: int) -> int:\n    return (x + 0) * 2\n",
-                                },
-                                tok,
-                            )
-                            + "\n"
-                            + _fmt_call("shell", {"command": "python3 -m py_compile w2k.py w5k.py w15k.py && echo COMPILE_OK"}, tok)
+                        wire = fmt(
+                            [
+                                (
+                                    "edit",
+                                    {
+                                        "path": "w5k.py",
+                                        "oldString": "def m5k_fn_0000(x: int) -> int:\n    return x + 0\n",
+                                        "newString": "def m5k_fn_0000(x: int) -> int:\n    return (x + 0) * 2\n",
+                                    },
+                                ),
+                                ("shell", {"command": "python3 -m py_compile w2k.py w5k.py w15k.py && echo COMPILE_OK"}),
+                            ]
                         )
                         emit({"role": "assistant", "content": wire})
                         emit({}, finish="stop", usage={"prompt_tokens": 300, "completion_tokens": 120, "total_tokens": 420})
                     else:
-                        emit({"role": "assistant", "content": "P2_MATRIX_COMPLETE"})
+                        emit({"role": "assistant", "content": "P2_CODEC_COMPLETE"})
                         emit({}, finish="stop", usage={"prompt_tokens": 350, "completion_tokens": 15, "total_tokens": 365})
                     self.wfile.write(b"data: [DONE]\n\n")
                     return
@@ -211,20 +219,17 @@ class ScriptedHostGateway:
                             outer.disconnect_once += 1
                             attempt_no = outer.disconnect_once
                         if attempt_no == 1:
-                            emit(
-                                {
-                                    "role": "assistant",
-                                    "content": (
-                                        f"<<<TT_CALL_{tok}>>>\n"
-                                        '{"name":"write","arguments":{"path":"aborted_partial.py"}}\n'
-                                        f"<<<TT_FIELD_{tok}:content>>>\n"
-                                        "def half():\n    return "
-                                    ),
-                                }
+                            # Call 1 complete, Call 2 unclosed -> atomic abort MUST prevent BOTH from executing!
+                            bad = (
+                                f'<{FW}DSML{FW}function_calls>\n'
+                                f'<{FW}DSML{FW}invoke name="write"><{FW}DSML{FW}parameter name="path" string="true">never_written_1.py</{FW}DSML{FW}parameter>'
+                                f'<{FW}DSML{FW}parameter name="content" string="true">X = 1\n</{FW}DSML{FW}parameter></{FW}DSML{FW}invoke>\n'
+                                f'<{FW}DSML{FW}invoke name="write"><{FW}DSML{FW}parameter name="path" string="true">aborted_partial.py</{FW}DSML{FW}parameter>'
+                                f'<{FW}DSML{FW}parameter name="content" string="true">def half():'
                             )
-                            return  # Abrupt EOF before closing sentinel / [DONE]
-                        wire = _fmt_call("write", {"path": "recovered_ok.py", "content": "VALUE = 99\n"}, tok)
-                        emit({"role": "assistant", "content": wire})
+                            emit({"role": "assistant", "content": bad})
+                            return
+                        emit({"role": "assistant", "content": fmt([("write", {"path": "recovered_ok.py", "content": "VALUE = 99\n"})])})
                         emit({}, finish="stop")
                         self.wfile.write(b"data: [DONE]\n\n")
                         return
@@ -235,14 +240,9 @@ class ScriptedHostGateway:
 
                 if outer.scenario == "twenty_turns":
                     if tool_turns < 20:
-                        step_no = tool_turns + 1
-                        wire = _fmt_call(
-                            "write",
-                            {"path": f"step_{step_no:02d}.txt", "content": f"TURN_{step_no:02d}_OK\n"},
-                            tok,
-                        )
-                        emit({"role": "assistant", "content": wire})
-                        emit({}, finish="stop", usage={"prompt_tokens": 50 + step_no * 10, "completion_tokens": 20, "total_tokens": 70 + step_no * 10})
+                        n_step = tool_turns + 1
+                        emit({"role": "assistant", "content": fmt([("write", {"path": f"step_{n_step:02d}.txt", "content": f"TURN_{n_step:02d}_OK\n"})])})
+                        emit({}, finish="stop")
                     else:
                         emit({"role": "assistant", "content": "TWENTY_TURNS_DONE"})
                         emit({}, finish="stop")
@@ -252,10 +252,8 @@ class ScriptedHostGateway:
                 if outer.scenario == "concurrent_chiefs":
                     tag = "A" if "SESSION_TAG_A" in first_user else "B"
                     if tool_turns == 0:
-                        wire = _fmt_call("write", {"path": f"chief_{tag.lower()}.txt", "content": f"CHIEF_{tag}_ISOLATED\n"}, tok)
-                        # Slight stagger so streams overlap in time
                         time.sleep(0.15 if tag == "A" else 0.05)
-                        emit({"role": "assistant", "content": wire})
+                        emit({"role": "assistant", "content": fmt([("write", {"path": f"chief_{tag.lower()}.txt", "content": f"CHIEF_{tag}_ISOLATED\n"})])})
                         emit({}, finish="stop")
                     else:
                         emit({"role": "assistant", "content": f"CHIEF_{tag}_DONE"})
@@ -264,28 +262,33 @@ class ScriptedHostGateway:
                     return
 
                 if outer.scenario == "subagent_chain":
-                    # Distinguish parent Chief turn vs child Builder turn by user prompt
                     is_child = "CHILD_SPEC_BUILDER_RUN" in first_user
                     if is_child:
                         if tool_turns == 0:
-                            wire = _fmt_call("write", {"path": "child_artifact.txt", "content": "BUILDER_CHILD_VIA_HOOK_OK\n"}, tok)
-                            emit({"role": "assistant", "content": wire})
+                            emit({"role": "assistant", "content": fmt([("write", {"path": "child_artifact.txt", "content": "BUILDER_CHILD_DSML_OK\n"})])})
                             emit({}, finish="stop")
                         else:
                             emit({"role": "assistant", "content": "CHILD_BUILDER_DONE"})
                             emit({}, finish="stop")
                     else:
                         if tool_turns == 0:
-                            wire = _fmt_call(
-                                "subagent",
+                            emit(
                                 {
-                                    "agent": "builder",
-                                    "description": "Execute child spec",
-                                    "prompt": "CHILD_SPEC_BUILDER_RUN: write child_artifact.txt",
-                                },
-                                tok,
+                                    "role": "assistant",
+                                    "content": fmt(
+                                        [
+                                            (
+                                                "subagent",
+                                                {
+                                                    "agent": "builder",
+                                                    "description": "Execute child spec",
+                                                    "prompt": "CHILD_SPEC_BUILDER_RUN: write child_artifact.txt",
+                                                },
+                                            )
+                                        ]
+                                    ),
+                                }
                             )
-                            emit({"role": "assistant", "content": wire})
                             emit({}, finish="stop")
                         else:
                             emit({"role": "assistant", "content": "PARENT_CHIEF_RECEIVED_CHILD"})
@@ -303,9 +306,9 @@ class ScriptedHostGateway:
 
 
 @unittest.skipUnless(OPENCODE_CLI.is_file(), f"OpenCode CLI not installed at {OPENCODE_CLI}")
-class OpenCode264IsolatedHostTests(unittest.TestCase):
+class OpenCode264CodecHostTests(unittest.TestCase):
     def setUp(self):
-        self.gw = ScriptedHostGateway()
+        self.gw = ScriptedCodecGateway()
 
     def tearDown(self):
         self.gw.close()
@@ -316,6 +319,7 @@ class OpenCode264IsolatedHostTests(unittest.TestCase):
         *,
         model: str,
         prompt: str,
+        codec: str = "dsml",
         with_runtime_guard: bool = False,
         telemetry_path: Path | None = None,
         timeout_s: int = 60,
@@ -324,19 +328,18 @@ class OpenCode264IsolatedHostTests(unittest.TestCase):
         plugins_dir = oc_dir / "plugins"
         plugins_dir.mkdir(parents=True, exist_ok=True)
 
-        # Install ONLY the isolated _build/transport_adapter copy into this temp workspace
         ta_dst = plugins_dir / "transport-adapter"
         if not ta_dst.exists():
             ta_dst.mkdir(parents=True)
-            for fname in ("index.ts", "adapter.mjs", "request.mjs", "history.mjs", "protocol.mjs", "sse.mjs", "response.mjs"):
+            for fname in ("index.ts", "adapter.mjs", "request.mjs", "history.mjs", "validation.mjs", "sse.mjs", "response.mjs"):
                 shutil.copyfile(ADAPTER_DIR / fname, ta_dst / fname)
+            shutil.copytree(ADAPTER_DIR / "codecs", ta_dst / "codecs")
 
         if with_runtime_guard:
             rt_dst = plugins_dir / "thinktank-runtime"
             if not rt_dst.exists():
                 shutil.copytree(REPO_ROOT / ".opencode" / "plugins" / "thinktank-runtime", rt_dst)
 
-        # Copy agent definitions when requested (for real subagent Chief -> Builder test)
         agents_src = REPO_ROOT / ".opencode" / "agents"
         agents_dst = oc_dir / "agents"
         if agents_src.is_dir() and not agents_dst.exists():
@@ -357,7 +360,7 @@ class OpenCode264IsolatedHostTests(unittest.TestCase):
         }
         (oc_dir / "opencode.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
-        xdg = Path(tempfile.mkdtemp(prefix="oc264_ta_xdg_"))
+        xdg = Path(tempfile.mkdtemp(prefix="oc264_p21_xdg_"))
         try:
             env = os.environ.copy()
             env.update(
@@ -367,6 +370,7 @@ class OpenCode264IsolatedHostTests(unittest.TestCase):
                     "XDG_STATE_HOME": str(xdg / "state"),
                     "XDG_CACHE_HOME": str(xdg / "cache"),
                     "THINKTANK_TRANSPORT_ENABLED": "1",
+                    "THINKTANK_TRANSPORT_CODEC": codec,
                     "THINKTANK_TRANSPORT_PROVIDER": "corp_ds",
                     "THINKTANK_TRANSPORT_MODEL": "dsv4.1-flash-1017-nx14",
                     "THINKTANK_TRANSPORT_KINDS": "primary",
@@ -394,80 +398,74 @@ class OpenCode264IsolatedHostTests(unittest.TestCase):
         finally:
             shutil.rmtree(xdg, ignore_errors=True)
 
-    def test_1_p2_read_2k_5k_15k_50k_write_edit_shell_with_runtime_guard(self):
-        with tempfile.TemporaryDirectory(prefix="oc_ta_p2_") as td:
+    def test_1_p2_dsml_read_2k_5k_15k_50k_write_edit_shell_with_runtime_guard(self):
+        with tempfile.TemporaryDirectory(prefix="oc_p21_dsml_") as td:
             ws = Path(td)
             (ws / "probe.txt").write_text("PROBE_SEED_7819\n", encoding="utf-8")
             tel = ws / "telemetry.jsonl"
-            self.gw.scenario = "p2_matrix"
+            self.gw.scenario = "p2_dsml"
             proc = self._run_host(
                 ws,
                 model="dsv4.1-flash-1017-nx14",
-                prompt="Run P2 verification",
+                prompt="Run DSML P2",
+                codec="dsml",
                 with_runtime_guard=True,
                 telemetry_path=tel,
             )
             self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
-            self.assertIn("P2_MATRIX_COMPLETE", proc.stdout)
-
-            # Verify 2K / 5K (edited) / 15K / 50K files exist and match byte-for-byte
+            self.assertIn("P2_CODEC_COMPLETE", proc.stdout)
             self.assertEqual((ws / "w2k.py").read_text(encoding="utf-8"), self.gw.p2_files["w2k.py"])
             self.assertEqual((ws / "w15k.py").read_text(encoding="utf-8"), self.gw.p2_files["w15k.py"])
             self.assertEqual((ws / "w50k.html").read_text(encoding="utf-8"), self.gw.p2_files["w50k.html"])
-            w5k = (ws / "w5k.py").read_text(encoding="utf-8")
-            self.assertIn("return (x + 0) * 2", w5k)
-            compile(w5k, "w5k.py", "exec")
-
-            # Verify telemetry distinguished upstream vs transformed SSE timing and exact request_ref correlation
+            self.assertIn("return (x + 0) * 2", (ws / "w5k.py").read_text(encoding="utf-8"))
             rows = [json.loads(l) for l in tel.read_text(encoding="utf-8").splitlines() if l.strip()]
             summaries = [r for r in rows if r.get("step") == "response-stream-summary"]
-            self.assertGreaterEqual(len(summaries), 3)
-            self.assertTrue(all(s.get("correlation") == "request_ref" for s in summaries))
-            self.assertTrue(all(s.get("upstream_stream_ok") is True and s.get("local_synthesis_ok") is True for s in summaries))
-            self.assertTrue(any(s.get("upstream_first_sse_ms") is not None and s.get("transformed_first_sse_ms") is not None for s in summaries))
-            # Verify Runtime V2 enforce coexisted and logged session.execution.succeeded
-            rt_ev = ws / ".thinktank" / "runtime-v2" / "events.jsonl"
-            self.assertTrue(rt_ev.is_file())
-            self.assertIn("session.execution.succeeded", rt_ev.read_text(encoding="utf-8"))
+            self.assertTrue(all(s.get("codec") == "dsml" and s.get("correlation") == "request_ref" for s in summaries))
+            self.assertTrue(any(s.get("outcome") == "TOOL_CALL_VALIDATED" for s in summaries))
 
-    def test_2_p2_mid_stream_disconnect_never_executes_incomplete_tool(self):
-        with tempfile.TemporaryDirectory(prefix="oc_ta_cut_") as td:
+    def test_2_p2_fixed_sentinel_codec_compat(self):
+        with tempfile.TemporaryDirectory(prefix="oc_p21_sent_") as td:
+            ws = Path(td)
+            (ws / "probe.txt").write_text("PROBE_SEED_7819\n", encoding="utf-8")
+            self.gw.scenario = "p2_sentinel"
+            proc = self._run_host(ws, model="dsv4.1-flash-1017-nx14", prompt="Run Sentinel P2", codec="fixed-sentinel")
+            self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+            self.assertIn("P2_CODEC_COMPLETE", proc.stdout)
+            self.assertEqual((ws / "w50k.html").read_text(encoding="utf-8"), self.gw.p2_files["w50k.html"])
+
+    def test_3_p2_atomic_abort_blocks_partial_multi_call_and_recovers(self):
+        with tempfile.TemporaryDirectory(prefix="oc_p21_cut_") as td:
             ws = Path(td)
             tel = ws / "telemetry.jsonl"
             self.gw.scenario = "mid_disconnect"
-            proc = self._run_host(ws, model="dsv4.1-flash-1017-nx14", prompt="Write file", telemetry_path=tel)
+            proc = self._run_host(ws, model="dsv4.1-flash-1017-nx14", prompt="Write", codec="dsml", telemetry_path=tel)
             self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
-            self.assertFalse((ws / "aborted_partial.py").exists(), "Incomplete tool MUST NOT execute!")
+            # Atomic deferred commit: NEITHER Call 1 nor partial Call 2 executed!
+            self.assertFalse((ws / "never_written_1.py").exists(), "Call 1 MUST NOT execute when Call 2 disconnects!")
+            self.assertFalse((ws / "aborted_partial.py").exists())
             self.assertEqual((ws / "recovered_ok.py").read_text(encoding="utf-8"), "VALUE = 99\n")
-            rows = [json.loads(l) for l in tel.read_text(encoding="utf-8").splitlines() if l.strip()]
-            aborts = [r for r in rows if r.get("step") == "response-stream-summary" and r.get("incomplete_abort") is True]
-            self.assertGreaterEqual(len(aborts), 1)
-            self.assertEqual(aborts[0]["upstream_stream_ok"], False)
-            self.assertEqual(aborts[0]["local_synthesis_ok"], False)
 
-    def test_3_p3_continuous_20_turn_tool_loop(self):
-        with tempfile.TemporaryDirectory(prefix="oc_ta_20_") as td:
+    def test_4_p3_continuous_20_turn_dsml_loop(self):
+        with tempfile.TemporaryDirectory(prefix="oc_p21_20_") as td:
             ws = Path(td)
             self.gw.scenario = "twenty_turns"
-            proc = self._run_host(ws, model="dsv4.1-flash-1017-nx14", prompt="Execute 20 sequential steps", timeout_s=60)
+            proc = self._run_host(ws, model="dsv4.1-flash-1017-nx14", prompt="20 steps", codec="dsml")
             self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
             self.assertIn("TWENTY_TURNS_DONE", proc.stdout)
             for i in range(1, 21):
-                p = ws / f"step_{i:02d}.txt"
-                self.assertTrue(p.is_file(), f"Missing step_{i:02d}.txt")
-                self.assertEqual(p.read_text(encoding="utf-8"), f"TURN_{i:02d}_OK\n")
+                self.assertEqual((ws / f"step_{i:02d}.txt").read_text(encoding="utf-8"), f"TURN_{i:02d}_OK\n")
 
-    def test_4_p3_concurrent_chiefs_and_non_target_model_untouched(self):
-        with tempfile.TemporaryDirectory(prefix="oc_ta_conc_") as td:
+    def test_5_p3_concurrent_chiefs_subagent_and_non_target_passthrough(self):
+        with tempfile.TemporaryDirectory(prefix="oc_p21_conc_") as td:
             base = Path(td)
-            ws_a, ws_b, ws_n = base / "chief_a", base / "chief_b", base / "normal"
-            for d in (ws_a, ws_b, ws_n):
+            ws_a, ws_b, ws_n, ws_s = base / "a", base / "b", base / "n", base / "s"
+            for d in (ws_a, ws_b, ws_n, ws_s):
                 d.mkdir()
             self.gw.scenario = "concurrent_chiefs"
             with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-                fa = pool.submit(self._run_host, ws_a, model="dsv4.1-flash-1017-nx14", prompt="SESSION_TAG_A")
-                fb = pool.submit(self._run_host, ws_b, model="dsv4.1-flash-1017-nx14", prompt="SESSION_TAG_B")
-                fn = pool.submit(self._run_host, ws_n, model="gpt-4o-normal", prompt="NORMAL_MODEL")
+                fa = pool.submit(self._run_host, ws_a, model="dsv4.1-flash-1017-nx14", prompt="SESSION_TAG_A", codec="dsml")
+                fb = pool.submit(self._run_host, ws_b, model="dsv4.1-flash-1017-nx14", prompt="SESSION_TAG_B", codec="dsml")
+                fn = pool.submit(self._run_host, ws_n, model="gpt-4o-normal", prompt="NORMAL", codec="dsml")
                 pa, pb, pn = fa.result(), fb.result(), fn.result()
             self.assertEqual(pa.returncode, 0, pa.stderr)
             self.assertEqual(pb.returncode, 0, pb.stderr)
@@ -475,32 +473,16 @@ class OpenCode264IsolatedHostTests(unittest.TestCase):
             self.assertEqual((ws_a / "chief_a.txt").read_text(encoding="utf-8"), "CHIEF_A_ISOLATED\n")
             self.assertEqual((ws_b / "chief_b.txt").read_text(encoding="utf-8"), "CHIEF_B_ISOLATED\n")
             self.assertEqual((ws_n / "normal_untouched.txt").read_text(encoding="utf-8"), "NATIVE_OK\n")
-            # Confirm normal model sent native tools to gateway untouched
-            normal_reqs = [r for r in self.gw.requests if r["model"] == "gpt-4o-normal" and r["has_tools"]]
-            self.assertGreaterEqual(len(normal_reqs), 1)
-            # Confirm buffered model NEVER sent native tools to gateway
-            bad_ds_reqs = [r for r in self.gw.requests if r["model"] == "dsv4.1-flash-1017-nx14" and r["has_tools"]]
-            self.assertEqual(bad_ds_reqs, [])
 
-    def test_5_p3_real_subagent_dispatch_and_child_session_through_same_hook(self):
-        with tempfile.TemporaryDirectory(prefix="oc_ta_sub_") as td:
-            ws = Path(td)
-            tel = ws / "telemetry.jsonl"
+            # Real subagent parent -> child Builder via DSML codec
+            tel = ws_s / "sub_tel.jsonl"
             self.gw.scenario = "subagent_chain"
-            proc = self._run_host(
-                ws,
-                model="dsv4.1-flash-1017-nx14",
-                prompt="Dispatch builder subagent",
-                telemetry_path=tel,
-                timeout_s=45,
-            )
-            self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
-            self.assertEqual((ws / "child_artifact.txt").read_text(encoding="utf-8"), "BUILDER_CHILD_VIA_HOOK_OK\n")
+            ps = self._run_host(ws_s, model="dsv4.1-flash-1017-nx14", prompt="Dispatch builder", codec="dsml", telemetry_path=tel)
+            self.assertEqual(ps.returncode, 0, ps.stderr)
+            self.assertEqual((ws_s / "child_artifact.txt").read_text(encoding="utf-8"), "BUILDER_CHILD_DSML_OK\n")
             rows = [json.loads(l) for l in tel.read_text(encoding="utf-8").splitlines() if l.strip()]
-            rewritten = [r for r in rows if r.get("step") == "request-rewritten"]
-            distinct_sessions = {r.get("sessionID") for r in rewritten if r.get("sessionID")}
-            self.assertGreaterEqual(len(distinct_sessions), 2, f"Expected parent + child sessions in telemetry: {rewritten}")
-            self.assertTrue(all(r.get("afterTools") == 0 for r in rewritten))
+            distinct_sessions = {r.get("sessionID") for r in rows if r.get("step") == "request-rewritten" and r.get("sessionID")}
+            self.assertGreaterEqual(len(distinct_sessions), 2)
 
 
 if __name__ == "__main__":

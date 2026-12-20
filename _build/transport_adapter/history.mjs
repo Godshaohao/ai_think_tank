@@ -1,6 +1,5 @@
-// Bidirectional multi-turn history conversion for assistant.tool_calls and role:tool.
-// Preserves original system prompts, Agent instructions, business context, and reasoning_content.
-import {formatToolCallAsText} from './protocol.mjs';
+// Codec-consistent bidirectional history conversion for assistant.tool_calls and role:tool.
+// Preserves host system prompts, Agent knowledge, Compaction summaries, and reasoning_content.
 
 function contentToText(content) {
   if (content === null || content === undefined) return '';
@@ -19,10 +18,10 @@ function contentToText(content) {
   return JSON.stringify(content);
 }
 
-export function convertMessagesForTextProtocol(
+export function convertMessagesForCodec(
   rawMessages,
   protocolPrompt,
-  tok,
+  codec,
   {preserveReasoningContent = true} = {},
 ) {
   const out = [];
@@ -34,6 +33,7 @@ export function convertMessagesForTextProtocol(
       const parts = [];
       const existing = contentToText(msg.content);
       if (existing) parts.push(existing);
+      const normalizedCalls = [];
       for (const tc of msg.tool_calls) {
         if (!tc || typeof tc !== 'object') continue;
         const fn = tc.function && typeof tc.function === 'object' ? tc.function : {};
@@ -50,7 +50,10 @@ export function convertMessagesForTextProtocol(
         } else if (fn.arguments && typeof fn.arguments === 'object') {
           parsedArgs = fn.arguments;
         }
-        if (name) parts.push(formatToolCallAsText(name, parsedArgs, tok));
+        if (name) normalizedCalls.push({name, arguments: parsedArgs});
+      }
+      if (normalizedCalls.length > 0) {
+        parts.push(codec.formatTurnCalls(normalizedCalls));
       }
       const nextMsg = {role: 'assistant', content: parts.join('\n')};
       if (preserveReasoningContent) {
@@ -87,7 +90,7 @@ export function convertMessagesForTextProtocol(
     out.push(cloned);
   }
 
-  // Append protocol specification to the first system message (preserving all existing system/agent prompts).
+  // Append protocol specification to the first system message (preserving host/agent system context).
   if (out.length > 0 && out[0].role === 'system') {
     if (typeof out[0].content === 'string') {
       out[0] = {...out[0], content: `${out[0].content.trimEnd()}\n\n${protocolPrompt}`};

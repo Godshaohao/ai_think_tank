@@ -1,69 +1,93 @@
-# ThinkTank In-Process HTTP Transport Adapter（`_build/transport_adapter/` 隔离验收版）
+# ThinkTank In-Process HTTP Transport Adapter（P2.1 协议解耦与可靠性加固隔离版）
 
-面向内网 OpenCode 2.5.0 + `dsv4.1-flash-1017-nx14` 的进程内双向 `http.request` / `http.response` 文本工具协议适配器。
+面向内网 OpenCode 2.5.0 + `dsv4.1-flash-1017-nx14` 的进程内 `http.request` / `http.response` 适配器（`_build/transport_adapter/` 严格隔离，未合并至生产 Runtime，不改全局配置，不删本地代理，不增 Agent/Skill）。
 
-- **严格隔离**：仅部署于独立测试工作区；P2/P3 实机通过前**不合并进 `.opencode/plugins/thinktank-runtime/`**、不修改全局 OpenCode 配置、不删除 `tools/tool_stream_proxy/`、不新增 Agent/Skill。
-- **不直接执行任何工具**：仅将模型输出的随机哨兵文本协议流式还原为标准 OpenAI `delta.tool_calls` SSE，所有文件写改与 Shell/Subagent 均由 OpenCode 原生执行器与原生权限/Runtime Guard 接管。
-- **零第三方依赖**：纯 Node/Bun 标准 Web Streams（`ReadableStream` / `TransformStream` / `TextDecoder`）。
+## 模块结构（协议层与传输层解耦）
 
-## 文件结构
+```text
+_build/transport_adapter/
+├── index.mjs / index.ts      # 2.5.0 实证平铺导出 / @opencode/plugin 入口
+├── adapter.mjs               # Hook 注册、模型过滤、严格 Request/AbortSignal 关联（已删 FIFO 猜测）
+├── request.mjs               # 动态提取完整 Tool Schema、按选定 Codec 改写请求并移除原生 tools
+├── history.mjs               # 按选定 Codec 双向转换 assistant.tool_calls 与 role:tool
+├── response.mjs              # Phase-1 正确性优先：4MiB 有界缓冲 + 完整校验后再原子提交原生 tool_calls
+├── sse.mjs                   # 严格 UTF-8 增量 SSE 解析（识别截断/未闭合行）
+├── validation.mjs            # 递归 JSON Schema 校验（嵌套对象/数组/enum/anyOf/oneOf/数值长度约束）
+├── codecs/
+│   ├── index.mjs             # 显式按请求选定 Codec：dsml | sentinel | fixed-sentinel
+│   ├── dsml.mjs              # DeepSeek DSML Codec（支持全角 ｜ U+FF5C 与 ASCII |，防普通 XML 误执行）
+│   └── sentinel.mjs          # 随机 / 固定 Sentinel Codec（检出 DSML 漂移直接报错，绝不静默成功）
+├── bench_protocols.py        # 第一阶段：真模型 DSML Unicode 探针 + 6×5 协议选型对照脚本
+└── tests/
+    ├── test-codecs.mjs
+    ├── test-reliability.mjs
+    └── test_opencode_264_host.py
+```
 
-- `index.mjs`：沿用已验证通过的 OpenCode 2.5.0 `hook-probe` 平铺导出格式 `{ id, setup }`
-- `index.ts`：`@opencode/plugin` `Plugin.define` 入口（若宿主要求 `.ts` 入口使用此文件）
-- `adapter.mjs`：Hook 注册、`(provider, model)` 与 `kind` 过滤、3 级并发请求关联（`WeakMap<Request>` → `WeakMap<AbortSignal>` → `(sessionID:kind)` FIFO 队列）、Abort 清理、脱敏遥测
-- `request.mjs`：动态提取 `tools` Schema、移除原生 `tools`/`tool_choice`/`parallel_tool_calls`
-- `history.mjs`：历史 `assistant.tool_calls` 与 `role: tool` 双向转换（保留原系统提示、Agent 知识、Compaction 摘要与 `reasoning_content`）
-- `protocol.mjs`：每请求随机哨兵（`<<<TT_CALL_tok>>>` / `<<<TT_FIELD_tok:field>>>` / `<<<TT_END_tok>>>`）+ 原始未转义正文块 + 动态 Schema 校验
-- `sse.mjs`：增量 UTF-8 SSE 行/事件解析器与序列化器
-- `response.mjs`：`TransformStream` 增量流式转换、`reasoning_content` 隔离、真实 `usage` 保留、中途断流 `INCOMPLETE_TOOL_CALL` 阻断与耗时统计
+## 第一阶段（内网必先执行）：真模型 DSML Unicode 核查与 6×5 协议选型
 
-## 内网 OpenCode 2.5.0 隔离部署（`tcsh`）
+> 严禁以单次成功或 Mock 结果作为协议选型依据。脚本永不打印 API Key 或完整敏感正文。
 
-1. 在**独立测试工作区** `.opencode/plugins/transport-adapter/` 放入本目录核心文件（按 2.5.0 实际加载习惯保留 `index.mjs` 或 `index.ts` + 6 个 `.mjs` 模块；不要修改全局 `~/.config/opencode`）。
-2. 设置隔离环境变量后启动 OpenCode 2.5.0：
+1. **抓取真实 DSML 原始字符与 Unicode code point（`U+FF5C` 全角竖线 vs `U+007C` ASCII 竖线）**：
+
+```tcsh
+setenv OPENAI_API_KEY "<轮换后的新内网密钥>"
+python3 -B _build/transport_adapter/bench_protocols.py \
+  --base-url https://<内网网关>/v1 \
+  --model dsv4.1-flash-1017-nx14 \
+  --mode inspect-dsml \
+  --json-out /tmp/dsml_unicode_inspect.json
+```
+
+2. **6 组协议配置 × 5 类工具 + 1 组普通 XML 误执行对照（先 `--runs 3` 快速筛选，优胜方案再跑 `--runs 10` / `--runs 30`）**：
+
+```tcsh
+python3 -B _build/transport_adapter/bench_protocols.py \
+  --base-url https://<内网网关>/v1 \
+  --model dsv4.1-flash-1017-nx14 \
+  --mode matrix \
+  --runs 3 \
+  --dsml-bar fullwidth \
+  --json-out /tmp/protocol_matrix_r3.json
+```
+
+> 可追加 `--host-system-file <真实 OpenCode System Prompt 文件>` 隔离验证宿主提示词与 Code Mode 语法冲突；若内网使用自签证书追加 `--insecure`。
+
+## 第四阶段：内网 OpenCode 2.5.0 隔离宿主接入（`tcsh`）
+
+将 `_build/transport_adapter/` 核心文件（`index.mjs`/`index.ts`、`adapter.mjs`、`request.mjs`、`history.mjs`、`response.mjs`、`sse.mjs`、`validation.mjs`、`codecs/`）放入**独立测试工作区** `.opencode/plugins/transport-adapter/`，设置环境变量后启动：
 
 ```tcsh
 setenv THINKTANK_TRANSPORT_ENABLED 1
 setenv THINKTANK_TRANSPORT_MODEL dsv4.1-flash-1017-nx14
-# 可选：限定精确 Provider ID（与 opencode.json 中 provider 键名一致）
+# 显式选择经第一阶段实测胜出的协议：dsml | fixed-sentinel | sentinel
+setenv THINKTANK_TRANSPORT_CODEC dsml
+# 按 inspect-dsml 实测结果设置：fullwidth (｜ U+FF5C) 或 ascii (| U+007C)
+setenv THINKTANK_TRANSPORT_DSML_BAR fullwidth
+# 可选：限定 Provider ID 与遥测日志路径（0600 权限，不含密钥/源码）
 # setenv THINKTANK_TRANSPORT_PROVIDER corp_ds
-setenv THINKTANK_TRANSPORT_KINDS primary
-setenv THINKTANK_TRANSPORT_TELEMETRY /tmp/transport_p2p3_telemetry.jsonl
+setenv THINKTANK_TRANSPORT_TELEMETRY /tmp/transport_p21_telemetry.jsonl
 ```
 
-3. 如需同时测试 50KB 写入与 Runtime V2 Guard 共存，按原方式设置：
+### 6 类显式响应结果码（消灭静默失败）
 
-```tcsh
-setenv THINKTANK_RUNTIME_MODE enforce
-setenv THINKTANK_TOOL_STREAM_PROXY 1
-setenv THINKTANK_MODEL_PROFILE dsv4.1-flash-1017-nx14
-```
+| 结果码 | 含义 | 响应行为 |
+|---|---|---|
+| `TEXT_RESPONSE_OK` | 正常纯文本回复（含普通 XML/HTML/日志示例，无误执行） | 正常返回文本 + `finish_reason: "stop"` + `[DONE]` |
+| `TOOL_CALL_VALIDATED` | 全部工具调用通过名称、重复参数与递归 Schema 校验 | 原子输出全部 `delta.tool_calls` + `finish_reason: "tool_calls"` + `[DONE]` |
+| `TOOL_PROTOCOL_MISMATCH` | 模型输出未匹配/残缺协议标记（如 Sentinel 下输出 DSML） | **绝不返回 `stop` 或 `[DONE]`**，显式报传输错误阻断静默成功 |
+| `TOOL_SCHEMA_INVALID` | 未声明工具、缺必填项、重复参数或嵌套类型错 | **零工具执行**，显式报错 |
+| `INCOMPLETE_TOOL_CALL` | 未闭合块或 `finish_reason: "length"` 截断 | **零工具执行**（即使前置 Call #1 已闭合也不执行），显式报错 |
+| `UPSTREAM_TRANSPORT_ERROR` | 上游异常 EOF、超过 `maxBufferBytes`（默认 4 MiB）、4xx/5xx、取消或 `CORRELATION_UNAVAILABLE` | 保留真实错误/显式报错，绝不猜 FIFO 或伪造成功 |
 
-## 内网 P2 / P3 实机验收核对点
-
-- **核对遥测**（`/tmp/transport_p2p3_telemetry.jsonl`，不含 API Key 或文件正文）：
-  - `step: "request-rewritten"`：`beforeTools > 0`, `afterTools: 0`
-  - `step: "response-stream-attached"`：确认 `correlation`（优先 `request_ref`，记录 2.5.0 实际命中路径）
-  - `step: "response-stream-summary"`：核对 `upstream_first_sse_ms`、`transformed_first_sse_ms`、`upstream_last_sse_ms`、`upstream_stream_ok`、`local_synthesis_ok`、`tool_calls[].arg_bytes/arg_sha256`、`usage`
-  - `step: "tool-executed"`：核对 OpenCode 原生执行器 `tool`、`status`、`tool_exec_ms`
-- **P2 实机项**：自主 Read；2,000 / 5,000 / 15,000 / 50,000 字符 Write；至少一次真实生成 >60s 成功落盘；大型 Edit 与 Shell；中途断线确认无半成品落盘且 `incomplete_abort: true`。
-- **P3 实机项**：连续 20 轮真实工具调用；Chief → Builder → Verifier 完整链路；两个独立 Chief Session 并发；多个 Subagent 并发；Context Compaction 后继续；原生权限与 Runtime Guard 共存；非目标模型完全不进入改写。
-
-## 本地离线与 2.6.4 宿主验证命令
+## 本地回归命令
 
 ```bash
-node tests/test-protocol.mjs
-node tests/test-adapter.mjs
-python3 -B -m unittest -v tests/test_opencode_264_host.py
+node _build/transport_adapter/tests/test-codecs.mjs
+node _build/transport_adapter/tests/test-reliability.mjs
+python3 -B -m unittest -v _build/transport_adapter/tests/test_opencode_264_host.py
 ```
 
 ## 回退
 
-退出测试 OpenCode，删除测试工作区 `.opencode/plugins/transport-adapter/`，并执行：
-
-```tcsh
-unsetenv THINKTANK_TRANSPORT_ENABLED
-unsetenv THINKTANK_TRANSPORT_MODEL
-unsetenv THINKTANK_TRANSPORT_PROVIDER
-unsetenv THINKTANK_TRANSPORT_TELEMETRY
-```
+退出测试进程，删除测试工作区 `.opencode/plugins/transport-adapter/`，并 `unsetenv THINKTANK_TRANSPORT_ENABLED THINKTANK_TRANSPORT_MODEL THINKTANK_TRANSPORT_CODEC THINKTANK_TRANSPORT_PROVIDER THINKTANK_TRANSPORT_TELEMETRY`。

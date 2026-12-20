@@ -1,13 +1,16 @@
-// In-process OpenCode V2 HTTP Transport Adapter (isolated P2/P3 build).
-// Reuses verified 2.5.0 http.request / http.response registration and Request/Response replacement.
-// Never executes tools, never writes workspace files, never logs API keys or payload contents.
+// In-process OpenCode V2 HTTP Transport Adapter (P2.1 codec-decoupled isolated build).
+//
+// Reliability guarantees:
+// - Explicit per-request codec selection (`dsml` | `sentinel` | `fixed-sentinel`), never arbitrary XML.
+// - Strict per-request correlation via WeakMap<Request> and WeakMap<AbortSignal> ONLY;
+//   unreliable session FIFO guessing is REMOVED (fail-closed CORRELATION_UNAVAILABLE on mismatch).
+// - Never executes tools, never writes workspace files, never logs API keys or business content.
 import {appendFileSync, mkdirSync} from 'node:fs';
 import {dirname} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {rewriteChatRequestBody} from './request.mjs';
-import {createResponseTransform, transformNonStreamingJson} from './response.mjs';
-
-const STALE_PENDING_MS = 15 * 60 * 1000;
+import {createResponseTransform, transformNonStreamingJson, DEFAULT_MAX_BUFFER_BYTES} from './response.mjs';
+import {SUPPORTED_CODECS} from './codecs/index.mjs';
 
 function parseCsvSet(raw, fallback = []) {
   if (typeof raw !== 'string' || !raw.trim()) return new Set(fallback);
@@ -33,6 +36,14 @@ export function loadAdapterConfig(env = process.env, overrides = {}) {
     : Array.isArray(overrides.requestKinds)
       ? new Set(overrides.requestKinds)
       : parseCsvSet(env.THINKTANK_TRANSPORT_KINDS ?? 'primary', ['primary']);
+  const codecName = String(overrides.codec ?? env.THINKTANK_TRANSPORT_CODEC ?? 'dsml').trim().toLowerCase();
+  if (!SUPPORTED_CODECS.includes(codecName)) {
+    throw new Error(`Invalid THINKTANK_TRANSPORT_CODEC: ${codecName} (expected: ${SUPPORTED_CODECS.join(', ')})`);
+  }
+  const dsmlBar = String(overrides.dsmlBar ?? env.THINKTANK_TRANSPORT_DSML_BAR ?? 'fullwidth').trim().toLowerCase();
+  const dsmlEnvelope = String(overrides.dsmlEnvelope ?? env.THINKTANK_TRANSPORT_DSML_ENVELOPE ?? 'function_calls').trim().toLowerCase();
+  const rawMaxBuf = Number(overrides.maxBufferBytes ?? env.THINKTANK_TRANSPORT_MAX_BUFFER_BYTES ?? DEFAULT_MAX_BUFFER_BYTES);
+  const maxBufferBytes = Number.isSafeInteger(rawMaxBuf) && rawMaxBuf >= 4096 ? rawMaxBuf : DEFAULT_MAX_BUFFER_BYTES;
   const telemetryPath = overrides.telemetryPath ?? (env.THINKTANK_TRANSPORT_TELEMETRY || null);
   const preserveReasoningContent = overrides.preserveReasoningContent !== undefined
     ? Boolean(overrides.preserveReasoningContent)
@@ -42,6 +53,10 @@ export function loadAdapterConfig(env = process.env, overrides = {}) {
     models,
     providers,
     requestKinds,
+    codecName,
+    dsmlBar,
+    dsmlEnvelope,
+    maxBufferBytes,
     telemetryPath,
     preserveReasoningContent,
     emitChunkSize: overrides.emitChunkSize ?? 16384,
@@ -94,7 +109,7 @@ function makeTelemetryWriter(telemetryPath, report) {
         }
         appendFileSync(telemetryPath, JSON.stringify(row) + '\n', {mode: 0o600});
       } catch {
-        // Telemetry write failure must never disrupt model traffic.
+        // Telemetry write failure must never break model traffic.
       }
     }
   };
@@ -115,76 +130,65 @@ export async function setupTransportAdapter(ctx, opts = {}) {
     throw new Error('THINKTANK_TRANSPORT_MODEL is required when THINKTANK_TRANSPORT_ENABLED=1');
   }
 
-  // 3-tier per-request correlation:
-  // 1) WeakMap<Request, reqCtx> (verified exact object match on OpenCode 2.6.4)
-  // 2) WeakMap<AbortSignal, reqCtx> (survives Request clone if signal preserved)
-  // 3) Per-(sessionID:kind) FIFO queue with signal abort + TTL cleanup (fallback)
+  // Strict per-request correlation ONLY (NO session FIFO guessing):
+  // 1) WeakMap<Request, reqCtx>
+  // 2) WeakMap<AbortSignal, reqCtx>
   const byRequest = new WeakMap();
   const bySignal = new WeakMap();
-  const bySessionKind = new Map();
+  // Active rewritten request count per (sessionID:kind) purely to detect fail-closed correlation misses.
+  const activeCountBySessionKind = new Map();
   const toolStartTimes = new Map();
   const registrations = [];
 
-  const removeFromQueue = reqCtx => {
-    const q = bySessionKind.get(reqCtx.queueKey);
-    if (!q) return;
-    const idx = q.indexOf(reqCtx);
-    if (idx >= 0) q.splice(idx, 1);
-    if (q.length === 0) bySessionKind.delete(reqCtx.queueKey);
+  const incActive = key => activeCountBySessionKind.set(key, (activeCountBySessionKind.get(key) ?? 0) + 1);
+  const decActive = key => {
+    const cur = activeCountBySessionKind.get(key) ?? 0;
+    if (cur <= 1) activeCountBySessionKind.delete(key);
+    else activeCountBySessionKind.set(key, cur - 1);
   };
 
-  const pruneStale = currentMs => {
-    for (const [k, q] of bySessionKind.entries()) {
-      const kept = q.filter(item => currentMs - item.startedAtMs < STALE_PENDING_MS);
-      if (kept.length === 0) bySessionKind.delete(k);
-      else if (kept.length !== q.length) bySessionKind.set(k, kept);
-    }
-  };
-
-  const registerPending = (reqObj, signal, reqCtx) => {
+  const registerPending = (reqObj, signals, reqCtx) => {
     byRequest.set(reqObj, reqCtx);
-    if (signal && typeof signal === 'object') {
+    incActive(reqCtx.sessionKindKey);
+    const sigList = (Array.isArray(signals) ? signals : [signals]).filter(s => s && typeof s === 'object');
+    let released = false;
+    const detachFns = [];
+    reqCtx._release = () => {
+      if (released) return;
+      released = true;
+      decActive(reqCtx.sessionKindKey);
+      for (const s of sigList) bySignal.delete(s);
+      for (const fn of detachFns) fn();
+    };
+    for (const signal of sigList) {
       bySignal.set(signal, reqCtx);
       if (typeof signal.addEventListener === 'function') {
         const onAbort = () => {
-          removeFromQueue(reqCtx);
+          byRequest.delete(reqObj);
+          reqCtx._release();
           log({step: 'request-aborted', requestId: reqCtx.requestId, sessionID: reqCtx.sessionID, kind: reqCtx.kind});
         };
         signal.addEventListener('abort', onAbort, {once: true});
-        reqCtx._detachAbort = () => signal.removeEventListener('abort', onAbort);
+        detachFns.push(() => signal.removeEventListener('abort', onAbort));
       }
     }
-    const q = bySessionKind.get(reqCtx.queueKey) ?? [];
-    q.push(reqCtx);
-    bySessionKind.set(reqCtx.queueKey, q);
   };
 
-  const consumePending = e => {
+  const consumePendingStrict = e => {
     if (e.request && byRequest.has(e.request)) {
-      const ctxObj = byRequest.get(e.request);
+      const reqCtx = byRequest.get(e.request);
       byRequest.delete(e.request);
       if (e.request.signal) bySignal.delete(e.request.signal);
-      removeFromQueue(ctxObj);
-      ctxObj.correlation = 'request_ref';
-      ctxObj._detachAbort?.();
-      return ctxObj;
+      reqCtx._release();
+      reqCtx.correlation = 'request_ref';
+      return reqCtx;
     }
     if (e.request?.signal && bySignal.has(e.request.signal)) {
-      const ctxObj = bySignal.get(e.request.signal);
+      const reqCtx = bySignal.get(e.request.signal);
       bySignal.delete(e.request.signal);
-      removeFromQueue(ctxObj);
-      ctxObj.correlation = 'signal_ref';
-      ctxObj._detachAbort?.();
-      return ctxObj;
-    }
-    const qKey = `${e.sessionID ?? ''}:${e.kind ?? ''}`;
-    const q = bySessionKind.get(qKey);
-    if (q && q.length > 0) {
-      const ctxObj = q.shift();
-      if (q.length === 0) bySessionKind.delete(qKey);
-      ctxObj.correlation = 'session_kind_queue';
-      ctxObj._detachAbort?.();
-      return ctxObj;
+      reqCtx._release();
+      reqCtx.correlation = 'signal_ref';
+      return reqCtx;
     }
     return null;
   };
@@ -206,7 +210,6 @@ export async function setupTransportAdapter(ctx, opts = {}) {
     }
     if (!pathname.endsWith('/chat/completions')) return;
 
-    // Fast-path filter before tee(): non-target providers/models incur zero body cloning.
     const evModel = extractEventModel(e);
     if (cfg.providers.size > 0 && evModel.providerID && !cfg.providers.has(evModel.providerID)) {
       return;
@@ -215,7 +218,6 @@ export async function setupTransportAdapter(ctx, opts = {}) {
       return;
     }
 
-    // Verified 2.5.0 tee() pattern: always keep branch `b` attached if request is not rewritten.
     const [a, b] = r.body.tee();
     const baseInit = {
       method: r.method,
@@ -242,6 +244,9 @@ export async function setupTransportAdapter(ctx, opts = {}) {
     }
 
     const rw = rewriteChatRequestBody(body, {
+      codecName: cfg.codecName,
+      dsmlBar: cfg.dsmlBar,
+      dsmlEnvelope: cfg.dsmlEnvelope,
       preserveReasoningContent: cfg.preserveReasoningContent,
     });
     if (!rw) {
@@ -259,11 +264,8 @@ export async function setupTransportAdapter(ctx, opts = {}) {
       body: JSON.stringify(rw.rewrittenBody),
     });
     e.request = rewrittenReq;
-    // Non-blocking cancel of unused tee branch (never await).
     b.cancel().catch(() => {});
 
-    const currentMs = now();
-    pruneStale(currentMs);
     const requestId = `ttreq_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
     const reqCtx = {
       requestId,
@@ -272,13 +274,14 @@ export async function setupTransportAdapter(ctx, opts = {}) {
       kind: e.kind,
       providerID: effectiveModel.providerID,
       model: effectiveModel.modelID,
-      stream: rw.rewrittenBody.stream !== false,
+      codec: rw.codec,
+      codecName: rw.codecName,
       token: rw.token,
       toolMap: rw.toolMap,
-      startedAtMs: currentMs,
-      queueKey: `${e.sessionID ?? ''}:${e.kind ?? ''}`,
+      startedAtMs: now(),
+      sessionKindKey: `${e.sessionID ?? ''}:${e.kind ?? ''}`,
     };
-    registerPending(rewrittenReq, rewrittenReq.signal ?? r.signal, reqCtx);
+    registerPending(rewrittenReq, [r.signal, rewrittenReq.signal], reqCtx);
     log({
       step: 'request-rewritten',
       requestId,
@@ -287,16 +290,44 @@ export async function setupTransportAdapter(ctx, opts = {}) {
       kind: reqCtx.kind,
       providerID: reqCtx.providerID,
       model: reqCtx.model,
+      codec: reqCtx.codecName,
       beforeTools: rw.beforeToolsCount,
       afterTools: 0,
-      stream: reqCtx.stream,
+      stream: rw.rewrittenBody.stream !== false,
     });
   });
 
   await hook(ctx.session, 'http.response', async e => {
     if (!e || !cfg.requestKinds.has(e.kind)) return;
-    const reqCtx = consumePending(e);
-    if (!reqCtx) return;
+    const reqCtx = consumePendingStrict(e);
+    if (!reqCtx) {
+      const skKey = `${e.sessionID ?? ''}:${e.kind ?? ''}`;
+      const evModel = extractEventModel(e);
+      if ((activeCountBySessionKind.get(skKey) ?? 0) > 0 && (!evModel.modelID || matchesTarget(evModel, cfg))) {
+        // Fail closed: NEVER guess via FIFO across concurrent requests!
+        decActive(skKey);
+        log({
+          step: 'correlation-miss',
+          outcome: 'UPSTREAM_TRANSPORT_ERROR',
+          code: 'CORRELATION_UNAVAILABLE',
+          sessionID: e.sessionID ?? null,
+          kind: e.kind,
+          hasRequest: Boolean(e.request),
+          hasSignal: Boolean(e.request?.signal),
+        });
+        e.response = new Response(
+          JSON.stringify({
+            error: {
+              message: 'CORRELATION_UNAVAILABLE: host http.response did not preserve Request or AbortSignal reference; refusing unsafe FIFO guess',
+              type: 'provider.transport',
+              code: 'CORRELATION_UNAVAILABLE',
+            },
+          }),
+          {status: 502, headers: {'content-type': 'application/json'}},
+        );
+      }
+      return;
+    }
 
     const r = e.response;
     if (!r) {
@@ -304,9 +335,9 @@ export async function setupTransportAdapter(ctx, opts = {}) {
       return;
     }
     if (!r.ok) {
-      // Preserve upstream HTTP error status and body untouched (never mask 4xx/5xx as 200).
       log({
         step: 'response-upstream-error',
+        outcome: 'UPSTREAM_TRANSPORT_ERROR',
         requestId: reqCtx.requestId,
         sessionID: reqCtx.sessionID,
         status: r.status,
@@ -319,6 +350,7 @@ export async function setupTransportAdapter(ctx, opts = {}) {
     if (r.body && ct.includes('text/event-stream')) {
       const transform = createResponseTransform(reqCtx, {
         emitChunkSize: cfg.emitChunkSize,
+        maxBufferBytes: cfg.maxBufferBytes,
         now,
         onSummary: summary => log({step: 'response-stream-summary', ...summary}),
       });
@@ -337,6 +369,7 @@ export async function setupTransportAdapter(ctx, opts = {}) {
         step: 'response-stream-attached',
         requestId: reqCtx.requestId,
         sessionID: reqCtx.sessionID,
+        codec: reqCtx.codecName,
         correlation: reqCtx.correlation,
         status: r.status,
       });
@@ -365,7 +398,6 @@ export async function setupTransportAdapter(ctx, opts = {}) {
     }
   });
 
-  // Observation-only tool execution timing hooks for P2/P3 verification telemetry (never mutates/blocks tools).
   if (ctx.tool && typeof ctx.tool.hook === 'function') {
     await hook(ctx.tool, 'execute.before', e => {
       const key = e.callID ?? e.callId ?? e.toolCallID ?? `${e.sessionID ?? ''}:${e.tool ?? ''}`;
@@ -387,6 +419,9 @@ export async function setupTransportAdapter(ctx, opts = {}) {
 
   log({
     step: 'registered',
+    codec: cfg.codecName,
+    dsmlBar: cfg.dsmlBar,
+    maxBufferBytes: cfg.maxBufferBytes,
     models: [...cfg.models],
     providers: [...cfg.providers],
     requestKinds: [...cfg.requestKinds],
@@ -397,7 +432,7 @@ export async function setupTransportAdapter(ctx, opts = {}) {
     for (const reg of registrations.reverse()) {
       await reg.dispose();
     }
-    bySessionKind.clear();
+    activeCountBySessionKind.clear();
     toolStartTimes.clear();
   };
 }

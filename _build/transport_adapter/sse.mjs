@@ -1,10 +1,12 @@
-// Incremental UTF-8 SSE event parser and chunk serializer (ReadableStream / TransformStream safe).
+// Strict incremental UTF-8 SSE line/event parser and chunk serializer.
+// Tracks incomplete trailing lines/events so abnormal EOF is never misclassified as clean completion.
 
 export class IncrementalSSEParser {
   constructor() {
     this._decoder = new TextDecoder('utf-8', {fatal: false});
     this._lineBuf = '';
     this._dataLines = [];
+    this.malformedEvents = 0;
   }
 
   _consumeLine(rawLine, outEvents) {
@@ -16,7 +18,7 @@ export class IncrementalSSEParser {
       }
       return;
     }
-    if (line.startsWith(':')) return; // SSE comment / keepalive
+    if (line.startsWith(':')) return;
     if (line.startsWith('data:')) {
       let val = line.slice(5);
       if (val.startsWith(' ')) val = val.slice(1);
@@ -39,10 +41,15 @@ export class IncrementalSSEParser {
     return outEvents;
   }
 
+  hasPendingIncompleteData() {
+    return this._lineBuf.trim().length > 0 || this._dataLines.length > 0;
+  }
+
   flush() {
     const outEvents = [];
     const rest = this._decoder.decode();
     if (rest) this._lineBuf += rest;
+    const hadUnterminatedLine = this._lineBuf.trim().length > 0;
     if (this._lineBuf.length > 0) {
       this._consumeLine(this._lineBuf, outEvents);
       this._lineBuf = '';
@@ -51,7 +58,7 @@ export class IncrementalSSEParser {
       outEvents.push(this._dataLines.join('\n'));
       this._dataLines = [];
     }
-    return outEvents;
+    return {events: outEvents, hadUnterminatedLine};
   }
 }
 

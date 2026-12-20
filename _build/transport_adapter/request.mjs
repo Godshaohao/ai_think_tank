@@ -1,17 +1,26 @@
-// Request-side body rewrite: extracts dynamic tool schemas, converts tool history,
-// injects text-tool protocol, and strips native tools/tool_choice fields.
-import {buildProtocolPrompt, extractToolSchemas, generateSentinelToken} from './protocol.mjs';
-import {convertMessagesForTextProtocol} from './history.mjs';
+// Request-side rewrite: dynamically extracts Tool Schemas, creates explicit per-request codec,
+// rewrites tool history consistently, and strips native tools/tool_choice fields.
+import {extractToolSchemas} from './validation.mjs';
+import {createProtocolCodec} from './codecs/index.mjs';
+import {convertMessagesForCodec} from './history.mjs';
 
-export function rewriteChatRequestBody(body, {preserveReasoningContent = true} = {}) {
+export function rewriteChatRequestBody(
+  body,
+  {
+    codecName = 'dsml',
+    dsmlBar = 'fullwidth',
+    dsmlEnvelope = 'function_calls',
+    preserveReasoningContent = true,
+  } = {},
+) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
   if (!Array.isArray(body.tools) || body.tools.length === 0) return null;
 
   const toolMap = extractToolSchemas(body.tools);
   if (toolMap.size === 0) return null;
 
-  const token = generateSentinelToken();
-  const protocolPrompt = buildProtocolPrompt(toolMap, token);
+  const codec = createProtocolCodec(codecName, {dsmlBar, dsmlEnvelope});
+  const protocolPrompt = codec.buildSystemPrompt(toolMap);
   const rewritten = {...body};
   delete rewritten.tools;
   delete rewritten.tool_choice;
@@ -19,15 +28,17 @@ export function rewriteChatRequestBody(body, {preserveReasoningContent = true} =
   delete rewritten.functions;
   delete rewritten.function_call;
 
-  rewritten.messages = convertMessagesForTextProtocol(
+  rewritten.messages = convertMessagesForCodec(
     body.messages,
     protocolPrompt,
-    token,
+    codec,
     {preserveReasoningContent},
   );
 
   return {
-    token,
+    codec,
+    codecName: codec.name,
+    token: codec.token,
     toolMap,
     beforeToolsCount: body.tools.length,
     rewrittenBody: rewritten,
