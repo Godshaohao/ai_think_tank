@@ -14,10 +14,11 @@ import {randomUUID} from 'node:crypto';
 import {rewriteChatRequestBody} from './request.mjs';
 import {createResponseTransform, transformNonStreamingJson, DEFAULT_MAX_BUFFER_BYTES} from './response.mjs';
 import {SUPPORTED_CODECS} from './codecs/index.mjs';
+import {getActiveWasmHandles} from './codecs/dsml-transcoder.mjs';
 import {createAsyncTelemetry} from './telemetry.mjs';
 
 const DEFAULT_STALE_REQUEST_MS = 10 * 60 * 1000; // 10 min orphan expiry for requests that fail before http.response
-const NON_RETRYABLE_ADAPTER_CODE_RE = /\b(?:TOOL_PROTOCOL_MISMATCH|TOOL_SCHEMA_INVALID|BUFFER_LIMIT_EXCEEDED|CORRELATION_UNAVAILABLE|CORRELATION_AMBIGUOUS|CORRELATION_CONFLICT|INVALID_TOOL_CHOICE|UNSUPPORTED_TOOL_SCHEMA)\b/;
+const NON_RETRYABLE_ADAPTER_CODE_RE = /\b(?:TOOL_PROTOCOL_MISMATCH|TOOL_SCHEMA_INVALID|BUFFER_LIMIT_EXCEEDED|CORRELATION_UNAVAILABLE|CORRELATION_AMBIGUOUS|CORRELATION_CONFLICT|INVALID_TOOL_CHOICE|UNSUPPORTED_TOOL_SCHEMA|upstream_truncated_length|upstream_content_filter)\b/;
 
 function parseCsvList(raw, fallback = []) {
   if (typeof raw !== 'string' || !raw.trim()) return [...fallback];
@@ -46,13 +47,23 @@ function normalizeProfile(entry, defaults) {
   if (mode === 'text-tool' && !SUPPORTED_CODECS.includes(codec)) {
     throw new Error(`Invalid codec in transport profile: ${codec}`);
   }
+  const rawStreaming = String(entry.streamingMode ?? defaults.streamingMode ?? (codec === 'dsml' ? 'incremental' : 'buffered')).trim().toLowerCase();
+  const streamingMode = rawStreaming === 'buffered' ? 'buffered' : (codec === 'dsml' ? 'incremental' : 'buffered');
+  const rawEngine = String(entry.engine ?? defaults.engine ?? 'rust').trim().toLowerCase();
+  const engine = rawEngine === 'js' ? 'js' : 'rust';
   return {
     provider: typeof entry.provider === 'string' && entry.provider.trim() ? entry.provider.trim() : null,
     model: typeof entry.model === 'string' && entry.model.trim() ? entry.model.trim() : null,
     mode,
     codec,
+    streamingMode,
+    engine,
+    dsmlDialect: String(entry.dsmlDialect ?? defaults.dsmlDialect ?? 'auto').trim().toLowerCase(),
     dsmlBar: String(entry.dsmlBar ?? defaults.dsmlBar).trim().toLowerCase(),
     dsmlEnvelope: String(entry.dsmlEnvelope ?? defaults.dsmlEnvelope).trim().toLowerCase(),
+    allowOmittedOuterClose: entry.allowOmittedOuterClose !== undefined
+      ? Boolean(entry.allowOmittedOuterClose)
+      : defaults.allowOmittedOuterClose,
     requestKinds: new Set(
       Array.isArray(entry.requestKinds) && entry.requestKinds.length > 0
         ? entry.requestKinds
@@ -73,7 +84,13 @@ export function loadAdapterConfig(env = process.env, overrides = {}) {
     throw new Error(`Invalid THINKTANK_TRANSPORT_CODEC: ${codecName} (expected: ${SUPPORTED_CODECS.join(', ')})`);
   }
   const dsmlBar = String(overrides.dsmlBar ?? env.THINKTANK_TRANSPORT_DSML_BAR ?? 'fullwidth').trim().toLowerCase();
-  const dsmlEnvelope = String(overrides.dsmlEnvelope ?? env.THINKTANK_TRANSPORT_DSML_ENVELOPE ?? 'function_calls').trim().toLowerCase();
+  const dsmlEnvelope = String(overrides.dsmlEnvelope ?? env.THINKTANK_TRANSPORT_DSML_ENVELOPE ?? '').trim().toLowerCase();
+  const dsmlDialect = String(overrides.dsmlDialect ?? env.THINKTANK_TRANSPORT_DSML_DIALECT ?? 'auto').trim().toLowerCase();
+  const streamingMode = overrides.streamingMode ?? (env.THINKTANK_TRANSPORT_STREAMING_MODE || null);
+  const engine = String(overrides.engine ?? env.THINKTANK_TRANSPORT_ENGINE ?? 'rust').trim().toLowerCase();
+  const allowOmittedOuterClose = overrides.allowOmittedOuterClose !== undefined
+    ? Boolean(overrides.allowOmittedOuterClose)
+    : !/^(?:0|false)$/i.test(String(env.THINKTANK_TRANSPORT_ALLOW_OMITTED_OUTER_CLOSE ?? '1'));
   const rawMaxBuf = Number(overrides.maxBufferBytes ?? env.THINKTANK_TRANSPORT_MAX_BUFFER_BYTES ?? DEFAULT_MAX_BUFFER_BYTES);
   const maxBufferBytes = Number.isSafeInteger(rawMaxBuf) && rawMaxBuf >= 4096 ? rawMaxBuf : DEFAULT_MAX_BUFFER_BYTES;
   const rawStaleMs = Number(overrides.staleRequestTimeoutMs ?? env.THINKTANK_TRANSPORT_STALE_MS ?? DEFAULT_STALE_REQUEST_MS);
@@ -86,7 +103,16 @@ export function loadAdapterConfig(env = process.env, overrides = {}) {
     ? Boolean(overrides.preserveReasoningContent)
     : !/^(?:0|false)$/i.test(String(env.THINKTANK_TRANSPORT_PRESERVE_REASONING ?? '1'));
 
-  const defaults = {codecName, dsmlBar, dsmlEnvelope, requestKinds};
+  const defaults = {
+    codecName,
+    dsmlBar,
+    dsmlEnvelope,
+    dsmlDialect,
+    streamingMode,
+    engine,
+    allowOmittedOuterClose,
+    requestKinds,
+  };
   const profiles = [];
 
   const explicitProfiles = loadRawProfiles(overrides.profiles ?? env.THINKTANK_TRANSPORT_PROFILES);
@@ -459,6 +485,9 @@ export async function setupTransportAdapter(ctx, opts = {}) {
       codecName: profile.codec,
       dsmlBar: profile.dsmlBar,
       dsmlEnvelope: profile.dsmlEnvelope,
+      dsmlDialect: profile.dsmlDialect,
+      engine: profile.engine,
+      allowOmittedOuterClose: profile.allowOmittedOuterClose,
       preserveReasoningContent: cfg.preserveReasoningContent,
       now,
     });
@@ -501,6 +530,10 @@ export async function setupTransportAdapter(ctx, opts = {}) {
         model: effectiveModel.modelID,
         codec: rw.codec,
         codecName: rw.codecName,
+        dialect: rw.dialect,
+        engine: profile.engine,
+        streamingMode: profile.streamingMode,
+        allowOmittedOuterClose: profile.allowOmittedOuterClose,
         token: rw.token,
         toolMap: rw.toolMap,
         toolChoice: rw.toolChoice,
@@ -740,6 +773,7 @@ export async function setupTransportAdapter(ctx, opts = {}) {
     activeCount: activeContexts.size,
     registeredSlots: registeredBySessionKind.size,
     hostReqIds: byHostReqId.size,
+    wasmHandles: getActiveWasmHandles(),
     telemetry: telemetry.stats(),
   });
 

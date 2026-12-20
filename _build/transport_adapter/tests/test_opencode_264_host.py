@@ -114,7 +114,7 @@ class ScriptedCodecGateway:
                 sys_text = "\n".join(
                     m.get("content", "") for m in msgs if m.get("role") == "system" and isinstance(m.get("content"), str)
                 )
-                is_dsml_prompt = "[ThinkTank Tool Transport Protocol: DSML]" in sys_text
+                is_dsml_prompt = "[ThinkTank Tool Transport Protocol: DSML" in sys_text
                 is_sentinel_prompt = "[ThinkTank Tool Transport Protocol: Fixed Sentinel]" in sys_text
 
                 self.send_response(200)
@@ -347,6 +347,75 @@ class ScriptedCodecGateway:
                     self.wfile.write(b"data: [DONE]\n\n")
                     return
 
+                if outer.scenario == "p24_multi_abort_deferred_close":
+                    # Attempt 1: invoke #1 cleanly completes (write keep.txt), invoke #2 aborts mid-string!
+                    # Deferred JSON close MUST prevent BOTH keep.txt overwrite AND second.txt creation!
+                    # Attempt 2 (OpenCode retry): verify on-disk state was untouched and finish cleanly!
+                    if outer.abort_attempts == 0:
+                        outer.abort_attempts += 1
+                        b = "\uff5c"
+                        wire = (
+                            f"<{b}DSML{b} calls>\n"
+                            f'<{b}DSML{b} invoke name="write">\n'
+                            f'<{b}DSML{b} parameter name="path" string="true">keep.txt</{b}DSML{b} parameter>\n'
+                            f'<{b}DSML{b} parameter name="content" string="true">OVERWRITTEN_BAD</{b}DSML{b} parameter>\n'
+                            f"</{b}DSML{b} invoke>\n"
+                            f'<{b}DSML{b} invoke name="write">\n'
+                            f'<{b}DSML{b} parameter name="path" string="true">second.txt</{b}DSML{b} parameter>\n'
+                            f'<{b}DSML{b} parameter name="content" string="true">HALF_ABORTED'
+                        )
+                        for i in range(0, len(wire), 24):
+                            delta = {"content": wire[i : i + 24]}
+                            if i == 0:
+                                delta["role"] = "assistant"
+                            emit(delta)
+                        # Disconnect without closing tag or [DONE]
+                        return
+                    emit({"role": "assistant", "content": "DEFERRED_CLOSE_RECOVERED_CLEAN"})
+                    emit({}, finish="stop")
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    return
+
+                if outer.scenario == "p24_v41_15k_omitted_outer_close":
+                    # Screenshot regression: 15 KB V4.1 write where inner </parameter> & </invoke>
+                    # cleanly close, ONLY outer </｜DSML｜ calls> omitted before clean finish_reason="stop"!
+                    if tool_turns == 0:
+                        b = "\uff5c"
+                        body15k = ("# V4.1 15KB 中文 Spec\n```python\nprint('ok')\n```\n" * 350)[:15360]
+                        wire = (
+                            f"<{b}DSML{b} calls>\n"
+                            f'<{b}DSML{b} invoke name="write">\n'
+                            f'<{b}DSML{b} parameter name="path" string="true">v41_15k.md</{b}DSML{b} parameter>\n'
+                            f'<{b}DSML{b} parameter name="content" string="true">{body15k}</{b}DSML{b} parameter>\n'
+                            f"</{b}DSML{b} invoke>\n"
+                        )
+                        for i in range(0, len(wire), 512):
+                            delta = {"content": wire[i : i + 512]}
+                            if i == 0:
+                                delta["role"] = "assistant"
+                            emit(delta)
+                        emit({}, finish="stop", usage={"prompt_tokens": 120, "completion_tokens": 3900, "total_tokens": 4020})
+                        self.wfile.write(b"data: [DONE]\n\n")
+                    else:
+                        emit({"role": "assistant", "content": "V41_15K_OMITTED_OUTER_OK"})
+                        emit({}, finish="stop")
+                        self.wfile.write(b"data: [DONE]\n\n")
+                    return
+
+                if outer.scenario == "p24_finish_length_no_exec":
+                    b = "\uff5c"
+                    wire = (
+                        f"<{b}DSML{b} calls>\n"
+                        f'<{b}DSML{b} invoke name="write">\n'
+                        f'<{b}DSML{b} parameter name="path" string="true">len_cut.txt</{b}DSML{b} parameter>\n'
+                        f'<{b}DSML{b} parameter name="content" string="true">TRUNCATED</{b}DSML{b} parameter>\n'
+                        f"</{b}DSML{b} invoke>"
+                    )
+                    emit({"role": "assistant", "content": wire})
+                    emit({}, finish="length")
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    return
+
         self.port = _free_port()
         self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
@@ -576,6 +645,48 @@ class OpenCode264CodecHostTests(unittest.TestCase):
             primary_hits = [r for r in self.gw.requests[before:] if r["model"] == "dsv4.1-flash-1017-nx14" and r["msgs_len"] >= 2]
             # Title request has msgs_len==2 too, so check total <= 2 (1 title + 1 primary, ZERO retry!)
             self.assertLessEqual(len(primary_hits), 2, f"Expected zero retries on TOOL_PROTOCOL_MISMATCH, got hits={primary_hits}")
+
+    def test_9_p24_rust_wasm_deferred_close_v41_15k_and_length_safety(self):
+        # 9a: Multi-tool abort under Rust WASM Deferred Close -> pre-existing keep.txt untouched AND second.txt not created, then clean retry recovery!
+        with tempfile.TemporaryDirectory(prefix="oc_p24_mabort_") as td:
+            ws = Path(td)
+            (ws / "keep.txt").write_text("ORIGINAL_KEEP", encoding="utf-8")
+            self.gw.scenario = "p24_multi_abort_deferred_close"
+            self.gw.abort_attempts = 0
+            proc = self._run_host(ws, model="dsv4.1-flash-1017-nx14", prompt="Multi write abort", codec="dsml", timeout_s=30)
+            self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+            self.assertIn("DEFERRED_CLOSE_RECOVERED_CLEAN", proc.stdout)
+            self.assertEqual(self.gw.abort_attempts, 1)
+            self.assertEqual((ws / "keep.txt").read_text(encoding="utf-8"), "ORIGINAL_KEEP", "Deferred close MUST protect pre-existing file from earlier invoke when later invoke aborts!")
+            self.assertFalse((ws / "second.txt").exists())
+
+        # 9b: 15KB V4.1 write with cleanly closed </parameter>+</invoke> and omitted outer </｜DSML｜ calls> at clean stop
+        with tempfile.TemporaryDirectory(prefix="oc_p24_v41_") as td:
+            ws = Path(td)
+            tel = ws / "p24_tel.jsonl"
+            self.gw.scenario = "p24_v41_15k_omitted_outer_close"
+            proc = self._run_host(ws, model="dsv4.1-flash-1017-nx14", prompt="Write 15KB V4.1", codec="dsml", telemetry_path=tel)
+            self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+            self.assertIn("V41_15K_OMITTED_OUTER_OK", proc.stdout)
+            expected15k = ("# V4.1 15KB 中文 Spec\n```python\nprint('ok')\n```\n" * 350)[:15360]
+            self.assertEqual((ws / "v41_15k.md").read_text(encoding="utf-8"), expected15k)
+            rows = [json.loads(l) for l in tel.read_text(encoding="utf-8").splitlines() if l.strip()]
+            summaries = [r for r in rows if r.get("step") == "response-stream-summary" and r.get("outcome") == "TOOL_CALL_VALIDATED"]
+            self.assertEqual(len(summaries), 1)
+            self.assertEqual(summaries[0]["engine"], "rust_wasm")
+            self.assertEqual(summaries[0]["streaming_mode"], "incremental")
+            self.assertEqual(summaries[0]["dialect"], "v41")
+            self.assertLess(summaries[0]["parser_peak_buffered_bytes"], 512)
+            self.assertGreater(summaries[0]["sdk_accumulated_arg_bytes"], 15000)
+            self.assertEqual(summaries[0]["usage"]["total_tokens"], 4020)
+
+        # 9c: finish_reason="length" MUST fail closed with ZERO files written!
+        with tempfile.TemporaryDirectory(prefix="oc_p24_len_") as td:
+            ws = Path(td)
+            self.gw.scenario = "p24_finish_length_no_exec"
+            proc = self._run_host(ws, model="dsv4.1-flash-1017-nx14", prompt="Length truncated", codec="dsml", timeout_s=20)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse((ws / "len_cut.txt").exists(), "finish_reason=length MUST NOT execute tool call!")
 
 
 if __name__ == "__main__":

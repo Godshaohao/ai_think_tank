@@ -1,5 +1,5 @@
-// Request-side rewrite (P2.3): strict tool schema extraction (Boolean schemas, duplicate/unsupported
-// tool rejection), strict tool_choice validation, codec-consistent history, and rewrite timing.
+// Request-side rewrite (P2.4): strict tool schema extraction, strict tool_choice validation,
+// V3.2/V4/V4.1 dialect selection, parallel tool result reordering, and rewrite timing.
 import {extractToolSchemasStrict} from './validation.mjs';
 import {createProtocolCodec} from './codecs/index.mjs';
 import {convertMessagesForCodec} from './history.mjs';
@@ -36,7 +36,10 @@ export function rewriteChatRequestBody(
   {
     codecName = 'dsml',
     dsmlBar = 'fullwidth',
-    dsmlEnvelope = 'function_calls',
+    dsmlEnvelope = '',
+    dsmlDialect = 'auto',
+    engine = 'rust',
+    allowOmittedOuterClose = true,
     preserveReasoningContent = true,
     now = Date.now,
   } = {},
@@ -67,7 +70,14 @@ export function rewriteChatRequestBody(
   const toolChoice = tcRes.value;
   const parallelToolCalls = body.parallel_tool_calls !== false;
 
-  const codec = createProtocolCodec(codecName, {dsmlBar, dsmlEnvelope});
+  const codec = createProtocolCodec(codecName, {
+    dsmlBar,
+    dsmlEnvelope,
+    dsmlDialect,
+    model: typeof body.model === 'string' ? body.model : '',
+    engine,
+    allowOmittedOuterClose,
+  });
   const protocolPrompt = codec.buildSystemPrompt(toolMap, {toolChoice, parallelToolCalls});
   const rewritten = {...body};
   delete rewritten.tools;
@@ -87,6 +97,8 @@ export function rewriteChatRequestBody(
     ok: true,
     codec,
     codecName: codec.name,
+    dialect: codec.dialect ?? null,
+    engine: codec.engine ?? engine,
     token: codec.token,
     toolMap,
     toolChoice,

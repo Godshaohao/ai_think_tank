@@ -1,11 +1,30 @@
-// Unified Incremental Live-Text + Atomic Protocol Response Transform (P2.3).
+// Unified Incremental (Rust WASM + Deferred JSON Close) & Buffered Response Transform (P2.4).
 //
-// Uses the EXACT SAME OutsideProtocolScanner as complete codec parsing (`parseCompleteContent`),
-// guaranteeing 100% identical outputs across 1-byte, random-chunk, and full-SSE inputs.
+// Modes:
+// - `streamingMode === 'incremental'` (default for DSML):
+//   Runs Rust WASM Incremental DSML Argument Transcoder (`codecs/dsml-transcoder.mjs`) directly
+//   inside the TransformStream:
+//     * Plain text & Markdown code fences stream live.
+//     * Tool name + `string="true"` parameter contents stream as OpenAI `delta.tool_calls`
+//       fragments in real time with O(1) holdback (<=20 bytes).
+//     * Deferred JSON Close: final `}` / `{}` for ALL invokes is withheld until upstream ends
+//       cleanly (`[DONE]` + clean `finish_reason` + zero SSE errors + all constraints satisfied).
+//       On mid-stream abort, `finish_reason="length"`, `content_filter`, or protocol error,
+//       ZERO closing `}` are emitted -> OpenCode SDK executes ZERO partial tools!
+// - `streamingMode === 'buffered'` (fallback / A/B comparison / Sentinel codec):
+//   Buffers the protocol tail (up to maxBufferBytes) and validates atomically at flush using the
+//   EXACT SAME Rust/JS DSML parser rules.
+//
+// Strict SSE Integrity (P0):
+// - Malformed SSE JSON immediately fails closed (`UPSTREAM_TRANSPORT_ERROR: malformed_sse_json`).
+// - Upstream SSE `{"error": ...}` immediately fails closed and propagates without releasing closers.
+// - Preserves real upstream `id`, `created`, `model`, `usage`, and `finish_reason` (`stop`, `length`, `content_filter`).
+import {createHash} from 'node:crypto';
 import {IncrementalSSEParser, formatSSEChunk, formatSSEUsageOnly} from './sse.mjs';
 import {OutsideProtocolScanner} from './codecs/scanner.mjs';
+import {createDsmlTranscoder} from './codecs/dsml-transcoder.mjs';
 
-export const DEFAULT_MAX_BUFFER_BYTES = 4 * 1024 * 1024; // 4 MiB per-request protocol buffer
+export const DEFAULT_MAX_BUFFER_BYTES = 4 * 1024 * 1024; // 4 MiB per-request buffer cap
 
 const ERROR_TYPE_BY_OUTCOME = Object.freeze({
   TOOL_PROTOCOL_MISMATCH: 'protocol.mismatch',
@@ -75,6 +94,9 @@ export function createResponseTransform(
     now = Date.now,
   } = {},
 ) {
+  const streamingMode = (reqCtx.codecName === 'dsml' && reqCtx.streamingMode !== 'buffered')
+    ? 'incremental'
+    : 'buffered';
   const sse = new IncrementalSSEParser({maxEventBytes: maxBufferBytes});
   const encoder = new TextEncoder();
 
@@ -88,25 +110,49 @@ export function createResponseTransform(
   let upstreamEvents = 0;
   let invalidJsonEvents = 0;
   let transformedEvents = 0;
+  let streamAbortedEarly = false;
 
+  // Buffered-mode state
   const protoParts = [];
   let bufferedBytes = 0;
   let peakBufferedBytes = 0;
   let bufferOverflowed = false;
   let liveTextBytesEmitted = 0;
+  let sdkAccumulatedArgBytes = 0;
 
+  // Timing telemetry
   const tStart = reqCtx.startedAtMs ?? now();
   let upstreamFirstAt = null;
   let upstreamLastAt = null;
   let transformedFirstAt = null;
   let transformedLastAt = null;
+  let firstArgDeltaAt = null;
   let lastEmitAt = tStart;
+  let maxEventGapMs = 0;
   let finalized = false;
   let activeController = null;
+
+  // Incremental Rust WASM / JS parity transcoder (created only in incremental mode)
+  const transcoder = streamingMode === 'incremental'
+    ? createDsmlTranscoder({
+        engine: reqCtx.engine ?? 'rust',
+        toolMap: reqCtx.toolMap,
+        toolChoice: reqCtx.toolChoice,
+        parallelToolCalls: reqCtx.parallelToolCalls !== false,
+        maxNonStringBytes: maxBufferBytes,
+        allowOmittedOuterClose: reqCtx.allowOmittedOuterClose !== false,
+        deferredClose: true,
+      })
+    : null;
+
+  const incrementalClosedCalls = [];
 
   const finishLifecycle = (terminalState, summaryExtra) => {
     if (finalized) return;
     finalized = true;
+    const parserPeak = transcoder ? transcoder.peakBufferedBytes : peakBufferedBytes;
+    const sdkArgBytes = transcoder ? transcoder.sdkAccumulatedArgBytes : sdkAccumulatedArgBytes;
+    if (transcoder) transcoder.dispose();
     const cleanupOk = typeof onLifecycleEnd === 'function' ? Boolean(onLifecycleEnd(terminalState)) : true;
     if (typeof onSummary !== 'function') return;
     const rssMb = Math.round((process.memoryUsage().rss / (1024 * 1024)) * 10) / 10;
@@ -116,6 +162,9 @@ export function createResponseTransform(
       agent: reqCtx.agent,
       kind: reqCtx.kind,
       codec: reqCtx.codecName,
+      dialect: reqCtx.dialect ?? null,
+      engine: transcoder ? transcoder.engine : (reqCtx.engine ?? 'js'),
+      streaming_mode: streamingMode,
       model,
       correlation: reqCtx.correlation ?? 'unknown',
       lifecycle_state: terminalState,
@@ -129,11 +178,15 @@ export function createResponseTransform(
       transformed_sse_events: transformedEvents,
       live_text_bytes_emitted: liveTextBytesEmitted,
       buffered_bytes: bufferedBytes,
-      peak_buffered_bytes: peakBufferedBytes,
+      peak_buffered_bytes: parserPeak,
+      parser_peak_buffered_bytes: parserPeak,
+      sdk_accumulated_arg_bytes: sdkArgBytes,
       upstream_first_sse_ms: upstreamFirstAt !== null ? upstreamFirstAt - tStart : null,
       upstream_last_sse_ms: upstreamLastAt !== null ? upstreamLastAt - tStart : null,
       transformed_first_sse_ms: transformedFirstAt !== null ? transformedFirstAt - tStart : null,
       transformed_last_sse_ms: transformedLastAt !== null ? transformedLastAt - tStart : null,
+      first_arg_delta_ms: firstArgDeltaAt !== null ? firstArgDeltaAt - tStart : null,
+      max_event_gap_ms: maxEventGapMs,
       usage: lastUsage,
       ...summaryExtra,
     });
@@ -141,7 +194,12 @@ export function createResponseTransform(
 
   const enqueueChunk = (controller, str) => {
     const t = now();
-    if (transformedFirstAt === null) transformedFirstAt = t;
+    if (transformedFirstAt === null) {
+      transformedFirstAt = t;
+    } else {
+      const gap = Math.max(0, t - transformedLastAt);
+      if (gap > maxEventGapMs) maxEventGapMs = gap;
+    }
     transformedLastAt = t;
     lastEmitAt = t;
     transformedEvents++;
@@ -157,10 +215,19 @@ export function createResponseTransform(
     if (typeof d.content === 'string') {
       liveTextBytesEmitted += Buffer.byteLength(d.content, 'utf8');
     }
+    if (Array.isArray(d.tool_calls)) {
+      for (const tc of d.tool_calls) {
+        if (typeof tc?.function?.arguments === 'string' && tc.function.arguments.length > 0) {
+          if (firstArgDeltaAt === null) firstArgDeltaAt = now();
+          sdkAccumulatedArgBytes += Buffer.byteLength(tc.function.arguments, 'utf8');
+        }
+      }
+    }
     enqueueChunk(controller, formatSSEChunk({id: chunkId, created, model, delta: d, finishReason}));
   };
 
   const emitErrorAndAbort = (controller, {outcome, reason, upstreamOk, terminalState = 'FAILED'}) => {
+    streamAbortedEarly = true;
     const errType = ERROR_TYPE_BY_OUTCOME[outcome] ?? 'provider.transport';
     const errPayload = {
       error: {
@@ -182,31 +249,82 @@ export function createResponseTransform(
     });
   };
 
-  const scanner = new OutsideProtocolScanner({
-    triggers: reqCtx.codec?.triggerPrefixes ?? [],
-    onPlainText: text => {
-      if (activeController && text) emitDelta(activeController, {content: text});
-    },
-    onProtocolChunk: chunk => {
-      if (!chunk || bufferOverflowed) return;
-      const nBytes = Buffer.byteLength(chunk, 'utf8');
-      if (bufferedBytes + nBytes > maxBufferBytes) {
-        bufferOverflowed = true;
-        protoParts.length = 0;
+  const emitTranscoderEvents = (controller, events, upstreamOk) => {
+    for (const ev of events) {
+      if (streamAbortedEarly) return;
+      if (ev.type === 'text') {
+        emitDelta(controller, {content: ev.text});
+      } else if (ev.type === 'tool_start') {
+        emitDelta(controller, {
+          tool_calls: [
+            {
+              index: ev.index,
+              id: ev.id,
+              type: 'function',
+              function: {name: ev.name, arguments: ''},
+            },
+          ],
+        });
+      } else if (ev.type === 'tool_args') {
+        emitDelta(controller, {
+          tool_calls: [
+            {
+              index: ev.index,
+              function: {arguments: ev.arguments},
+            },
+          ],
+        });
+      } else if (ev.type === 'tool_closed') {
+        const argBytes = Buffer.byteLength(ev.argumentsJson, 'utf8');
+        const argSha256 = createHash('sha256').update(ev.argumentsJson, 'utf8').digest('hex').slice(0, 16);
+        incrementalClosedCalls.push({
+          index: ev.index,
+          id: ev.id,
+          name: ev.name,
+          arg_bytes: argBytes,
+          arg_sha256: argSha256,
+          schema_valid: true,
+        });
+      } else if (ev.type === 'error') {
+        emitErrorAndAbort(controller, {
+          outcome: ev.code,
+          reason: ev.reason,
+          upstreamOk,
+        });
         return;
       }
-      bufferedBytes += nBytes;
-      if (bufferedBytes > peakBufferedBytes) peakBufferedBytes = bufferedBytes;
-      protoParts.push(chunk);
-      const t = now();
-      if (activeController && t - lastEmitAt >= 2000) {
-        lastEmitAt = t;
-        activeController.enqueue(encoder.encode(': tt-keepalive\n\n'));
-      }
-    },
-  });
+    }
+  };
+
+  // Buffered-mode scanner (used ONLY when streamingMode === 'buffered')
+  const scanner = streamingMode === 'buffered'
+    ? new OutsideProtocolScanner({
+        triggers: reqCtx.codec?.triggerPrefixes ?? [],
+        onPlainText: text => {
+          if (activeController && text) emitDelta(activeController, {content: text});
+        },
+        onProtocolChunk: chunk => {
+          if (!chunk || bufferOverflowed) return;
+          const nBytes = Buffer.byteLength(chunk, 'utf8');
+          if (bufferedBytes + nBytes > maxBufferBytes) {
+            bufferOverflowed = true;
+            protoParts.length = 0;
+            return;
+          }
+          bufferedBytes += nBytes;
+          if (bufferedBytes > peakBufferedBytes) peakBufferedBytes = bufferedBytes;
+          protoParts.push(chunk);
+          const t = now();
+          if (activeController && t - lastEmitAt >= 2000) {
+            lastEmitAt = t;
+            activeController.enqueue(encoder.encode(': tt-keepalive\n\n'));
+          }
+        },
+      })
+    : null;
 
   const processEventData = (dataStr, controller) => {
+    if (streamAbortedEarly) return;
     const t = now();
     if (upstreamFirstAt === null) {
       upstreamFirstAt = t;
@@ -222,8 +340,26 @@ export function createResponseTransform(
       obj = JSON.parse(dataStr);
     } catch {
       invalidJsonEvents++;
+      // P0 SSE integrity: NEVER silently ignore malformed SSE JSON!
+      emitErrorAndAbort(controller, {
+        outcome: 'UPSTREAM_TRANSPORT_ERROR',
+        reason: `malformed_sse_json_events:${invalidJsonEvents}`,
+        upstreamOk: false,
+      });
       return;
     }
+    if (obj && typeof obj === 'object' && obj.error) {
+      const msg = typeof obj.error === 'string'
+        ? obj.error
+        : (obj.error.message || obj.error.code || 'upstream_sse_error');
+      emitErrorAndAbort(controller, {
+        outcome: 'UPSTREAM_TRANSPORT_ERROR',
+        reason: `upstream_sse_error:${String(msg).slice(0, 160)}`,
+        upstreamOk: false,
+      });
+      return;
+    }
+
     upstreamEvents++;
     if (typeof obj.id === 'string' && obj.id) chunkId = obj.id;
     if (Number.isInteger(obj.created)) created = obj.created;
@@ -251,17 +387,21 @@ export function createResponseTransform(
 
     if (typeof delta.content === 'string' && delta.content.length > 0) {
       activeController = controller;
-      scanner.push(delta.content);
+      if (transcoder) {
+        emitTranscoderEvents(controller, transcoder.feed(delta.content), true);
+      } else {
+        scanner.push(delta.content);
+      }
     }
   };
 
   return new TransformStream({
     transform(chunk, controller) {
       try {
-        if (bufferOverflowed || sse.overflowed) return;
+        if (streamAbortedEarly || bufferOverflowed || sse.overflowed) return;
         for (const ev of sse.push(chunk)) {
           processEventData(ev, controller);
-          if (bufferOverflowed || sse.overflowed) break;
+          if (streamAbortedEarly || bufferOverflowed || sse.overflowed) break;
         }
       } catch (err) {
         emitErrorAndAbort(controller, {
@@ -274,6 +414,7 @@ export function createResponseTransform(
     flush(controller) {
       try {
         activeController = controller;
+        if (streamAbortedEarly) return;
         if (bufferOverflowed || sse.overflowed) {
           emitErrorAndAbort(controller, {
             outcome: 'BUFFER_LIMIT_EXCEEDED',
@@ -294,30 +435,105 @@ export function createResponseTransform(
         }
         for (const ev of tailEvents) {
           processEventData(ev, controller);
+          if (streamAbortedEarly) return;
         }
 
-        const hasCleanFinish =
+        const enteredProto = transcoder ? transcoder.enteredProtocol : scanner.inProtocol;
+        const isTruncatedFinish = upstreamFinishReason === 'length' || upstreamFinishReason === 'content_filter';
+        const hasTransportClosure =
           upstreamEvents > 0
           && !hadUnterminatedLine
           && invalidJsonEvents === 0
-          && (seenDone || upstreamFinishReason === 'stop' || upstreamFinishReason === 'tool_calls')
-          && upstreamFinishReason !== 'length';
+          && (seenDone || upstreamFinishReason === 'stop' || upstreamFinishReason === 'tool_calls' || isTruncatedFinish);
 
-        if (!hasCleanFinish) {
-          const outcome = scanner.inProtocol ? 'INCOMPLETE_TOOL_CALL' : 'UPSTREAM_TRANSPORT_ERROR';
-          const reason = upstreamFinishReason === 'length'
-            ? 'upstream_truncated_length'
-            : hadUnterminatedLine
-              ? 'unterminated_sse_line'
-              : invalidJsonEvents > 0
-                ? `malformed_sse_json_events:${invalidJsonEvents}`
-                : 'missing_upstream_done_or_finish_reason';
+        if (!hasTransportClosure) {
+          if (transcoder) {
+            // Drain with cleanStop=false -> releases ZERO deferred closing braces!
+            transcoder.finish({cleanStop: false});
+          }
+          const outcome = enteredProto ? 'INCOMPLETE_TOOL_CALL' : 'UPSTREAM_TRANSPORT_ERROR';
+          const reason = hadUnterminatedLine
+            ? 'unterminated_sse_line'
+            : invalidJsonEvents > 0
+              ? `malformed_sse_json_events:${invalidJsonEvents}`
+              : 'missing_upstream_done_or_finish_reason';
           emitErrorAndAbort(controller, {outcome, reason, upstreamOk: false});
           return;
         }
 
-        scanner.flush();
+        // Distinguish `length` and `content_filter`:
+        // - If protocol was entered -> fail closed (NEVER release deferred `}` or convert to `tool_calls`!)
+        // - If pure plain text -> preserve real upstream `finish_reason` (`length` / `content_filter`)!
+        if (isTruncatedFinish) {
+          if (enteredProto) {
+            if (transcoder) transcoder.finish({cleanStop: false});
+            emitErrorAndAbort(controller, {
+              outcome: 'INCOMPLETE_TOOL_CALL',
+              reason: upstreamFinishReason === 'length' ? 'upstream_truncated_length' : 'upstream_content_filter',
+              upstreamOk: false,
+            });
+            return;
+          }
+          // Flush any trailing outside plain text cleanly without synthesizing tool calls
+          if (transcoder) {
+            emitTranscoderEvents(controller, transcoder.finish({cleanStop: false}), true);
+            if (streamAbortedEarly) return;
+          } else {
+            scanner.flush();
+          }
+          if (transcoder ? transcoder.enteredProtocol : scanner.inProtocol) {
+            emitErrorAndAbort(controller, {
+              outcome: 'INCOMPLETE_TOOL_CALL',
+              reason: upstreamFinishReason === 'length' ? 'upstream_truncated_length' : 'upstream_content_filter',
+              upstreamOk: false,
+            });
+            return;
+          }
+          reqCtx.transition?.('VALIDATED');
+          emitDelta(controller, {}, upstreamFinishReason);
+          if (lastUsage) {
+            enqueueChunk(controller, formatSSEUsageOnly({id: chunkId, created, model, usage: lastUsage}));
+          }
+          controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+          finishLifecycle('COMPLETED', {
+            outcome: 'TEXT_RESPONSE_OK',
+            upstream_stream_ok: true,
+            local_synthesis_ok: true,
+            incomplete_abort: false,
+            finish_reason: upstreamFinishReason,
+            tool_calls: [],
+          });
+          return;
+        }
 
+        // === INCREMENTAL MODE (Rust WASM / JS parity + Deferred JSON Close) ===
+        if (transcoder) {
+          const endEvents = transcoder.finish({cleanStop: true});
+          emitTranscoderEvents(controller, endEvents, true);
+          if (streamAbortedEarly || transcoder.failed) return;
+
+          reqCtx.transition?.('VALIDATED');
+          const finalFinish = incrementalClosedCalls.length > 0
+            ? 'tool_calls'
+            : (upstreamFinishReason || 'stop');
+          emitDelta(controller, {}, finalFinish);
+          if (lastUsage) {
+            enqueueChunk(controller, formatSSEUsageOnly({id: chunkId, created, model, usage: lastUsage}));
+          }
+          controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+          finishLifecycle('COMPLETED', {
+            outcome: incrementalClosedCalls.length > 0 ? 'TOOL_CALL_VALIDATED' : 'TEXT_RESPONSE_OK',
+            upstream_stream_ok: true,
+            local_synthesis_ok: true,
+            incomplete_abort: false,
+            finish_reason: finalFinish,
+            tool_calls: incrementalClosedCalls,
+          });
+          return;
+        }
+
+        // === BUFFERED MODE (A/B fallback & Sentinel codec) ===
+        scanner.flush();
         if (!scanner.inProtocol) {
           const constraint = enforceHostConstraints({status: 'TEXT_RESPONSE_OK', calls: []}, reqCtx);
           if (!constraint.ok) {
@@ -341,10 +557,13 @@ export function createResponseTransform(
           return;
         }
 
-        // Entered protocol region -> parse & validate ALL calls atomically via the EXACT SAME codec parser!
         const protoContent = protoParts.join('');
         protoParts.length = 0;
-        const parsed = reqCtx.codec.parseProtocolRegion(protoContent, reqCtx.toolMap);
+        const parsed = reqCtx.codec.parseProtocolRegion(protoContent, reqCtx.toolMap, {
+          cleanStop: true,
+          toolChoice: reqCtx.toolChoice,
+          parallelToolCalls: reqCtx.parallelToolCalls !== false,
+        });
 
         if (parsed.status !== 'TEXT_RESPONSE_OK' && parsed.status !== 'TOOL_CALL_VALIDATED') {
           emitErrorAndAbort(controller, {
@@ -406,11 +625,12 @@ export function createResponseTransform(
     },
     cancel(reason) {
       protoParts.length = 0;
+      const enteredProto = transcoder ? transcoder.enteredProtocol : scanner.inProtocol;
       finishLifecycle('CANCELLED', {
         outcome: 'UPSTREAM_TRANSPORT_ERROR',
         upstream_stream_ok: false,
         local_synthesis_ok: false,
-        incomplete_abort: scanner.inProtocol,
+        incomplete_abort: enteredProto,
         cancelled: true,
         cancel_reason: String(reason ?? 'cancelled'),
         tool_calls: [],
@@ -428,11 +648,33 @@ export function transformNonStreamingJson(data, reqCtx, {onSummary = null, onLif
   const choice = choices[0];
   const msg = choice.message && typeof choice.message === 'object' ? choice.message : {};
   const content = typeof msg.content === 'string' ? msg.content : '';
-  if (choice.finish_reason === 'length') {
+  const cleanStop = choice.finish_reason !== 'length' && choice.finish_reason !== 'content_filter';
+
+  const parsed = reqCtx.codec.parseCompleteContent(content, reqCtx.toolMap, {
+    cleanStop,
+    toolChoice: reqCtx.toolChoice,
+    parallelToolCalls: reqCtx.parallelToolCalls !== false,
+  });
+
+  if (!cleanStop && parsed.status === 'TEXT_RESPONSE_OK' && (parsed.calls?.length ?? 0) === 0) {
+    onLifecycleEnd?.('COMPLETED');
+    onSummary?.({
+      requestId: reqCtx.requestId,
+      outcome: 'TEXT_RESPONSE_OK',
+      upstream_stream_ok: true,
+      local_synthesis_ok: true,
+      finish_reason: choice.finish_reason,
+      tool_calls: [],
+    });
+    return {ok: true, status: 200, data};
+  }
+
+  if (choice.finish_reason === 'length' || choice.finish_reason === 'content_filter') {
     onLifecycleEnd?.('FAILED');
+    const reason = choice.finish_reason === 'length' ? 'upstream_truncated_length' : 'upstream_content_filter';
     const err = {
       error: {
-        message: 'INCOMPLETE_TOOL_CALL: upstream_truncated_length',
+        message: `INCOMPLETE_TOOL_CALL: ${reason}`,
         type: ERROR_TYPE_BY_OUTCOME.INCOMPLETE_TOOL_CALL,
         code: 'INCOMPLETE_TOOL_CALL',
       },
@@ -441,7 +683,6 @@ export function transformNonStreamingJson(data, reqCtx, {onSummary = null, onLif
     return {ok: false, status: 422, error: err};
   }
 
-  const parsed = reqCtx.codec.parseCompleteContent(content, reqCtx.toolMap);
   if (parsed.status !== 'TEXT_RESPONSE_OK' && parsed.status !== 'TOOL_CALL_VALIDATED') {
     onLifecycleEnd?.('FAILED');
     const err = {

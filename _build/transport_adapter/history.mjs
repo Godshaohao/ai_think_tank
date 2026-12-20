@@ -1,6 +1,8 @@
-// Bidirectional multi-turn history conversion (P2.3).
+// Bidirectional multi-turn history conversion (P2.4).
 //
 // Invariants:
+// - Reorders parallel `role: "tool"` results to match the preceding `assistant.tool_calls` ID order
+//   (`sortToolResultsByCallOrder`, aligned with DeepSeek official `deepseek-recipe` & `project-maya`).
 // - Preserves exact tool_call_id <-> tool result pairing (including parallel tool calls,
 //   Compaction summaries, and cross-model history switches).
 // - Wraps tool outputs in explicit untrusted-data boundaries with closing-tag escaping so
@@ -39,16 +41,73 @@ function hasNonTextBlocks(content) {
   return Array.isArray(content) && content.some(item => !(typeof item === 'string' || (item && item.type === 'text')));
 }
 
+/**
+ * Reorder parallel `role: "tool"` messages within each contiguous run of `tool`/`user` messages
+ * after an `assistant.tool_calls` turn so results match the original call order by `tool_call_id`.
+ * Non-tool messages keep their original relative slots; unknown IDs preserve stable original order.
+ */
+export function sortToolResultsByCallOrder(rawMessages) {
+  const list = Array.isArray(rawMessages) ? [...rawMessages] : [];
+  let callOrder = null; // Map<id, rank>
+  let i = 0;
+
+  while (i < list.length) {
+    const msg = list[i];
+    if (msg && msg.role === 'assistant' && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+      callOrder = new Map();
+      msg.tool_calls.forEach((tc, idx) => {
+        const id = typeof tc?.id === 'string' ? tc.id : '';
+        if (id) callOrder.set(id, idx);
+      });
+      i++;
+      continue;
+    }
+
+    if (msg && (msg.role === 'tool' || msg.role === 'user')) {
+      const start = i;
+      while (i < list.length && list[i] && (list[i].role === 'tool' || list[i].role === 'user')) {
+        i++;
+      }
+      if (callOrder && callOrder.size > 1) {
+        const toolSlots = [];
+        for (let k = start; k < i; k++) {
+          if (list[k]?.role === 'tool') toolSlots.push(k);
+        }
+        if (toolSlots.length > 1) {
+          const sorted = toolSlots
+            .map((slotIdx, origPos) => ({
+              msg: list[slotIdx],
+              rank: callOrder.has(list[slotIdx].tool_call_id)
+                ? callOrder.get(list[slotIdx].tool_call_id)
+                : Number.MAX_SAFE_INTEGER,
+              origPos,
+            }))
+            .sort((a, b) => (a.rank - b.rank) || (a.origPos - b.origPos));
+          for (let s = 0; s < toolSlots.length; s++) {
+            list[toolSlots[s]] = sorted[s].msg;
+          }
+        }
+      }
+      continue;
+    }
+
+    callOrder = null;
+    i++;
+  }
+  return list;
+}
+
 export function convertMessagesForCodec(
   rawMessages,
   protocolPrompt,
   codec,
   {preserveReasoningContent = true} = {},
 ) {
+  const orderedMessages = sortToolResultsByCallOrder(rawMessages);
   const out = [];
   const toolIdToName = new Map();
 
-  for (const msg of Array.isArray(rawMessages) ? rawMessages : []) {
+  for (const msg of orderedMessages) {
     if (!msg || typeof msg !== 'object') continue;
 
     if (msg.role === 'assistant' && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
@@ -101,7 +160,6 @@ export function convertMessagesForCodec(
       const id = typeof msg.tool_call_id === 'string' ? msg.tool_call_id : '';
       const name = typeof msg.name === 'string' && msg.name ? msg.name : (toolIdToName.get(id) ?? 'unknown');
       if (hasNonTextBlocks(msg.content)) {
-        // Preserve non-text blocks (e.g. images returned by a tool) without silently dropping them.
         const headerPart = {type: 'text', text: `${TOOL_OUT_OPEN} id=${id} name=${name} data_only="true"]`};
         const footerPart = {type: 'text', text: TOOL_OUT_CLOSE};
         const mapped = msg.content.map(item =>
@@ -128,7 +186,6 @@ export function convertMessagesForCodec(
       continue;
     }
 
-    // Preserve user/system/developer/assistant messages including multipart arrays intact.
     const cloned = {...msg};
     if (!preserveReasoningContent) {
       delete cloned.reasoning_content;
@@ -137,8 +194,6 @@ export function convertMessagesForCodec(
     out.push(cloned);
   }
 
-  // Place protocol specification in the LAST leading system/developer message so later
-  // developer/Code-Mode prompts cannot override transport protocol rules.
   let lastLeadSysIdx = -1;
   for (let i = 0; i < out.length; i++) {
     if (out[i].role === 'system' || out[i].role === 'developer') {

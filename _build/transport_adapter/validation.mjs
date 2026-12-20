@@ -1,11 +1,13 @@
-// Dynamic Tool Schema extraction and PARTIAL structural pre-validation (P2.3).
+// Dynamic Tool Schema extraction and lightweight structural pre-validation (P2.4).
 //
 // Explicit Scope Boundary:
-// This module performs structural pre-validation (tool allowlist, required keys, primitive/nested
-// types, key-order-independent enum/const, allOf/anyOf/oneOf/not, pattern, numeric/length bounds,
-// uniqueItems, and Boolean schemas). Complex JSON Schema features ($ref, $defs, patternProperties,
-// dependentRequired, if/then/else) are intentionally deferred to OpenCode's native tool executor
-// so we never create a conflicting dual validation standard.
+// Transport Adapter performs ONLY transport-level pre-validation:
+//   - Strict tool schema extraction (Boolean schemas `true`/`false`, duplicate tool rejection,
+//     non-`function` tool rejection)
+//   - Declared tool allowlist, required keys, top-level primitive types, `string="false"` JSON coercion
+// Complex JSON Schema keywords ($ref, $defs, allOf/anyOf/oneOf/not, pattern, uniqueItems,
+// patternProperties, dependentRequired, if/then/else) are delegated to OpenCode's native tool
+// executor so we never maintain a conflicting second JSON Schema engine.
 import {createHash, randomBytes} from 'node:crypto';
 
 export function extractToolSchemasStrict(tools) {
@@ -27,7 +29,7 @@ export function extractToolSchemasStrict(tools) {
     if (map.has(name)) {
       return {ok: false, map, reason: `duplicate_tool_name:${name}`};
     }
-    // Preserve Boolean schemas (`parameters: false` or `parameters: true`) faithfully!
+    // Preserve Boolean schemas (`parameters: false` or `parameters: true`) faithfully.
     let params;
     if (typeof fn.parameters === 'boolean') {
       params = fn.parameters;
@@ -73,105 +75,40 @@ function matchesPrimitiveType(val, expectedType) {
   }
 }
 
+export function coerceNonStringParam(rawValue, propSchema) {
+  const trimmed = String(rawValue ?? '').trim();
+  if (!trimmed) {
+    return {ok: false, reason: 'empty_non_string_value', value: null};
+  }
+  try {
+    return {ok: true, reason: null, value: JSON.parse(trimmed)};
+  } catch {
+    // Allow string fallback ONLY when the declared property schema explicitly permits string.
+    const types = propSchema && typeof propSchema === 'object'
+      ? (Array.isArray(propSchema.type) ? propSchema.type : (propSchema.type ? [propSchema.type] : []))
+      : [];
+    if (types.includes('string')) {
+      return {ok: true, reason: null, value: String(rawValue)};
+    }
+    return {ok: false, reason: 'invalid_json', value: null};
+  }
+}
+
+/**
+ * Lightweight transport-layer structural pre-validation.
+ * Complex JSON Schema semantics ($ref, allOf/anyOf/oneOf/not, pattern, uniqueItems, etc.)
+ * are intentionally delegated to OpenCode's native tool executor.
+ */
 export function validateValueAgainstSchema(val, schema, path = '$') {
   if (schema === true || schema === null || schema === undefined) return {ok: true, reason: null};
   if (schema === false) return {ok: false, reason: `boolean_schema_false:${path}`};
   if (typeof schema !== 'object') return {ok: true, reason: null};
-  // Defer complex JSON Schema keywords to OpenCode's native executor.
   if (typeof schema.$ref === 'string') return {ok: true, reason: null};
-
-  if (Object.hasOwn(schema, 'const')) {
-    if (canonicalStringify(val) !== canonicalStringify(schema.const)) {
-      return {ok: false, reason: `const_mismatch:${path}`};
-    }
-  }
-  if (Array.isArray(schema.enum)) {
-    const target = canonicalStringify(val);
-    if (!schema.enum.some(item => canonicalStringify(item) === target)) {
-      return {ok: false, reason: `enum_mismatch:${path}`};
-    }
-  }
-  if (Array.isArray(schema.allOf)) {
-    for (const sub of schema.allOf) {
-      const res = validateValueAgainstSchema(val, sub, path);
-      if (!res.ok) return res;
-    }
-  }
-  if (Array.isArray(schema.anyOf) && schema.anyOf.length > 0) {
-    if (!schema.anyOf.some(sub => validateValueAgainstSchema(val, sub, path).ok)) {
-      return {ok: false, reason: `anyOf_failed:${path}`};
-    }
-  }
-  if (Array.isArray(schema.oneOf) && schema.oneOf.length > 0) {
-    const matches = schema.oneOf.filter(sub => validateValueAgainstSchema(val, sub, path).ok).length;
-    if (matches !== 1) return {ok: false, reason: `oneOf_failed:${path}`};
-  }
-  if (schema.not !== undefined) {
-    if (validateValueAgainstSchema(val, schema.not, path).ok) {
-      return {ok: false, reason: `not_failed:${path}`};
-    }
-  }
 
   if (schema.type !== undefined) {
     const types = Array.isArray(schema.type) ? schema.type : [schema.type];
     if (!types.some(t => matchesPrimitiveType(val, t))) {
       return {ok: false, reason: `type_mismatch:${path}:expected_${types.join('|')}`};
-    }
-  }
-
-  if (typeof val === 'string') {
-    if (Number.isInteger(schema.minLength) && val.length < schema.minLength) {
-      return {ok: false, reason: `minLength:${path}`};
-    }
-    if (Number.isInteger(schema.maxLength) && val.length > schema.maxLength) {
-      return {ok: false, reason: `maxLength:${path}`};
-    }
-    if (typeof schema.pattern === 'string') {
-      try {
-        if (!new RegExp(schema.pattern).test(val)) {
-          return {ok: false, reason: `pattern_mismatch:${path}`};
-        }
-      } catch {
-        // Defer invalid regex to native executor.
-      }
-    }
-  }
-
-  if (typeof val === 'number') {
-    if (typeof schema.minimum === 'number' && val < schema.minimum) {
-      return {ok: false, reason: `minimum:${path}`};
-    }
-    if (typeof schema.maximum === 'number' && val > schema.maximum) {
-      return {ok: false, reason: `maximum:${path}`};
-    }
-    if (typeof schema.exclusiveMinimum === 'number' && val <= schema.exclusiveMinimum) {
-      return {ok: false, reason: `exclusiveMinimum:${path}`};
-    }
-    if (typeof schema.exclusiveMaximum === 'number' && val >= schema.exclusiveMaximum) {
-      return {ok: false, reason: `exclusiveMaximum:${path}`};
-    }
-  }
-
-  if (Array.isArray(val)) {
-    if (Number.isInteger(schema.minItems) && val.length < schema.minItems) {
-      return {ok: false, reason: `minItems:${path}`};
-    }
-    if (Number.isInteger(schema.maxItems) && val.length > schema.maxItems) {
-      return {ok: false, reason: `maxItems:${path}`};
-    }
-    if (schema.uniqueItems === true) {
-      const seen = new Set();
-      for (const item of val) {
-        const key = canonicalStringify(item);
-        if (seen.has(key)) return {ok: false, reason: `uniqueItems:${path}`};
-        seen.add(key);
-      }
-    }
-    if (schema.items !== undefined && !Array.isArray(schema.items)) {
-      for (let i = 0; i < val.length; i++) {
-        const res = validateValueAgainstSchema(val[i], schema.items, `${path}[${i}]`);
-        if (!res.ok) return res;
-      }
     }
   }
 
@@ -190,9 +127,6 @@ export function validateValueAgainstSchema(val, schema, path = '$') {
         if (!res.ok) return res;
       } else if (!hasComplexObjectRule && schema.additionalProperties === false) {
         return {ok: false, reason: `additional_property_forbidden:${path}.${k}`};
-      } else if (schema.additionalProperties && typeof schema.additionalProperties === 'object') {
-        const res = validateValueAgainstSchema(v, schema.additionalProperties, `${path}.${k}`);
-        if (!res.ok) return res;
       }
     }
   }
@@ -200,10 +134,11 @@ export function validateValueAgainstSchema(val, schema, path = '$') {
   return {ok: true, reason: null};
 }
 
-export function validateToolCall(name, args, toolMap) {
+export function validateToolCallLight(name, args, toolMap) {
   if (typeof name !== 'string' || !name.trim()) {
     return {ok: false, reason: 'missing_tool_name'};
   }
+  if (!toolMap) return {ok: true, reason: null};
   const schema = toolMap.get(name);
   if (!schema) {
     return {ok: false, reason: `undeclared_tool:${name}`};
@@ -214,8 +149,12 @@ export function validateToolCall(name, args, toolMap) {
   return validateValueAgainstSchema(args, schema.parameters, name);
 }
 
+export function validateToolCall(name, args, toolMap) {
+  return validateToolCallLight(name, args, toolMap);
+}
+
 export function buildValidatedCall(name, args, toolMap) {
-  const check = validateToolCall(name, args, toolMap);
+  const check = validateToolCallLight(name, args, toolMap);
   if (!check.ok) return {ok: false, reason: check.reason, call: null};
   const serializedArgs = JSON.stringify(args);
   return {

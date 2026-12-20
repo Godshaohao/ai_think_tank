@@ -252,6 +252,7 @@ const WRITE_TOOL = {type: 'function', function: {name: 'write', parameters: {typ
   const outPlain = await rPlain.response.text();
   assert.ok(outPlain.includes('data: [DONE]'));
   assert.equal(cleanup.diagnostics().activeCount, 0);
+  assert.equal(cleanup.diagnostics().wasmHandles, 0);
   await cleanup();
 
   // Multi-process PID isolation & write_errors counter

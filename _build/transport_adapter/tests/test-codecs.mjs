@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {extractToolSchemas, extractToolSchemasStrict, validateToolCall} from '../validation.mjs';
 import {createProtocolCodec} from '../codecs/index.mjs';
+import {createDsmlTranscoder, getActiveWasmHandles} from '../codecs/dsml-transcoder.mjs';
 import {rewriteChatRequestBody} from '../request.mjs';
 import {createResponseTransform} from '../response.mjs';
 import {IncrementalSSEParser} from '../sse.mjs';
@@ -112,7 +113,7 @@ for (const codecName of ['dsml', 'fixed-sentinel', 'sentinel']) {
   assert.equal(rEmb.status, 'TOOL_PROTOCOL_MISMATCH', 'Embedded closing tag must NOT silently truncate!');
 
   const dupAttr = '<|DSML|calls><|DSML|invoke name="write" name="read"><|DSML|parameter name="path">a</|DSML|parameter></|DSML|invoke></|DSML|calls>';
-  assert.equal(dsml.parseCompleteContent(dupAttr, toolMap).reason, 'duplicate_dsml_attribute:name');
+  assert.equal(dsml.parseCompleteContent(dupAttr, toolMap).reason, 'duplicate_dsml_attr:name');
 
   const badStrAttr = '<|DSML|calls><|DSML|invoke name="read"><|DSML|parameter name="path" string="maybe">a</|DSML|parameter></|DSML|invoke></|DSML|calls>';
   assert.equal(dsml.parseCompleteContent(badStrAttr, toolMap).reason, 'invalid_dsml_string_attr:maybe');
@@ -224,7 +225,7 @@ async function runStreamWithChunkSizes(codec, wire, chunkSizes) {
   // Protocol appended to LAST leading system/developer message (index 1, NOT buried in index 0!)
   assert.equal(rw.rewrittenBody.messages[0].content, 'SYS_1');
   assert.ok(rw.rewrittenBody.messages[1].content.includes('DEV_CODE_MODE_PROMPT'));
-  assert.ok(rw.rewrittenBody.messages[1].content.includes('[ThinkTank Tool Transport Protocol: DSML]'));
+  assert.ok(rw.rewrittenBody.messages[1].content.includes('[ThinkTank Tool Transport Protocol: DSML'));
   // Multipart image preserved untouched!
   assert.equal(rw.rewrittenBody.messages[2].content[1].type, 'image_url');
   // Parallel tool IDs preserved and boundary injection escaped!
@@ -234,4 +235,138 @@ async function runStreamWithChunkSizes(codec, wire, chunkSizes) {
   assert.ok(rw.rewrittenBody.messages[4].content.includes('id=call_p2 name=read'));
 }
 
-console.log('PASS: P2.3 protocol/Markdown-in-body/1-byte-chunk-equivalence/Boolean-schema/history-escaping/multi-developer');
+// 6. P2.4: Rust WASM vs JS differential parity across V3.2 / V4 / V4.1 + mixed spacing + out-of-order parallel tool results
+{
+  const B = '\uff5c';
+  const v41Rw = rewriteChatRequestBody({
+    model: 'dsv4.1-flash-1017-nx14',
+    tools: [TOOLS[0], TOOLS[1]],
+    messages: [
+      {role: 'user', content: 'read both'},
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          {id: 'call_first', type: 'function', function: {name: 'read', arguments: '{"path":"first.txt"}'}},
+          {id: 'call_second', type: 'function', function: {name: 'read', arguments: '{"path":"second.txt"}'}},
+        ],
+      },
+      // Deliberately out-of-order tool results!
+      {role: 'tool', tool_call_id: 'call_second', content: 'CONTENT_SECOND'},
+      {role: 'tool', tool_call_id: 'call_first', content: 'CONTENT_FIRST'},
+    ],
+  });
+  assert.equal(v41Rw.ok, true);
+  assert.equal(v41Rw.dialect, 'v41');
+  assert.ok(v41Rw.rewrittenBody.messages[0].content.includes(`<${B}DSML${B} calls>`));
+  assert.ok(v41Rw.rewrittenBody.messages[2].content.includes(`<${B}DSML${B} invoke name="read">`));
+  const toolOutMsg = v41Rw.rewrittenBody.messages[3].content;
+  assert.ok(toolOutMsg.indexOf('id=call_first') < toolOutMsg.indexOf('id=call_second'), 'Parallel tool results MUST be reordered by call ID order!');
+
+  const wires = [
+    `<${B}DSML${B}function_calls><${B}DSML${B}invoke name="write"><${B}DSML${B}parameter name="path" string="true">a.md</${B}DSML${B}parameter><${B}DSML${B}parameter name="content" string="true">hi \`x\`\n中文</${B}DSML${B}parameter></${B}DSML${B}invoke></${B}DSML${B}function_calls>`,
+    `<${B}DSML${B}tool_calls><${B}DSML${B}invoke name="write"><${B}DSML${B}parameter name="path" string="true">a.md</${B}DSML${B}parameter><${B}DSML${B}parameter name="content" string="true">hi \`x\`\n中文</${B}DSML${B}parameter></${B}DSML${B}invoke></${B}DSML${B}tool_calls>`,
+    `<${B}DSML${B} calls><${B}DSML${B} invoke name="write"><${B}DSML${B} parameter name="path" string="true">a.md</${B}DSML${B} parameter><${B}DSML${B} parameter name="content" string="true">hi \`x\`\n中文</${B}DSML${B} parameter></${B}DSML${B} invoke></${B}DSML${B} calls>`,
+    // Screenshot Case A: opened unspaced `<｜DSML｜calls>`, closed V4.1 spaced `</｜DSML｜ calls>`!
+    `<${B}DSML${B}calls><${B}DSML${B}invoke name="write"><${B}DSML${B}parameter name="path" string="true">a.md</${B}DSML${B}parameter><${B}DSML${B}parameter name="content" string="true">hi \`x\`\n中文</${B}DSML${B}parameter></${B}DSML${B}invoke></${B}DSML${B} calls>`,
+    // Screenshot Case B: cleanly closed `</parameter>` and `</invoke>`, ONLY outer `</｜DSML｜ calls>` omitted at clean stop!
+    `<${B}DSML${B} calls>\n<${B}DSML${B} invoke name="write">\n<${B}DSML${B} parameter name="path" string="true">a.md</${B}DSML${B} parameter>\n<${B}DSML${B} parameter name="content" string="true">hi \`x\`\n中文</${B}DSML${B} parameter>\n</${B}DSML${B} invoke>\n`,
+  ];
+
+  for (const w of wires) {
+    const runEngine = (eng, step) => {
+      const tx = createDsmlTranscoder({engine: eng, toolMap, mintId: i => `id_${i}`});
+      const out = [];
+      try {
+        for (let p = 0; p < w.length; p += step) out.push(...tx.feed(w.slice(p, p + step)));
+        out.push(...tx.finish({cleanStop: true}));
+      } finally {
+        tx.dispose();
+      }
+      const closed = out.filter(e => e.type === 'tool_closed').map(e => ({name: e.name, args: JSON.parse(e.argumentsJson)}));
+      const errs = out.filter(e => e.type === 'error');
+      return {closed, errs};
+    };
+    const rRust1 = runEngine('rust', 1);
+    const rRust7 = runEngine('rust', 7);
+    const rJs1 = runEngine('js', 1);
+    const rJs7 = runEngine('js', 7);
+    assert.equal(rRust1.errs.length, 0);
+    assert.deepEqual(rRust1, rRust7);
+    assert.deepEqual(rRust1, rJs1);
+    assert.deepEqual(rRust1, rJs7);
+    assert.deepEqual(rRust1.closed, [{name: 'write', args: {path: 'a.md', content: 'hi `x`\n中文'}}]);
+  }
+
+  // Screenshot Case C: inner `</parameter>` omitted even at clean stop -> MUST FAIL CLOSED with exact param diagnostic!
+  const unclosedParam = `<${B}DSML${B} calls><${B}DSML${B} invoke name="write"><${B}DSML${B} parameter name="path" string="true">a.md</${B}DSML${B} parameter><${B}DSML${B} parameter name="content" string="true">HALF_WRITTEN`;
+  for (const eng of ['rust', 'js']) {
+    const tx = createDsmlTranscoder({engine: eng, toolMap});
+    const evs = [];
+    try {
+      evs.push(...tx.feed(unclosedParam));
+      evs.push(...tx.finish({cleanStop: true}));
+    } finally {
+      tx.dispose();
+    }
+    const err = evs.find(e => e.type === 'error');
+    assert.equal(err?.code, 'INCOMPLETE_TOOL_CALL');
+    assert.equal(err?.reason, 'unclosed_dsml_parameter:content');
+    assert.equal(evs.filter(e => e.type === 'tool_closed').length, 0);
+  }
+
+  // Deferred Close multi-tool abort + malformed SSE JSON + finish_reason="length" + single-chunk non-string overflow
+  async function runRawSse(rawSse, {streamingMode = 'incremental'} = {}) {
+    const dsml = createProtocolCodec('dsml', {model: 'dsv4.1-flash-1017-nx14'});
+    let summary = null;
+    const src = new ReadableStream({
+      start(c) {
+        c.enqueue(new TextEncoder().encode(rawSse));
+        c.close();
+      },
+    });
+    const tr = createResponseTransform(
+      {requestId: 'p24', sessionID: 's', agent: 'builder', kind: 'primary', model: 'dsv4.1-flash-1017-nx14', codec: dsml, codecName: 'dsml', dialect: 'v41', engine: 'rust', streamingMode, toolMap, toolChoice: {mode: 'auto'}, parallelToolCalls: true},
+      {onSummary: s => { summary = s; }, maxBufferBytes: 4096},
+    );
+    const out = await new Response(src.pipeThrough(tr)).text();
+    return {out, summary};
+  }
+
+  // Malformed SSE JSON MUST NOT be silently ignored!
+  const badJsonRes = await runRawSse('data: {"id":"1","choices":[{"index":0,"delta":{"content":"hi"}}]}\n\ndata: {BROKEN_JSON\n\ndata: [DONE]\n\n');
+  assert.equal(badJsonRes.summary.outcome, 'UPSTREAM_TRANSPORT_ERROR');
+  assert.ok(badJsonRes.out.includes('malformed_sse_json_events'));
+
+  // Plain text with finish_reason="length" preserves "length" cleanly
+  const plainLen = await runRawSse(
+    `data: ${JSON.stringify({id: '1', choices: [{index: 0, delta: {role: 'assistant', content: 'truncated prose'}, finish_reason: null}]})}\n\n`
+    + `data: ${JSON.stringify({id: '1', choices: [{index: 0, delta: {}, finish_reason: 'length'}]})}\n\ndata: [DONE]\n\n`,
+  );
+  assert.equal(plainLen.summary.outcome, 'TEXT_RESPONSE_OK');
+  assert.equal(plainLen.summary.finish_reason, 'length');
+
+  // Protocol call with finish_reason="length" MUST fail closed (ZERO closing `}` emitted!)
+  const toolLen = await runRawSse(
+    `data: ${JSON.stringify({id: '1', choices: [{index: 0, delta: {role: 'assistant', content: `<${B}DSML${B} calls><${B}DSML${B} invoke name="read"><${B}DSML${B} parameter name="path" string="true">a.txt</${B}DSML${B} parameter></${B}DSML${B} invoke>`}, finish_reason: null}]})}\n\n`
+    + `data: ${JSON.stringify({id: '1', choices: [{index: 0, delta: {}, finish_reason: 'length'}]})}\n\ndata: [DONE]\n\n`,
+  );
+  assert.equal(toolLen.summary.outcome, 'INCOMPLETE_TOOL_CALL');
+  assert.equal(toolLen.summary.error_reason, 'upstream_truncated_length');
+  assert.equal(toolLen.summary.tool_calls.length, 0);
+
+  // Single-chunk oversized non-string param MUST trigger BUFFER_LIMIT_EXCEEDED (no bypass!)
+  const hugeArr = '1,'.repeat(3000) + '1';
+  const overflowTx = createDsmlTranscoder({engine: 'rust', toolMap, maxNonStringBytes: 1024});
+  let ovEvs = [];
+  try {
+    ovEvs = overflowTx.feed(`<${B}DSML${B} calls><${B}DSML${B} invoke name="read"><${B}DSML${B} parameter name="path" string="false">[${hugeArr}]</${B}DSML${B} parameter></${B}DSML${B} invoke></${B}DSML${B} calls>`);
+  } finally {
+    overflowTx.dispose();
+  }
+  assert.equal(ovEvs.find(e => e.type === 'error')?.code, 'BUFFER_LIMIT_EXCEEDED');
+
+  assert.equal(getActiveWasmHandles(), 0, 'ZERO WASM handle leaks allowed!');
+}
+
+console.log('PASS: P2.4 Rust-WASM/JS parity, V3.2/V4/V4.1 dialects, Deferred-Close, SSE integrity, Boolean-schema & history ordering');
