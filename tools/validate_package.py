@@ -12,7 +12,7 @@ BASE = Path(__file__).resolve().parents[1]
 AGENTS = ['chief', 'product-expert', 'system-architect', 'math-algorithm',
           'data-knowledge', 'information-architect', 'information-designer',
           'communication-expert', 'philosopher', 'builder', 'verifier',
-          'knowledge-architect', 'decision-expert']
+          'knowledge-architect', 'decision-expert', 'challenger']
 NESTED_AGENTS = {
     'system-architect': ('data-knowledge', 'math-algorithm'),
     'information-designer': ('information-architect', 'communication-expert'),
@@ -101,7 +101,7 @@ def check_frontmatter(path, is_agent):
         expected_rules = {
             ('subagent', '*'): 'allow' if path.stem == 'chief' else 'deny',
             ('edit', '*'): 'ask' if path.stem in ('chief', 'builder') else 'deny',
-            ('shell', '*'): 'deny' if path.stem == 'decision-expert' else 'ask',
+            ('shell', '*'): 'deny' if path.stem in ('decision-expert', 'challenger') else 'ask',
         }
         expected_rules.update((('subagent', agent), 'allow') for agent in NESTED_AGENTS.get(path.stem, ()))
         if path.stem == 'chief':

@@ -55,8 +55,9 @@ class DispatchTests(unittest.TestCase):
             self.assertEqual(len({task[key] for task in tasks}), len(tasks))
 
     def test_cases_have_skills_and_independent_criteria(self):
-        self.assertEqual(set(self.cases), {"DIRECT", "LEAD", "INDEPENDENT", "CONFLICT",
-                                          "UNKNOWN", "BUILD"})
+        self.assertEqual(set(self.cases), ({"DIRECT", "LEAD", "INDEPENDENT", "CONFLICT", "UNKNOWN", "BUILD"}
+                                           | {f"R{i:02}" for i in range(1, 8)}
+                                           | {f"S{i:02}" for i in range(1, 9)}))
         for name, case in self.cases.items():
             self.assertTrue((ROOT / ".opencode/skills" / case["skill"] / "SKILL.md").is_file())
             self.assertIn("- " + name + " ", read(FIXTURES / case["oracle_ref"]))

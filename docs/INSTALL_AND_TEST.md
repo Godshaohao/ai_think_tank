@@ -128,3 +128,8 @@ python3 -B tools/codebase_index.py query --index /authorized/output/code_index.j
 ## 7. 判定部署成功
 
 至少满足：两个子 Agent 能实际被 Chief 调用；两个技能在真实任务被加载；读写权限符合预期；一次失败修复复测闭环有真实日志；当目标/模型不正确时能切回讨论并要求用户确认。当前安装包尚未完成这些内网验收。
+
+
+## Chief 审议试点安装
+
+沿用根目录的单一 Runtime V2 入口。角色和 Skill 从 `.opencode` 权威源一同分发，先运行 SHA-256 清单和包检查。包含新的只读 Challenger，完整清单为 14 个 Agent、37 个 Skill。保留默认 `review_mode: observe`。通过 [审议验收矩阵](ACCEPTANCE_PLAN.md#chief-审议试点) 及 [受信宿主接口](GOAL_LOOP_V2.md#五独立审议关口) 在授权隔离环境核实实际参与、权限、回执、记录和恢复后，再审批强制模式。归档的历史分发文件用于复现对应版本。

@@ -1,5 +1,5 @@
 // Advisory controller: never aborts, compacts or creates sessions from an event callback.
-export const defaults={capacity:600000,reserve:32000,usageMode:'unverified',profiles:{chief:[64000,100000,128000],builder:[100000,128000,160000],'decision-expert':[64000,80000,100000],verifier:[64000,100000,128000],default:[100000,128000,160000]},risk:180000};
+export const defaults={capacity:600000,reserve:32000,usageMode:'unverified',profiles:{chief:[64000,100000,128000],builder:[100000,128000,160000],'decision-expert':[64000,80000,100000],challenger:[64000,80000,100000],verifier:[64000,100000,128000],default:[100000,128000,160000]},risk:180000};
 const valid=n=>Number.isSafeInteger(n)&&n>=0;
 export function policy(raw={}) {
  const p={...defaults,...raw,profiles:{...defaults.profiles,...raw.profiles}};

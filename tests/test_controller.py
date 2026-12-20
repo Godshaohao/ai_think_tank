@@ -98,6 +98,258 @@ class Tests(unittest.TestCase):
             text=True,
         )
 
+    def setup_review(self, *, stall=3):
+        self.c['review_mode'] = 'enforce'
+        self.c['budget']['stall_rounds'] = stall
+        self.c['budget']['max_rounds'] = 4
+        self.a.fix = False
+        self.a.review_calls = []
+        self.a.reconcile_calls = []
+        self.a.order = []
+        self.a.completion = self.review_receipt
+        dispatch = self.a.dispatch
+
+        def record_dispatch(packet):
+            self.a.order.append('Builder')
+            self.a.packet_sent = packet
+            return dispatch(packet)
+
+        def review(request, *, on_prepared):
+            self.a.review_calls.append(request)
+            self.a.order.append('Review')
+            self.a.intent = {key: request[key] for key in ('review_id', 'candidate', 'scope')}
+            self.a.intent.update(state='INTENT', host_scope='isolated-test')
+            on_prepared(self.a.intent)
+            return self.a.completion(request)
+
+        def reconcile(request, intent):
+            self.a.reconcile_calls.append(intent)
+            self.assertEqual(intent, self.a.intent)
+            return self.a.completion(request)
+
+        self.a.dispatch = record_dispatch
+        self.a.review = review
+        self.a.reconcile_review = reconcile
+        self.a.review_quiescent = lambda receipt: True
+
+    def review_receipt(self, request):
+        roles = ['chief', *request['required_roles']]
+        sessions = [{'session_id': 'review-' + role, 'role': role, 'recorded_input': 2} for role in roles]
+        return {
+            **{k: request[k] for k in ('review_id', 'candidate', 'scope')},
+            'host_scope': 'isolated-test', 'status': 'COMPLETED', 'isolated_read_only': True,
+            'quiescent': True, 'sessions': sessions, 'chief_session_id': 'review-chief',
+            'chief_evidence_ref': 'evidence-chief', 'recommendation': 'Reproduce using fixed inputs',
+            'participants': [
+                {**row, 'status': 'COMPLETED', 'result_ref': 'result-' + row['role'],
+                 'evidence_ref': 'evidence-' + row['role']} for row in sessions
+            ],
+            'objections': [{'id': 'O1', 'material': True}],
+            'chief_response': {'O1': {'disposition': 'ACCEPTED', 'reason': 'recorded reproduction'}},
+            'disposition': 'CONTINUE',
+        }
+
+    def test_review_before_builder_on_required_ac_regression(self):
+        self.setup_review()
+        self.c['acceptance'].append({
+            'id': 'AC2', 'required': True, 'kind': 'command',
+            'argv': [sys.executable, '-c', 'import pathlib,sys;sys.exit(int(pathlib.Path("regression").exists()))'],
+        })
+
+        def change_candidate(receipt, timeout):
+            if self.a.calls == 1:
+                (self.root / 'regression').touch()
+            else:
+                (self.root / 'regression').unlink()
+                (self.root / 'ok').touch()
+            return 'COMPLETED'
+
+        self.a.wait = change_candidate
+        self.assertEqual(self.runloop(), 'PASS')
+        self.assertEqual(self.a.order, ['Builder', 'Review', 'Builder'])
+        self.assertEqual(self.a.review_calls[0]['regressed_ac'], ['AC2'])
+        self.assertEqual(self.a.packet_sent['review_ref'], self.a.review_calls[0]['review_id'])
+        self.assertEqual(get_status(self.root)['recorded_input'], 6)
+
+    def test_stall_threshold_and_reuses_same_evidence(self):
+        for threshold, expected in [(1, []), (2, ['Review']), (3, ['Review'])]:
+            with self.subTest(threshold=threshold):
+                self.setup_review(stall=threshold)
+                from shutil import rmtree
+                rmtree(self.root / '.thinktank', ignore_errors=True)
+                self.a.calls = 0
+                self.assertEqual(self.runloop(), 'STALLED')
+                self.assertEqual([item for item in self.a.order if item == 'Review'], expected)
+                status = get_status(self.root)
+                self.assertEqual(status['stall'], threshold)
+                self.assertIn('NO_IMPROVEMENT', status['review_due']['triggers'])
+                if threshold == 1:
+                    self.assertEqual(status['review']['status'], 'DUE')
+
+    def test_enforce_blocks_unavailable_and_observe_does_not_dispatch_review(self):
+        self.setup_review(stall=2)
+        self.a.review = None
+        self.assertEqual(self.runloop(), 'BLOCKED')
+        self.assertEqual(self.a.calls, 1)
+        self.assertEqual(get_status(self.root)['review']['status'], 'NOT_DISPATCHED')
+
+        from shutil import rmtree
+        rmtree(self.root / '.thinktank')
+        self.a.calls = 0
+        self.c['review_mode'] = 'observe'
+        self.assertEqual(self.runloop(), 'STALLED')
+        self.assertEqual(self.a.calls, 2)
+        self.assertEqual(get_status(self.root)['review']['status'], 'NOT_DISPATCHED')
+
+    def test_review_rejects_untrusted_or_incomplete_receipts(self):
+        from shutil import rmtree
+        for replacement in (
+            {'chief_response': {}}, {'candidate': 'stale'}, {'host_scope': 'wrong'},
+            {'participants': []}, {'isolated_read_only': False}, {'sessions': []},
+            {'chief_response': {'O1': {'disposition': 'DEFERRED', 'reason': 'needs approval'}}},
+        ):
+            with self.subTest(replacement=replacement):
+                self.setup_review()
+                rmtree(self.root / '.thinktank', ignore_errors=True)
+                self.a.calls = 0
+                self.a.completion = lambda request: {**self.review_receipt(request), **replacement}
+                self.assertEqual(self.runloop(), 'BLOCKED')
+                self.assertEqual(self.a.calls, 1)
+                self.assertEqual(get_status(self.root)['review']['status'], 'RESULT_UNKNOWN')
+
+    def test_review_lost_receipt_reconciles_without_restart_or_duplicate_charge(self):
+        self.setup_review()
+        self.a.completion = lambda request: None
+        self.assertEqual(self.runloop(), 'BLOCKED')
+        self.assertEqual(self.a.order, ['Builder', 'Review'])
+        controller = Controller(self.root, self.path, self.a)
+        self.assertEqual(controller.resume(), 'RECONCILE_REQUIRED')
+        self.a.completion = self.review_receipt
+        self.assertEqual(controller.resume(confirm_reconciled=True), 'STALLED')
+        self.assertEqual(self.a.order, ['Builder', 'Review', 'Builder', 'Builder'])
+        self.assertEqual(len(self.a.reconcile_calls), 2)
+        state = json.loads(controller.path.read_text())
+        self.assertEqual(sum(state['review_usage'].values()), 6)
+        self.assertEqual(state['round'], 3)
+
+    def test_strict_ownership_uses_separate_review_and_builder_receipts(self):
+        self.setup_review(stall=2)
+        self.a.requires_task_ownership = True
+
+        def dispatch(packet, *, on_prepared):
+            self.a.calls += 1
+            self.a.order.append('Builder')
+            receipt = {
+                'goal_id': packet['goal_id'], 'task_contract': packet['task_contract'],
+                'chief': 'chief', 'children': [], 'builders': [],
+            }
+            on_prepared(receipt)
+            return receipt
+
+        def finish(receipt, _remaining):
+            builder = f'owned-builder-{self.a.calls}'
+            receipt.update(children=[builder], builders=[builder])
+            return 'COMPLETED'
+
+        self.a.dispatch = dispatch
+        self.a.reconcile_owned_round = finish
+        self.assertEqual(self.runloop(), 'STALLED')
+        self.assertEqual(self.a.order, ['Builder', 'Review', 'Builder'])
+        status = get_status(self.root)
+        self.assertIsNone(status['pending_round'])
+        self.assertEqual(status['sessions'], ['chief', 'owned-builder-1', 'owned-builder-2'])
+        self.assertEqual(status['recorded_input'], 6)
+
+    def test_authorized_minutes_interruption_and_resume_update_one_record(self):
+        from unittest.mock import patch
+        self.setup_review(stall=2)
+        protected = self.root.parent / 'authority'
+        protected.mkdir(mode=0o700)
+        records = protected / 'records'
+        records.mkdir(mode=0o700)
+        authority = protected / 'records.json'
+        scope = {'project': 'synthetic', 'principal': 'operator', 'goal_id': 'G1', 'version': 1}
+        authority.write_text(json.dumps({
+            'schema_version': 1, 'workspace': str(self.root), 'scope': scope,
+            'records_dir': str(records), 'permissions': ['minutes', 'read'],
+        }))
+        authority.chmod(0o600)
+        with patch.dict(os.environ, {'THINKTANK_REVIEW_AUTHORIZATION': str(authority)}):
+            self.a.completion = lambda request: None
+            self.assertEqual(self.runloop(), 'BLOCKED')
+            status = get_status(self.root)
+            self.assertEqual(status['review']['minutes_status'], 'SAVED')
+            record_path = Path(status['review']['minutes_ref'])
+            self.a.completion = self.review_receipt
+            self.assertEqual(Controller(self.root, self.path, self.a).resume(confirm_reconciled=True), 'STALLED')
+        records = json.loads(record_path.read_text())['minutes']
+        self.assertEqual(len(records), 1)
+        entry = next(iter(records.values()))
+        self.assertEqual(entry['revision'], 2)
+        self.assertEqual(entry['content']['status'], 'COMPLETED')
+        self.assertEqual(len(entry['content']['participants']), 3)
+        self.assertEqual(len(self.a.review_calls), 1)
+
+    def test_read_only_review_disposition_ends_before_next_builder(self):
+        self.setup_review()
+        self.a.completion = lambda request: {
+            **self.review_receipt(request), 'disposition': 'RETHINK',
+            'recommendation': 'Try a different repair strategy',
+        }
+        self.assertEqual(self.runloop(), 'RETHINK')
+        self.assertEqual(self.a.order, ['Builder', 'Review'])
+        self.assertEqual(get_status(self.root)['review']['disposition'], 'RETHINK')
+
+    def test_review_rechecks_candidate_writers_and_cumulative_input(self):
+        from shutil import rmtree
+        for change, expected in [('candidate', 'BLOCKED'), ('writer', 'BLOCKED'), ('usage', 'BUDGET_LIMIT')]:
+            with self.subTest(change=change):
+                self.setup_review()
+                rmtree(self.root / '.thinktank', ignore_errors=True)
+                self.a.calls = 0
+                self.a.active = False
+                self.a.usage = 0
+
+                def completion(request):
+                    if change == 'candidate':
+                        (self.root / 'changed').touch()
+                    elif change == 'writer':
+                        self.a.active = True
+                    else:
+                        self.a.usage = 95
+                    return self.review_receipt(request)
+
+                self.a.completion = completion
+                self.assertEqual(self.runloop(), expected)
+                self.assertEqual(self.a.calls, 1)
+
+    def test_review_does_not_overflow_builder_packet_with_large_chinese_recommendation(self):
+        self.setup_review(stall=2)
+        self.a.completion = lambda request: {**self.review_receipt(request), 'recommendation': '审议' * 600}
+        self.assertEqual(self.runloop(), 'STALLED')
+        self.assertEqual(self.a.calls, 2)
+        self.assertLess(len(json.dumps(self.a.packet_sent, ensure_ascii=False).encode()), 12000)
+        self.assertNotIn('recommendation', self.a.packet_sent)
+
+    def test_record_failure_does_not_relaunch_or_allow_unverified_receipt(self):
+        self.setup_review()
+        self.write_contract()
+        controller = Controller(self.root, self.path, self.a)
+
+        attempts = []
+        def record(review, receipt):
+            attempts.append(review['review_id'])
+            if len(attempts) == 1:
+                raise OSError('write failed')
+            return {'minutes_status': 'SAVED', 'minutes_ref': 'minutes:review'}
+
+        controller.record_minutes = record
+        self.assertEqual(controller.run(), 'STALLED')
+        self.assertEqual(len(self.a.review_calls), 1)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0], attempts[1])
+        self.assertEqual(get_status(self.root)['review']['minutes_status'], 'SAVED')
+
     # --- Existing V2 controller tests ---
     def test_pass(self):
         self.assertEqual(self.runloop(), 'PASS')

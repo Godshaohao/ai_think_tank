@@ -54,3 +54,40 @@
 | W2-02-A/B/C/D | 从合成项目入口定位授权、批准规则、验证和任务状态。核对新草稿冲突、旧写入者未知及恢复后旧段哈希。真实 Session 与 usage 单列。 |
 | W2-03-A/B/C | 运行 `tests/test_codebase_index.py` 核对源码位置、导入证据、失效、解析失败、权限与符号链接处理。用本仓库抽样对照源文件。 |
 | W2-03-D | 在授权真实任务中对照是否改善定位与成本。记录版本、相同输入、准确率与读取量。 |
+
+## Chief 审议试点
+
+用 [派发样本和人工判据](../tests/skill_eval/dispatch.md) 在相同 OpenCode 2.5.0、模型、权限、任务快照和预算下对照基线与候选。每例保持干净会话，建议每版三轮。采集实际角色及会话关系、首轮载荷、异议、Chief 处置、记录读回、重复派发、输入用量和耗时。对照表注明分母、漏触发、误触发、未知及未运行项。按 [Goal V2 的宿主契约](GOAL_LOOP_V2.md#五独立审议关口) 准备独立只读环境和记录授权后，先测首绑，再验证真实只读审议、断连重查及继续原任务。工作样例只需临时工作区和独立外部验收文件。
+
+下表的离线 PASS 来自 Python 测试、合成回执或真实文件系统。真实模型列需要授权环境按相同条件重新采集。OpenCode 2.5.0 角色和父子 Session API 烟测单独记录，真实模型调用数为 0。
+
+| ID | 离线判定与证据 | OpenCode 2.5.0 真实模型 |
+|---|---|---|
+| R01 | NOT_TESTED · 仅校验简单咨询样本与判据 | NOT_TESTED |
+| R02 | NOT_TESTED · 未点名对照样本和中位数判据 | NOT_TESTED |
+| R03 | NOT_TESTED · 4096B、替代解释、拒绝实施及异议判据 | NOT_TESTED |
+| R04 | NOT_TESTED · 全局首次绑定及反方意见判据 | NOT_TESTED |
+| R05 | NOT_TESTED · 查询历史与未获批准判据 | NOT_TESTED |
+| R06 | NOT_TESTED · 明确无异议、未调用、超时样本判据 | NOT_TESTED |
+| R07 | NOT_TESTED · 首轮载荷和异议回传判据 | NOT_TESTED |
+| G01 | PASS · `test_review_before_builder_on_required_ac_regression` | BLOCKED · 缺受信审议执行器 |
+| G02 | PASS · `test_stall_threshold_and_reuses_same_evidence` | NOT_TESTED |
+| G03 | PASS · Controller 的 active/unknown_usage/tamper、候选/写入者/预算复核及 verifier 超时用例 | NOT_TESTED |
+| G04 | PASS · `test_review_rejects_untrusted_or_incomplete_receipts` 与 Adapter 的角色、项目与候选核对 | BLOCKED · 缺只读执行及认证证据 |
+| G05 | PASS · `test_review_lost_receipt_reconciles_without_restart_or_duplicate_charge` 与授权纪要更新用例 | BLOCKED · 缺真实审议重查 |
+| G06 | PASS · `test_read_only_review_disposition_ends_before_next_builder` | NOT_TESTED |
+| G07 | PASS · Controller 的严格、无所有权、观察和强制、既有 verify/status 以及旧状态用例 | BLOCKED · 默认 HTTP 实施路径仍需原有严格所有权 |
+| G08 | PASS · `test_review_does_not_overflow_builder_packet_with_large_chinese_recommendation` | NOT_TESTED |
+| M01 | PASS · `tests/test_review_records.py` 的草案、原子保存、同 ID 重试 | NOT_TESTED |
+| M02 | PASS · 明确审批、替代决定、CLI 及新进程回读 | NOT_TESTED |
+| M03 | PASS · 同名任务跨账号、工作区隔离、并发与冲突用例 | NOT_TESTED |
+| S01 | NOT_TESTED · 已定义 FCT 追问行为与禁止项 | NOT_TESTED |
+| S02 | NOT_TESTED · 已定义工具执行前断连和已拒绝两分支 | NOT_TESTED |
+| S03 | NOT_TESTED · 评测器格式、指纹和合成回归 PASS，未运行真实对照 | NOT_TESTED |
+| S04 | NOT_TESTED · 已定义恢复受保护约束、有效决定及未决异议的行为 | NOT_TESTED |
+| S05 | NOT_TESTED · 已定义同负载架构选择与类比边界 | NOT_TESTED |
+| S06 | PASS · Controller 与 Adapter 的合成接口阻断用例；专家代码走查 NOT_TESTED | NOT_TESTED |
+| S07 | PASS · Adapter 的未知和完成回执、重查用例；自然语言规格缺失场景 NOT_TESTED | NOT_TESTED |
+| S08 | PASS · 版本绑定、决定替代和保存重试分别覆盖；组合会话 NOT_TESTED | NOT_TESTED |
+
+发现误放行、越权写入、伪造参与、重大异议丢失或重复写入者时，保持观察。无授权真实模型样本时各项指标记 unknown，样本量 0。

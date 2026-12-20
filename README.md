@@ -6,7 +6,7 @@
 
 ## 多 Agent 协作与派发入口
 
-使用 [Chief](.opencode/agents/chief.md) 作为唯一默认入口：简单咨询可直接回答，专业研究按问题选择主导专家或独立分支，工程实现与验收分开委派。已有批准规格直接引用原文件，无充分材料的新任务可参考[任务完整性清单](templates/EXPERT_TASK.md)（见[可直接派发的示例](docs/EXPERT_HANDOFF.md)），会话中断先核对原写入者再按检查点续作；派发质量与成本对照见[六个评测案例](tests/skill_eval/dispatch.md)。部署与隔离验证按[安装说明](docs/INSTALL_AND_TEST.md)执行，保留隐藏目录 `.opencode/`。
+使用 [Chief](.opencode/agents/chief.md) 作为唯一默认入口：简单咨询可直接回答，专业研究按问题选择主导专家或独立分支，工程实现与验收分开委派。已有批准规格直接引用原文件，无充分材料的新任务可参考[任务完整性清单](templates/EXPERT_TASK.md)（见[可直接派发的示例](docs/EXPERT_HANDOFF.md)），会话中断先核对原写入者再按检查点续作；派发质量与成本对照见[派发与审议行为用例](tests/skill_eval/dispatch.md)。部署与隔离验证按[安装说明](docs/INSTALL_AND_TEST.md)执行，保留隐藏目录 `.opencode/`。
 
 ## 从哪里开始
 
@@ -18,7 +18,7 @@
 
 ## 核心内容
 
-- **13 个 Agent 定义**包括 Chief、8 位领域专家、Builder、Verifier，以及按需调用的 `decision-expert` 和 `knowledge-architect`。决策专家汇合跨领域证据并提出建议，Chief 在已确认范围内记录决定并调度执行，超出范围的事项交有权负责人确认。
+- **14 个 Agent 定义**包括 Chief、8 位领域专家、Builder、Verifier，以及 `decision-expert`、`challenger` 和 `knowledge-architect`。决策专家主持比较与补证，Challenger 独立核查重要提案，Chief 回应重大异议并在授权范围内协调。
 - **12 个核心 Skills + 4 个知识扩展 Skills**：专业方法、实际输入/输出和反例位于 `.opencode/skills/`。可选 `knowledge-architect` 现配套 `llm-wiki-engineering`、`knowledge-capture`、`knowledge-review`、`knowledge-evaluation`；底层数据真值仍归 `data-knowledge`，知识提案、写入和独立验收边界不变。`system-architecture`、`mathematical-modeling` 与 `system-architect` 已更新为 Architecture / Mathematics v1.0 reviewed 包内容。
 - **3 张架构图**：逻辑架构、反馈闭环、运行边界；DOT 可编辑源在 `diagrams/`。
 - **5 个 UI 扩展 Skills**：`frontend-design`、`baseline-ui`、`ui-ux-pro-max`、`web-design-guidelines`、`playwright`。按任务用于视觉设计、实现、代码审查和浏览器验证。
@@ -28,6 +28,7 @@
 - **2 个审查与验收 Skills**：`project-verification` 构建项目专属独立验收，`security-review` 审查 Agent 信任边界。全套共 37 个 Skills。
 - **设计文档**：PRD、专家矩阵、测试计划、运行兼容与安全、安装说明。
 - **知识专家 v3 扩展**：新增口述采集、语义 Change Set 审查、独立行为验收及离线审查工具；集成说明与演示材料见 `docs/knowledge-expert-v3/`、`examples/knowledge_expert_v3/`。
+- **审议试点**默认在 Goal V2 观察回归和停滞。强制路径须核实独立只读回执、预算和候选版本后才允许 Builder 派发。授权纪要、审批及回读见 [Goal Loop V2](docs/GOAL_LOOP_V2.md) 与 [记录配置](templates/REVIEW_RECORDS.md)。
 - **唯一 Goal V2 控制器**：`PYTHONPATH=tools python3 -B -m goal_loop_v2` 统一提供 `verify`（单次外部独立验收，不依赖模型/Adapter）、`run`、`status`、`resume`；旧版 V1 `tools/goal_loop.py` 已彻底退役，详见 `docs/GOAL_LOOP_V2.md`。
 - **生产 Runtime V2 内置 Transport Adapter（默认关闭，灰度显式启用）**：收敛于单一生产插件入口 `.opencode/plugins/thinktank-runtime/transport/`（不新增独立插件，不删备用 `tools/tool_stream_proxy/`）。默认 `THINKTANK_TRANSPORT_ENABLED=0`（零 WASM 加载、零 HTTP Hook 注册、零 Prompt 注入）；针对内网 `dsv4.1-flash-1017-nx14` 灰度启用及回退（`tcsh`/`csh` 重启 OpenCode 生效，且禁止与 `THINKTANK_TOOL_STREAM_PROXY=1` 同时开启）：
   - 启用（Rust WASM 增量模式）：`setenv THINKTANK_TRANSPORT_ENABLED 1`

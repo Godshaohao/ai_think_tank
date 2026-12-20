@@ -37,10 +37,12 @@ def offline_suites(with_graphviz=False, with_opencode_e2e=False):
     yield 'package', [*PYTHON, 'tools/validate_package.py']
     yield 'chief-compat', [*PYTHON, 'tools/check_chief_compat.py', '.opencode/agents/chief.md']
     yield 'runtime-guard-python', [*PYTHON, 'tests/test_runtime_guard.py']
-    for name in ('test_controller', 'test_v2_adapter'):
+    for name in ('test_controller', 'test_v2_adapter', 'test_review_records'):
         yield name, [*PYTHON, '-m', 'unittest', 'discover', '-s', 'tests', '-p', f'{name}.py']
     yield 'skill-eval-cases', [
         *PYTHON, 'tools/skill_eval.py', 'validate', '--cases', 'tests/skill_eval/cases.json']
+    yield 'dispatch-cases', [
+        *PYTHON, 'tools/skill_eval.py', 'validate', '--cases', 'tests/skill_eval/dispatch.json']
     yield 'skill-eval', [*PYTHON, 'tests/test_skill_eval.py']
     yield 'dispatch-prompt', [*PYTHON, 'tests/test_dispatch_prompt.py']
     yield 'project-verification', [*PYTHON, 'tests/test_project_verification.py']

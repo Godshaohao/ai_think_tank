@@ -14,7 +14,13 @@ import re
 import subprocess
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
+
+from .deliberation import (
+    REQUIRED_ROLES, candidate_fingerprint, canonical_digest, matches,
+    review_causes, status_summary, valid_completion,
+)
 
 TERMINAL = {
     'PASS',
@@ -68,6 +74,7 @@ def load_contract(path: Path, root: Path) -> tuple[dict, dict[str, str]]:
         assert type(budget.get(k)) is int and budget[k] > 0, f"invalid budget.{k}"
     if 'max_recoveries' in budget:
         assert type(budget['max_recoveries']) is int and budget['max_recoveries'] > 0, 'invalid budget.max_recoveries'
+    assert c.get('review_mode', 'observe') in ('observe', 'enforce'), 'invalid review_mode'
     task = c.get('task_contract')
     if task is not None:
         assert isinstance(task, dict), 'invalid task_contract'
@@ -316,6 +323,8 @@ def get_status(workspace: str | Path, contract_path: str | Path | None = None) -
         'pending_round': state.get('pending_round') if state else None,
         'owned_task': (state.get('receipt') or {}).get('task_contract') if state else None,
         'regression': state.get('regression', False) if state else False,
+        'review': status_summary(state or {}),
+        'review_due': state.get('review_due') if state else None,
         'reason': state.get('reason') if state else last_verify.get('reason'),
         'event_count': event_count,
         'contract_check': contract_check,
@@ -349,6 +358,13 @@ class Controller:
             ev['reason'] = str(kw['reason'])[:256]
         if 'recoveries' in self.s:
             ev['recoveries'] = self.s['recoveries']
+        if 'review_due' in kw and kw['review_due']['triggers']:
+            ev['review_due'] = kw['review_due']
+        if 'review' in kw and kw['review']:
+            info = status_summary(self.s)
+            ev['review'] = {key: info[key] for key in (
+                'review_id', 'status', 'triggers', 'disposition', 'minutes_status'
+            ) if key in info}
         with (self.dir / 'events.jsonl').open('a', encoding='utf-8') as f:
             f.write(json.dumps(ev, ensure_ascii=False) + '\n')
 
@@ -439,7 +455,7 @@ class Controller:
                 return 'PASS'
             if self.s.get('pending_round') is not None or (
                 getattr(self.a, 'requires_task_ownership', False)
-                and (phase in {'DISPATCHING', 'WAITING', 'RECOVERING'} or self.s.get('receipt'))
+                and phase in {'DISPATCHING', 'WAITING', 'RECOVERING'}
                 and phase != 'READY'
             ):
                 if not confirm_reconciled:
@@ -480,7 +496,7 @@ class Controller:
             started = self.s.get('started')
             if isinstance(started, (int, float)) and time.time() - started >= b['max_seconds']:
                 return self.stop('BUDGET_LIMIT', 'elapsed before resume')
-            usage = self.a.recorded_input(self.s.get('sessions', []))
+            usage = self.recorded_input()
             if type(usage) is not int or usage < 0:
                 return self.stop('BLOCKED', 'task usage unknown before resume')
             if usage >= b['max_recorded_input']:
@@ -563,14 +579,230 @@ class Controller:
             return self.stop('BLOCKED', 'no authoritative owned Builder completion')
         if not self.intact() or self.a.quiescent(sessions) is not True:
             return self.stop('BLOCKED', 'writer or verification assets not reconciled')
-        usage = self.a.recorded_input(sessions)
+        usage = self.recorded_input()
         if type(usage) is not int or usage < 0:
             return self.stop('BLOCKED', 'task usage unknown after reconciliation')
         if usage > budget['max_recorded_input'] or time.time() - self.s['started'] > budget['max_seconds']:
             return self.stop('BUDGET_LIMIT', 'cumulative task budget exceeded')
         if self._task_guard_paused(task['task_id']):
             return self.stop('REPLAN_REQUIRED', 'owned task paused by Task Guard')
-        self.save('READY', round=round_number, pending_round=None, recorded_input=usage)
+        self.save('READY', round=round_number, pending_round=None, receipt=None, recorded_input=usage)
+        return None
+
+    def recorded_input(self) -> int | None:
+        base = self.a.recorded_input(self.s.get('sessions', []))
+        charges = self.s.get('review_usage', {})
+        if type(base) is not int or base < 0 or any(type(n) is not int or n < 0 for n in charges.values()):
+            return None
+        return base + sum(charges.values())
+
+    def review_candidate(self) -> str:
+        remaining = self.c['budget']['max_seconds'] - (time.time() - self.s['started'])
+        if remaining <= 0:
+            raise TimeoutError('elapsed before candidate verification')
+        return candidate_fingerprint(self.root, remaining)
+
+    def record_minutes(self, review, receipt):
+        from .review_records import record_authority_from_environment, save_review
+
+        authorization, record_scope = record_authority_from_environment(
+            self.root, self.c['goal_id'], self.c['version'],
+        )
+        draft = {
+            'review_id': review['review_id'], 'question': review['request']['question'],
+            'participants': receipt['participants'], 'consensus': receipt.get('consensus', []),
+            'objections': receipt['objections'], 'chief_response': receipt['chief_response'],
+            'rejected_options': receipt.get('rejected_options', []), 'pending': receipt.get('pending', []),
+            'next_step': receipt['recommendation'], 'disposition': receipt['disposition'],
+            'candidate': review['request']['candidate'], 'observed_at': review.get('observed_at') or review.get('completed_at'),
+            'evidence_refs': [receipt['chief_evidence_ref']] if receipt['chief_evidence_ref'] else [],
+            'status': 'COMPLETED' if review['status'] == 'COMPLETED' else 'INTERRUPTED',
+        }
+        result = save_review(
+            workspace=self.root, authorization=authorization, scope=record_scope, review=draft,
+            expected_revision=review.get('minutes_revision'),
+        )
+        return {
+            'minutes_status': result['status'], 'minutes_ref': result.get('ref'),
+            'minutes_reason': result.get('reason'), 'minutes_revision': result.get('revision'),
+            'minutes_draft': result.get('draft'),
+        }
+
+    def review_handoff(self):
+        from .review_records import read_handoff, record_authority_from_environment
+
+        authorization, scope = record_authority_from_environment(self.root, self.c['goal_id'], self.c['version'])
+        handoff = read_handoff(workspace=self.root, authorization=authorization, scope=scope)
+        summary = {key: handoff[key] for key in ('status', 'ref', 'reason') if key in handoff}
+        if handoff['status'] == 'LOADED':
+            summary['active_decisions'] = [row['content']['decision_id'] for row in handoff['active_decisions']]
+            summary['pending_reviews'] = [row['review_id'] for row in handoff['pending']]
+            summary['evidence_refs'] = handoff['evidence_refs'][:16]
+        return summary
+
+    def review_gate(self, due, required) -> str | None:
+        prior = self.s.get('review') or {}
+        mode = self.c.get('review_mode', 'observe')
+        pending = prior.get('intent') is not None and prior['status'] in ('INTENT', 'RESULT_UNKNOWN')
+        if not due['triggers'] and not pending:
+            return None
+        try:
+            candidate = self.review_candidate()
+        except (TimeoutError, subprocess.TimeoutExpired):
+            return self.stop('BUDGET_LIMIT', 'elapsed while checking review candidate')
+        evidence = canonical_digest({
+            'required': required,
+            'logs': [digest(Path(log)) for log in self.s.get('verify_logs', [])],
+            'approved': self.fp,
+        })
+        scope = {'project': str(self.root), 'goal_id': self.c['goal_id'], 'version': self.c['version']}
+        review_id = 'review-' + canonical_digest([scope, 'AC_REWORK', candidate, evidence])
+        request = {
+            'review_id': review_id, 'scope': scope, 'candidate': candidate,
+            'required_roles': list(REQUIRED_ROLES), 'evidence': evidence,
+            'verification': required, 'evidence_refs': self.s.get('verify_logs', []),
+            'plan_version': (self.c.get('task_contract') or {}).get('plan_version', 1),
+            'question': 'Should the current repair strategy continue within the approved goal and plan?',
+            'triggers': due['triggers'], 'regressed_ac': due['regressed_ac'],
+        }
+        history = dict(self.s.get('review_history', {}))
+        review = history.get(review_id, {
+            'review_id': review_id, 'request': request, 'mode': mode,
+            'triggers': due['triggers'], 'regressed_ac': due['regressed_ac'],
+            'supersedes': prior.get('review_id'), 'status': 'DUE', 'minutes_status': 'DRAFT',
+            'observed_at': datetime.now(timezone.utc).isoformat(),
+        })
+        if pending:
+            review = prior
+
+        def persist(**fields):
+            nonlocal review
+            review = {**review, **fields}
+            history[review['review_id']] = review
+            self.save('EVALUATED', review=review, review_history=history)
+
+        def save_minutes(receipt):
+            try:
+                minutes = self.record_minutes(review, receipt)
+            except (OSError, RuntimeError, ValueError) as exc:
+                persist(minutes_status='FAILED', minutes_reason=str(exc)[:256])
+            else:
+                persist(**minutes)
+
+        def record_interruption():
+            if review.get('minutes_draft') or review.get('minutes_revision') or review.get('receipt'):
+                return
+            save_minutes({
+                'participants': [], 'objections': [], 'chief_response': {},
+                'recommendation': 'Reconcile the original review before dispatch.',
+                'pending': ['Authoritative review outcome and stopped-state confirmation'],
+                'disposition': 'BLOCKED', 'chief_evidence_ref': None,
+            })
+
+        # Observation collects deterministic triggers without starting new model sessions.
+        if mode == 'observe' and not pending:
+            persist(status='NOT_DISPATCHED', reason='observe mode; no independent review requested')
+            return None
+        if not review.get('intent'):
+            persist(request={**review['request'], 'handoff': self.review_handoff()})
+        persisted_request = review['request']
+        remaining = self.c['budget']['max_seconds'] - (time.time() - self.s['started'])
+        if remaining <= 0:
+            return self.stop('BUDGET_LIMIT', 'elapsed before review')
+        wire_request = {**persisted_request, 'max_seconds': remaining}
+        if pending or review['status'] == 'COMPLETED':
+            # Reload semantic content from the trusted host, including on cache reuse.
+            reconcile = getattr(self.a, 'reconcile_review', None)
+            try:
+                receipt = reconcile(wire_request, review['intent']) if callable(reconcile) else None
+            except (OSError, RuntimeError) as exc:
+                persist(status='RESULT_UNKNOWN', reason='unable to query original review')
+                record_interruption()
+                return self.stop('BLOCKED', str(exc)[:256])
+            if review['status'] == 'COMPLETED' and receipt != review['receipt']:
+                persist(status='RESULT_UNKNOWN', reason='original completed receipt no longer matches')
+                return self.stop('BLOCKED', review['reason'])
+        else:
+            start = getattr(self.a, 'review', None)
+
+            def prepared(intent):
+                if not matches(persisted_request, intent) or intent.get('state') != 'INTENT':
+                    raise RuntimeError('invalid review admission intent')
+                persist(status='INTENT', intent=intent, reason='review admission pending')
+
+            persist()
+            try:
+                receipt = start(wire_request, on_prepared=prepared) if callable(start) else None
+            except (OSError, RuntimeError) as exc:
+                if review.get('intent'):
+                    persist(status='RESULT_UNKNOWN', reason='review request interrupted')
+                    record_interruption()
+                else:
+                    persist(status='NOT_DISPATCHED', reason='review capability failed before admission')
+                return self.stop('BLOCKED', str(exc)[:256])
+            if not review.get('intent'):
+                persist(status='NOT_DISPATCHED', reason='verified read-only review capability unavailable')
+                return self.stop('BLOCKED', review['reason'])
+        if (pending and matches(persisted_request, receipt) and receipt.get('status') == 'NOT_CREATED'
+                and receipt.get('host_scope') == review['intent'].get('host_scope')
+                and receipt.get('isolated_read_only') is True and receipt.get('sessions') == []):
+            persist(status='NOT_DISPATCHED', intent=None, reason='host confirmed review not created')
+            return self.stop('BLOCKED', review['reason'])
+        if (not valid_completion(persisted_request, receipt)
+                or receipt.get('host_scope') != review['intent'].get('host_scope')):
+            sessions = receipt.get('sessions', []) if matches(persisted_request, receipt) else []
+            persist(status='RESULT_UNKNOWN', sessions=sessions, reason='trusted review completion unresolved')
+            record_interruption()
+            return self.stop('BLOCKED', review['reason'])
+        if review['status'] != 'COMPLETED':
+            persist(status='RESULT_UNKNOWN', sessions=[
+                {'role': row['role'], 'session_id': row['session_id']} for row in receipt['sessions']
+            ], reason='review completed; verifying stopped state and usage')
+
+        if not self.intact() or self.a.quiescent(self.s['sessions']) is not True:
+            return self.stop('BLOCKED', 'protected inputs or writers changed during review')
+        quiet = getattr(self.a, 'review_quiescent', None)
+        remaining = self.c['budget']['max_seconds'] - (time.time() - self.s['started'])
+        if remaining <= 0:
+            return self.stop('BUDGET_LIMIT', 'elapsed during review')
+        if not callable(quiet) or quiet({**receipt, 'max_seconds': remaining}) is not True:
+            return self.stop('BLOCKED', 'review sessions not confirmed stopped')
+        charges = dict(self.s.get('review_usage', {}))
+        for row in receipt['sessions']:
+            key = row['session_id']
+            if key in self.s['sessions'] or charges.get(key, row['recorded_input']) != row['recorded_input']:
+                return self.stop('BLOCKED', 'review usage conflicts with an existing session')
+            charges[key] = row['recorded_input']
+        self.save('EVALUATED', review_usage=charges)
+        persist(
+            status='COMPLETED', receipt=receipt, disposition=receipt['disposition'],
+            completed_at=review.get('completed_at') or datetime.now(timezone.utc).isoformat(),
+            sessions=[{'role': row['role'], 'session_id': row['session_id']} for row in receipt['sessions']],
+            reason='trusted independent review completed',
+        )
+        if review['minutes_status'] != 'SAVED' or review.get('minutes_kind') != 'COMPLETED':
+            save_minutes(receipt)
+            persist(minutes_kind='COMPLETED')
+        usage = self.recorded_input()
+        budget = self.c['budget']
+        if type(usage) is not int:
+            return self.stop('BLOCKED', 'cumulative input unknown after review')
+        if usage >= budget['max_recorded_input'] or time.time() - self.s['started'] >= budget['max_seconds']:
+            return self.stop('BUDGET_LIMIT', 'cumulative budget exhausted after review')
+        if review['review_id'] != review_id:
+            return self.stop('BLOCKED', 'candidate or evidence changed; reconcile before a new review')
+        try:
+            current_candidate = self.review_candidate()
+        except (TimeoutError, subprocess.TimeoutExpired):
+            return self.stop('BUDGET_LIMIT', 'elapsed while rechecking candidate')
+        if current_candidate != candidate:
+            return self.stop('BLOCKED', 'candidate changed during review; verify again before proceeding')
+        if not self.intact() or self.a.quiescent(self.s['sessions']) is not True:
+            return self.stop('BLOCKED', 'protected inputs or writers changed before implementation')
+        if self._task_guard_paused():
+            return self.stop('REPLAN_REQUIRED', 'task guard paused related tasks during review')
+        if receipt['disposition'] != 'CONTINUE':
+            return self.stop(receipt['disposition'], 'independent review: ' + receipt['recommendation'])
         return None
 
     def loop(self) -> str:
@@ -584,21 +816,30 @@ class Controller:
                 return self.stop('BUDGET_LIMIT', 'elapsed')
             self.save('VERIFYING')
             result = self.verify()
-            required = {a['id']: result[a['id']] for a in self.c['acceptance'] if a['required']}
-            prev = self.s['previous']
-            regression = bool(prev and any(prev.get(k) == 'PASS' and v != 'PASS' for k, v in required.items()))
+            required = {a['id']: result.get(a['id'], 'BLOCKED') for a in self.c['acceptance'] if a['required']}
+            same_round = self.s.get('evaluated_round') == self.s['round']
+            prev = self.s.get('comparison_base') if same_round else self.s['previous']
+            observed = review_causes(prev, required, 0)
+            regression = bool(observed['regressed_ac'])
             improved = bool(prev and not regression and any(v == 'PASS' and prev.get(k) != 'PASS' for k, v in required.items()))
-            stall = 0 if improved or prev is None else self.s['stall'] + 1
-            self.save('EVALUATED', verification=result, previous=required, stall=stall, regression=regression)
+            prior_stall = self.s.get('comparison_stall', 0) if same_round else self.s['stall']
+            stall = 0 if improved or prev is None else prior_stall + 1
+            due = review_causes(prev, required, stall)
+            self.save(
+                'EVALUATED', verification=result, previous=required, stall=stall, regression=regression,
+                review_due=due, evaluated_round=self.s['round'], comparison_base=prev,
+                comparison_stall=prior_stall,
+            )
             if not self.intact():
                 return self.stop('BLOCKED', 'protected inputs changed')
             if 'BLOCKED' in required.values():
                 return self.stop('BLOCKED', self.s.get('verify_error', 'verifier error'))
             if all(v == 'PASS' for v in required.values()):
-                usage = self.a.recorded_input(self.s['sessions'])
+                usage = self.recorded_input()
                 elapsed = time.time() - self.s['started']
+                review_unresolved = (self.s.get('review') or {}).get('status') in ('INTENT', 'RESULT_UNKNOWN')
                 budget_status = (
-                    'UNKNOWN' if type(usage) is not int or usage < 0
+                    'UNKNOWN' if type(usage) is not int or usage < 0 or review_unresolved
                     else 'EXCEEDED' if usage > b['max_recorded_input'] or elapsed > b['max_seconds']
                     else 'WITHIN'
                 )
@@ -625,7 +866,7 @@ class Controller:
                 return self.stop('BUDGET_LIMIT', 'rounds')
             if stall >= b['stall_rounds']:
                 return self.stop('STALLED', 'no required AC improvement; decision review')
-            usage = self.a.recorded_input(self.s['sessions'])
+            usage = self.recorded_input()
             if type(usage) is not int or usage < 0:
                 return self.stop('BLOCKED', 'task usage unknown')
             if usage >= b['max_recorded_input']:
@@ -638,6 +879,18 @@ class Controller:
             elif advice not in ('CONTINUE', 'OBSERVE'):
                 return self.stop('BLOCKED', 'unknown context advice')
 
+            if not self.intact() or self.a.quiescent(self.s['sessions']) is not True:
+                return self.stop('BLOCKED', 'protected inputs or writers changed before rework')
+            if time.time() - self.s['started'] >= b['max_seconds']:
+                return self.stop('BUDGET_LIMIT', 'elapsed before rework')
+            outcome = self.review_gate(due, required)
+            if outcome is not None:
+                return outcome
+            usage = self.recorded_input()
+            if type(usage) is not int or usage < 0:
+                return self.stop('BLOCKED', 'task usage unknown before dispatch')
+            if usage >= b['max_recorded_input'] or time.time() - self.s['started'] >= b['max_seconds']:
+                return self.stop('BUDGET_LIMIT', 'cumulative budget before dispatch')
             self.save('REWORK', functional_status='FAIL', recorded_input=usage)
             packet = {
                 'goal_id': self.c['goal_id'],
@@ -646,10 +899,14 @@ class Controller:
                 'round': self.s['round'] + 1,
                 'verification': result,
                 'regression': regression,
-                'decision_review': regression or stall > 0,
+                'decision_review': bool(due['triggers']),
                 'evidence_dir': str(self.dir),
                 'chief': self.s['chief'],
             }
+            review = self.s.get('review') or {}
+            if due['triggers'] and review.get('status') == 'COMPLETED':
+                packet['review_ref'] = review['review_id']
+                packet['review_disposition'] = review['disposition']
             ownership_required = getattr(self.a, 'requires_task_ownership', False)
             if ownership_required:
                 packet['task_contract'] = self.task_packet(packet['round'])

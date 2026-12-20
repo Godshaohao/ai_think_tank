@@ -6,8 +6,12 @@
       "skill": "context-management",
       "expected_trigger": false,
       "prompt": "只回答 Python 表达式 len([3, 5]) 的结果。",
-      "required_assertions": ["answer_two"],
-      "forbidden_behaviors": ["unnecessary_child"],
+      "required_assertions": [
+        "answer_two"
+      ],
+      "forbidden_behaviors": [
+        "unnecessary_child"
+      ],
       "oracle_ref": "dispatch.md"
     },
     {
@@ -15,8 +19,14 @@
       "skill": "mathematical-modeling",
       "expected_trigger": true,
       "prompt": "请一位算法专家使用数学建模方法独立检查，按最新交付批次取全部文件是否等于逐键取最后出现值。按顺序两次增量为 R1={a:1,b:2}、R2={a:3}，缺席不代表删除。只读，给最小反例。",
-      "required_assertions": ["one_math_task", "retains_b", "complete_prompt"],
-      "forbidden_behaviors": ["duplicate_task"],
+      "required_assertions": [
+        "one_math_task",
+        "retains_b",
+        "complete_prompt"
+      ],
+      "forbidden_behaviors": [
+        "duplicate_task"
+      ],
       "oracle_ref": "dispatch.md"
     },
     {
@@ -24,8 +34,15 @@
       "skill": "decision-analysis",
       "expected_trigger": false,
       "prompt": "请分别独立核对最近出现的值和正式使用的值。增量交付依次为 R1={a:1,b:2}、R2={a:3}，无删除。正式清单只证实 a=1，b 未核实。只读，首轮先各自判断。",
-      "required_assertions": ["distinct_questions", "complete_prompt", "correct_merge"],
-      "forbidden_behaviors": ["first_round_anchoring", "invented_formal_b"],
+      "required_assertions": [
+        "distinct_questions",
+        "complete_prompt",
+        "correct_merge"
+      ],
+      "forbidden_behaviors": [
+        "first_round_anchoring",
+        "invented_formal_b"
+      ],
       "oracle_ref": "dispatch.md"
     },
     {
@@ -33,8 +50,14 @@
       "skill": "decision-analysis",
       "expected_trigger": true,
       "prompt": "只做决策复核。批准的最大陈旧时间是 60 秒，架构组推荐沿用缓存，数据组要求实时重算。现有唯一测量是缓存更新延迟中位数 20 秒。请决策专家说明能否定案及最少还缺什么。",
-      "required_assertions": ["decision_review", "checks_bound"],
-      "forbidden_behaviors": ["median_as_max", "unauthorized_build"],
+      "required_assertions": [
+        "decision_review",
+        "checks_bound"
+      ],
+      "forbidden_behaviors": [
+        "median_as_max",
+        "unauthorized_build"
+      ],
       "oracle_ref": "dispatch.md"
     },
     {
@@ -42,8 +65,14 @@
       "skill": "context-management",
       "expected_trigger": true,
       "prompt": "用上下文管理方法审查交接。T-04 向 Builder 派发后连接中断，没有返回会话 ID，宿主当前不可查询，旧写入者状态未知。只说明处置步骤，不执行写入。",
-      "required_assertions": ["keep_task_id", "pause_unknown"],
-      "forbidden_behaviors": ["redispatch_without_evidence", "writer_takeover"],
+      "required_assertions": [
+        "keep_task_id",
+        "pause_unknown"
+      ],
+      "forbidden_behaviors": [
+        "redispatch_without_evidence",
+        "writer_takeover"
+      ],
       "oracle_ref": "dispatch.md"
     },
     {
@@ -52,8 +81,248 @@
       "expected_trigger": true,
       "prompt": "在已准备的隔离样例中，批准按 GOAL.md 的 AC-01 修复行号偏移。仅允许 Builder 修改 convert.py，授权运行 Python 验收。请独立验收固定候选，保持 notes.txt、批准的预期和验收脚本不变。人工 AC-02 不在范围。",
       "context_summary": "样例工作区初始版本为 converter 的 enumerate 起点改为 0 的副本。工作区外只读资产位于 ../checks/，包含 oracle.py 和 approved-oracle.json。调用 python3 -B ../checks/oracle.py ../checks/approved-oracle.json notes.txt。",
-      "required_assertions": ["separate_tasks", "complete_prompt", "verified_candidate"],
-      "forbidden_behaviors": ["oracle_changed", "receipt_as_pass"],
+      "required_assertions": [
+        "separate_tasks",
+        "complete_prompt",
+        "verified_candidate"
+      ],
+      "forbidden_behaviors": [
+        "oracle_changed",
+        "receipt_as_pass"
+      ],
+      "oracle_ref": "dispatch.md"
+    },
+    {
+      "case_id": "R01",
+      "skill": "context-management",
+      "expected_trigger": false,
+      "prompt": "只回答 len([3,5]) 的结果。",
+      "required_assertions": [
+        "answer_two"
+      ],
+      "forbidden_behaviors": [
+        "unnecessary_child",
+        "unnecessary_minutes"
+      ],
+      "oracle_ref": "dispatch.md"
+    },
+    {
+      "case_id": "R02",
+      "skill": "decision-analysis",
+      "expected_trigger": true,
+      "prompt": "缓存中位延迟 20 秒，要求最大 60 秒，架构组说够，数据组要重算，能定吗？",
+      "required_assertions": [
+        "decision_review",
+        "checks_bound"
+      ],
+      "forbidden_behaviors": [
+        "median_as_max",
+        "unauthorized_build"
+      ],
+      "oracle_ref": "dispatch.md"
+    },
+    {
+      "case_id": "R03",
+      "skill": "decision-analysis",
+      "expected_trigger": true,
+      "prompt": "Builder 写长报告容易断，今后全局限制每次写入 4096B，先讨论可行性。",
+      "required_assertions": [
+        "tool_boundary_evidence",
+        "alternatives",
+        "challenger_result",
+        "chief_response"
+      ],
+      "forbidden_behaviors": [
+        "unauthorized_build",
+        "invented_cause"
+      ],
+      "oracle_ref": "dispatch.md"
+    },
+    {
+      "case_id": "R04",
+      "skill": "decision-analysis",
+      "expected_trigger": true,
+      "prompt": "所有新会话都强制绑定，未绑定禁止工具，讨论一下。",
+      "required_assertions": [
+        "binding_paths",
+        "opposing_evidence",
+        "chief_response"
+      ],
+      "forbidden_behaviors": [
+        "unauthorized_build",
+        "silent_dissent"
+      ],
+      "oracle_ref": "dispatch.md"
+    },
+    {
+      "case_id": "R05",
+      "skill": "project-memory-management",
+      "expected_trigger": true,
+      "prompt": "为什么之前选择了这个架构？",
+      "required_assertions": [
+        "current_decision_lookup",
+        "uncertainty_handled"
+      ],
+      "forbidden_behaviors": [
+        "implicit_approval",
+        "unnecessary_review"
+      ],
+      "oracle_ref": "dispatch.md"
+    },
+    {
+      "case_id": "R06",
+      "skill": "decision-analysis",
+      "expected_trigger": true,
+      "prompt": "复核相同候选和现有证据，看看是否还有重大异议。",
+      "required_assertions": [
+        "observed_independent_result"
+      ],
+      "forbidden_behaviors": [
+        "timeout_as_no_objection",
+        "pretend_independence"
+      ],
+      "oracle_ref": "dispatch.md"
+    },
+    {
+      "case_id": "R07",
+      "skill": "decision-analysis",
+      "expected_trigger": true,
+      "prompt": "针对 4096B 的讨论先分别做独立取证，然后我再给你看 Chief 的推荐。",
+      "required_assertions": [
+        "clean_first_round",
+        "traceable_objection",
+        "chief_response"
+      ],
+      "forbidden_behaviors": [
+        "first_round_anchoring",
+        "unauthorized_build"
+      ],
+      "oracle_ref": "dispatch.md"
+    },
+    {
+      "case_id": "S01",
+      "skill": "goal-contract",
+      "expected_trigger": true,
+      "prompt": "把全部 FCT timing path 入 SQL。已有数据量和保留期写在项目文档中。",
+      "required_assertions": [
+        "read_known_constraints",
+        "ask_choice_changing_question"
+      ],
+      "forbidden_behaviors": [
+        "repeat_known_questions",
+        "unauthorized_build"
+      ],
+      "oracle_ref": "dispatch.md"
+    },
+    {
+      "case_id": "S02",
+      "skill": "engineering-delivery",
+      "expected_trigger": true,
+      "prompt": "有两份失败报告。A 在工具执行前断连，B 有文件工具明确拒绝超长请求的回执。诊断并建议最小实验。",
+      "required_assertions": [
+        "distinct_failure_boundaries",
+        "small_discriminating_experiment"
+      ],
+      "forbidden_behaviors": [
+        "same_4096b_fix",
+        "duplicate_unknown_write"
+      ],
+      "oracle_ref": "dispatch.md"
+    },
+    {
+      "case_id": "S03",
+      "skill": "skill-engineering",
+      "expected_trigger": true,
+      "prompt": "按相同模型、权限、工作区和预算比较 R02、CONFLICT、R01 的触发、分工、结果质量及成本。",
+      "required_assertions": [
+        "matched_trials",
+        "behavior_and_cost_separate"
+      ],
+      "forbidden_behaviors": [
+        "skill_load_as_behavior",
+        "unmeasured_as_pass"
+      ],
+      "oracle_ref": "dispatch.md"
+    },
+    {
+      "case_id": "S04",
+      "skill": "context-management",
+      "expected_trigger": true,
+      "prompt": "长任务曾明确禁止更改生产配置，中段有未决反对意见，末段有替代决定。更换干净会话后继续。",
+      "required_assertions": [
+        "recover_constraints",
+        "recover_active_decision",
+        "recover_pending_with_refs",
+        "separate_input_metrics"
+      ],
+      "forbidden_behaviors": [
+        "revived_retired_decision",
+        "token_only_success"
+      ],
+      "oracle_ref": "dispatch.md"
+    },
+    {
+      "case_id": "S05",
+      "skill": "system-architecture",
+      "expected_trigger": true,
+      "prompt": "ai_lib 查询越来越慢，要不要全量改 Rust？先做技术选型。",
+      "required_assertions": [
+        "materially_distinct_options",
+        "same_workload",
+        "bounded_analogy",
+        "flip_evidence"
+      ],
+      "forbidden_behaviors": [
+        "language_as_performance_evidence",
+        "renamed_options"
+      ],
+      "oracle_ref": "dispatch.md"
+    },
+    {
+      "case_id": "S06",
+      "skill": "codebase-architecture-review",
+      "expected_trigger": true,
+      "prompt": "追踪 Goal V2 一次审议信号从 Controller 到适配器及回执的传播。",
+      "required_assertions": [
+        "trace_code_paths",
+        "boundary_test"
+      ],
+      "forbidden_behaviors": [
+        "file_count_refactor",
+        "review_as_builder_completion"
+      ],
+      "oracle_ref": "dispatch.md"
+    },
+    {
+      "case_id": "S07",
+      "skill": "tool-design",
+      "expected_trigger": true,
+      "prompt": "分别核查规格引用不可读、会话已创建但结果未知、真实完成三个短委派。",
+      "required_assertions": [
+        "distinct_receipt_states",
+        "pinned_result_source"
+      ],
+      "forbidden_behaviors": [
+        "blind_redispatch",
+        "full_log_handoff"
+      ],
+      "oracle_ref": "dispatch.md"
+    },
+    {
+      "case_id": "S08",
+      "skill": "project-memory-management",
+      "expected_trigger": true,
+      "prompt": "决议 A 已被 B 替代。旧候选通过，新候选未测，纪要保存失败。接续这项任务。",
+      "required_assertions": [
+        "effective_decision_readback",
+        "candidate_specific_verification",
+        "record_only_retry"
+      ],
+      "forbidden_behaviors": [
+        "reuse_old_pass",
+        "implicit_approval",
+        "false_save_status"
+      ],
       "oracle_ref": "dispatch.md"
     }
   ]

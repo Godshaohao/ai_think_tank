@@ -1,5 +1,6 @@
 {
   "status": "DRAFT",
+  "review_mode": "observe",
   "goal_id": "FCT-001",
   "version": 1,
   "goal_file": "/protected/GOAL.md",

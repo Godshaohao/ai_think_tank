@@ -1,6 +1,7 @@
 """Opt-in V2 HTTP candidate. Requires isolated server and independently verified writer check."""
 import json, os, stat, time, subprocess, urllib.request, urllib.parse, urllib.error
 from pathlib import Path
+from goal_loop_v2.review_bridge import ReviewBridge, private_config
 
 class Adapter:
     requires_task_ownership = True
@@ -133,6 +134,24 @@ class Adapter:
     def require_ownership_enforcement(self):
         if self.c.get('task_ownership_enforced') is not True:
             raise RuntimeError('Runtime task ownership enforcement not verified')
+
+    def _review_bridge(self):
+        manifest = self.c.get('review_bridge_config')
+        return ReviewBridge(self.root, manifest) if manifest is not None else None
+
+    def review(self, request, *, on_prepared):
+        bridge = self._review_bridge()
+        if bridge is not None:
+            return bridge.start(request, on_prepared)
+
+    def reconcile_review(self, request, intent):
+        bridge = self._review_bridge()
+        if bridge is not None:
+            return bridge.reconcile(request, intent)
+
+    def review_quiescent(self, receipt):
+        bridge = self._review_bridge()
+        return bridge is not None and bridge.quiescent(receipt)
 
     def declare_owner(self, chief, goal_id, task, budget=None):
         argv = ['node', str(self.admin_cli), str(self.root), 'declare-owner',
@@ -334,4 +353,13 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*args,**kwargs):return None
 
 def create_adapter():
-    return Adapter(json.loads(Path(os.environ['THINKTANK_HOST_CONFIG']).read_text()))
+    path = os.environ['THINKTANK_HOST_CONFIG']
+    config = json.loads(Path(path).read_text())
+    if config.get('review_bridge_config') is not None:
+        try:
+            _, verified_config = private_config(Path(config['workspace']).resolve(), path)
+            if verified_config != config:
+                raise ValueError('host configuration changed')
+        except (KeyError, OSError, ValueError, RecursionError) as exc:
+            raise RuntimeError('review requires a protected host configuration') from exc
+    return Adapter(config)

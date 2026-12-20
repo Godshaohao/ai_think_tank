@@ -1,4 +1,4 @@
-"""Unified Goal Loop V2 CLI: verify, run, status, and resume (no V1 fallback)."""
+"""Unified CLI for Goal Loop V2 and its task records."""
 from __future__ import annotations
 
 import argparse
@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 from .controller import Controller, get_status, verify_once
+from .review_records import add_record_commands, run_record_command
 
 
 def _load_adapter(adapter_path: str):
@@ -30,7 +31,7 @@ def _exit_code(phase: str) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog='python3 -m goal_loop_v2',
-        description='AI Think Tank Goal Loop V2 (verify / run / status / resume).',
+        description='AI Think Tank Goal Loop V2 and scoped deliberation records.',
     )
     sub = parser.add_subparsers(dest='command', required=True)
 
@@ -59,7 +60,11 @@ def main(argv: list[str] | None = None) -> int:
     p_resume.add_argument('--note', default='', help='audit note explaining reconciliation')
     p_resume.add_argument('--json', action='store_true')
 
+    add_record_commands(sub)
     args = parser.parse_args(argv)
+
+    if args.command in {'review-save', 'review-approve', 'review-handoff'}:
+        return run_record_command(args)
 
     if args.command == 'verify':
         record = verify_once(args.workspace, args.contract)

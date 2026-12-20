@@ -1,12 +1,20 @@
 import json, unittest, sys, tempfile
 from pathlib import Path
+from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
-from goal_loop_v2.opencode_adapter import Adapter
+from goal_loop_v2.opencode_adapter import Adapter, create_adapter
 
 
 TASK = {
     'task_id': 'G8-v1-r1', 'owner_role': 'builder', 'owner_session': None,
     'plan_version': 1, 'dispatch_id': 'G8-v1-r1-dispatch',
+}
+
+
+REVIEW_REQUEST = {
+    'review_id': 'review-g8', 'candidate': 'candidate-a',
+    'scope': {'project': 'sample', 'goal_id': 'G8', 'version': 2},
+    'required_roles': ['decision-expert', 'challenger'], 'max_seconds': 10,
 }
 
 
@@ -210,6 +218,172 @@ class TestAdapter(unittest.TestCase):
         task['rejections'] = 3
         self.a.active = lambda: {'original'}
         self.assertEqual(self.a.reconcile_owned_round(receipt, 0.1), 'REPLAN_REQUIRED')
+
+
+class TestReviewBridge(unittest.TestCase):
+    def setUp(self):
+        workspace = tempfile.TemporaryDirectory()
+        operator = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        self.addCleanup(operator.cleanup)
+        self.workspace = Path(workspace.name).resolve()
+        self.operator = Path(operator.name).resolve()
+        self.manifest = self.operator / 'review.json'
+        executable = self.operator / 'test-bridge'
+        executable.write_text('#!/bin/sh\nexit 1\n')
+        executable.chmod(0o700)
+        self.bridge_config = {
+            'version': 2, 'workspace': str(self.workspace), 'host_scope': 'isolated-review',
+            'read_only_verified': True, 'executable': str(executable),
+        }
+        self.manifest.write_text(json.dumps(self.bridge_config))
+        self.manifest.chmod(0o600)
+        self.adapter = Adapter({
+            'workspace': str(self.workspace), 'base_url': 'http://127.0.0.1:12345',
+            'host_contract_verified': True, 'usage_mode': 'inclusive',
+            'review_bridge_config': str(self.manifest),
+        })
+        self.adapter.call = lambda *_: self.fail('review contacted the Builder host')
+        self.intent = None
+        self.calls = []
+
+    def prepared(self, intent):
+        self.assertEqual(intent['state'], 'INTENT')
+        self.intent = intent
+
+    def binding(self, request):
+        return {key: request[key] for key in (
+            'version', 'workspace', 'host_scope', 'candidate', 'review_id', 'scope',
+        )}
+
+    def completed(self, request):
+        participants = [{'session_id': f'review-{i}', 'role': role, 'status': 'COMPLETED',
+                         'result_ref': f'result-{i}', 'evidence_ref': f'evidence-{i}'}
+                        for i, role in enumerate(('chief', 'decision-expert', 'challenger'))]
+        return {
+            **self.binding(request), 'isolated_read_only': True, 'status': 'COMPLETED',
+            'quiescent': True, 'chief_session_id': 'review-0', 'chief_evidence_ref': 'chief-evidence',
+            'participants': participants, 'sessions': [dict(row, recorded_input=20) for row in participants],
+            'objections': [{'id': 'source-gap', 'material': True, 'detail': 'Input evidence is incomplete',
+                            'evidence_ref': 'challenger-finding'}],
+            'chief_response': {'source-gap': {'disposition': 'REJECTED', 'reason': 'New evidence attached'}},
+            'disposition': 'CONTINUE', 'recommendation': 'Retain the approved approach',
+            'consensus': ['The approved acceptance criteria still apply'], 'pending': ['Collect data'],
+            'rejected_options': ['Ignore the failing case'],
+        }
+
+    def serve(self, respond):
+        def run(argv, *, input, stdout, cwd, env, **kwargs):
+            self.assertEqual(argv, [self.bridge_config['executable']])
+            self.assertEqual(cwd, self.operator)
+            self.assertNotIn('THINKTANK_HOST_AUTH', env)
+            self.assertIsNotNone(self.intent)
+            request = json.loads(input)
+            if request['operation'] == 'QUIESCENCE':
+                self.assertEqual(kwargs['timeout'], 5)
+            self.calls.append(request['operation'])
+            stdout.write(json.dumps(respond(request)).encode())
+        return patch('goal_loop_v2.review_bridge.subprocess.run', side_effect=run)
+
+    def test_review_absent_without_explicit_opt_in(self):
+        self.adapter.c.pop('review_bridge_config')
+        with self.serve(self.completed):
+            self.assertIsNone(self.adapter.review(REVIEW_REQUEST, on_prepared=self.prepared))
+            self.assertIsNone(self.adapter.reconcile_review(REVIEW_REQUEST, {}))
+            self.assertFalse(self.adapter.review_quiescent({}))
+        self.assertIsNone(self.intent)
+        self.assertEqual(self.calls, [])
+
+    def test_review_requires_private_operator_configuration(self):
+        host_config = self.operator / 'host.json'
+        host_config.write_text(json.dumps(self.adapter.c))
+        host_config.chmod(0o644)
+        with patch.dict('os.environ', {'THINKTANK_HOST_CONFIG': str(host_config)}):
+            with self.assertRaisesRegex(RuntimeError, 'protected host configuration'):
+                create_adapter()
+            host_config.chmod(0o600)
+            adapter = create_adapter()
+        self.manifest.chmod(0o644)
+        with self.serve(self.completed), self.assertRaisesRegex(RuntimeError, 'bridge unavailable'):
+            adapter.review(REVIEW_REQUEST, on_prepared=self.prepared)
+        self.assertIsNone(self.intent)
+        self.assertEqual(self.calls, [])
+
+    def test_review_starts_after_intent_and_probes_same_isolated_sessions(self):
+        def respond(request):
+            if request['operation'] == 'QUIESCENCE':
+                return {**self.binding(request), 'isolated_read_only': True, 'quiescent': True,
+                        'session_ids': request['session_ids']}
+            return self.completed(request)
+
+        with self.serve(respond):
+            receipt = self.adapter.review(REVIEW_REQUEST, on_prepared=self.prepared)
+            self.assertEqual(receipt['status'], 'COMPLETED')
+            self.assertEqual(receipt['recorded_input'], 60)
+            self.assertEqual(receipt['objections'][0]['evidence_ref'], 'challenger-finding')
+            self.assertEqual(receipt['pending'], ['Collect data'])
+            self.assertTrue(self.adapter.review_quiescent(dict(receipt, max_seconds=5)))
+        self.assertEqual(self.calls, ['START', 'QUIESCENCE'])
+
+    def test_unknown_start_reconciles_same_identity_without_restarting(self):
+        def respond(request):
+            if request['operation'] == 'START':
+                raise TimeoutError('lost receipt')
+            self.assertEqual(request['review_id'], self.intent['review_id'])
+            return self.completed(request)
+
+        with self.serve(respond):
+            self.assertIsNone(self.adapter.review(REVIEW_REQUEST, on_prepared=self.prepared))
+            self.assertIsNone(self.adapter.reconcile_review(
+                dict(REVIEW_REQUEST, candidate='different'), self.intent))
+            receipt = self.adapter.reconcile_review(REVIEW_REQUEST, self.intent)
+            self.assertEqual(receipt['status'], 'COMPLETED')
+        self.assertEqual(self.calls, ['START', 'RECONCILE'])
+
+    def test_not_created_requires_authoritative_reconcile(self):
+        def respond(request):
+            return {**self.binding(request), 'isolated_read_only': True,
+                    'status': 'NOT_CREATED', 'sessions': []}
+
+        with self.serve(respond):
+            self.assertIsNone(self.adapter.review(REVIEW_REQUEST, on_prepared=self.prepared))
+            receipt = self.adapter.reconcile_review(REVIEW_REQUEST, self.intent)
+            self.assertEqual(receipt['status'], 'NOT_CREATED')
+
+    def test_failed_intent_persistence_cannot_start_the_host(self):
+        def failed(_):
+            raise RuntimeError('cannot persist intent')
+
+        with self.serve(self.completed), self.assertRaisesRegex(RuntimeError, 'cannot persist intent'):
+            self.adapter.review(REVIEW_REQUEST, on_prepared=failed)
+        self.assertEqual(self.calls, [])
+
+    def test_builder_role_cannot_be_requested_for_review(self):
+        with self.serve(self.completed), self.assertRaisesRegex(ValueError, 'read-only roles'):
+            self.adapter.review(dict(REVIEW_REQUEST, required_roles=['builder']), on_prepared=self.prepared)
+        self.assertIsNone(self.intent)
+        self.assertEqual(self.calls, [])
+
+    def test_invalid_or_incomplete_receipts_never_grant_completion(self):
+        mutations = (
+            lambda receipt: receipt.update(host_scope='different'),
+            lambda receipt: receipt.update(isolated_read_only=False),
+            lambda receipt: receipt['sessions'][1].update(role='builder'),
+            lambda receipt: receipt['sessions'][1].update(session_id='review-0'),
+            lambda receipt: receipt['participants'][1].pop('evidence_ref'),
+            lambda receipt: receipt.update(chief_session_id='review-1'),
+            lambda receipt: receipt['chief_response'].clear(),
+            lambda receipt: receipt['sessions'][1].update(recorded_input=None),
+        )
+        for mutate in mutations:
+            def respond(request):
+                receipt = self.completed(request)
+                mutate(receipt)
+                return receipt
+
+            with self.subTest(mutate=mutate), self.serve(respond):
+                receipt = self.adapter.review(REVIEW_REQUEST, on_prepared=self.prepared)
+                self.assertIn(receipt and receipt['status'], (None, 'PENDING'))
 
 
 if __name__ == '__main__':

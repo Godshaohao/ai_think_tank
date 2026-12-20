@@ -14,6 +14,7 @@
 ## 协作与运行边界
 
 - Chief 按 `.opencode/agents/chief.md` §5 选择协作方式。已有规格直接引用，仅补新增信息；无充分材料的新任务可参考 `templates/EXPERT_TASK.md`。专家只回传能影响决定的结论、证据定位、反例与未决项。任务进度沿用项目记录，正式 Wiki 单独审批。
+- 五种任务模式与审议等级独立。普通事实直接答。按 Chief §5–6，在重要取舍、冲突、明确联合审议或重复返工时，由 Decision Expert 主持，Chief 执行派发并回应实质异议。全局权限、验收标准、重要目标或难回退改动另需独立 Challenger、领域证据与人工裁决。审议不扩大授权。
 - 多阶段任务加载 `context-management`。获准的多文件实现、完整 HTML、长报告交 Builder，实施加载 `engineering-delivery`，运行机制变更加载 `harness-engineering`。简单改动可按授权直接处理。委托后 Chief 只协调、诊断和重规划。接管须可信操作者确认旧写入者停止并批准限定范围，禁止自批。
 - 同一工作区只保留一个写入者。并行写入先隔离工作区。回执未知先查证，不重复派发。运行时不可用时明确降级，依赖严格控制的任务保持阻塞。
 - Goal 明确获批后才启动。唯一入口为 `PYTHONPATH=tools python3 -B -m goal_loop_v2`，支持 `verify`、`run`、`status`、`resume`。外部单次验收可独立运行。需宿主的操作若缺能力则报告 BLOCKED，不回退 V1。
@@ -34,7 +35,7 @@
 
 ## 项目记忆
 
-开工、重要修改、用户纠错、任务关闭时按需加载 `project-memory-management`；整理时加载 `memory-consolidation`。任务记录与正式 Wiki 分离，禁止直接追加任务流水到 Page。正式知识仍走原有审批与发布流程。
+开工、重要修改、用户纠错、任务关闭时按需加载 `project-memory-management`；整理时加载 `memory-consolidation`。任务记录与正式 Wiki 分离。L2/L3 纪要默认在授权记录区按审议 ID 更新并回读，无写入授权时在回复给草案。决定的批准、生效、纪要保存和候选验收分别核对。正式知识仍走原有审批与发布流程。
 
 ## 工程写作与文案
 
