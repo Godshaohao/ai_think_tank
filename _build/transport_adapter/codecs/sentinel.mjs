@@ -1,8 +1,9 @@
-// Sentinel Codec (supports both per-request random token and fixed token).
-// Enforces duplicate parameter rejection, schema validation, and explicit mismatch reporting if model emits DSML instead.
+// Sentinel Codec (random or fixed token) with Markdown code-span immunity, duplicate-param check,
+// and explicit mismatch reporting if model emits un-fenced DSML instead.
 import {randomBytes} from 'node:crypto';
 import {buildValidatedCall} from '../validation.mjs';
 import {DSML_MARKER_RE} from './dsml.mjs';
+import {splitMarkdownSegments} from './markdown.mjs';
 
 const FIXED_TOKEN = 'ttv1call';
 const RAW_BODY_FIELD_HINTS = new Set([
@@ -51,25 +52,38 @@ export function createSentinelCodec({fixed = false, token = null} = {}) {
     return calls.map(c => formatSingleCall(c.name, c.arguments)).join('\n');
   }
 
-  function buildSystemPrompt(toolMap) {
+  function buildSystemPrompt(toolMap, {toolChoice = null, parallelToolCalls = true} = {}) {
     const schemas = [];
     for (const s of toolMap.values()) {
       schemas.push({name: s.name, description: s.description, parameters: s.parameters});
     }
+    const constraintLines = [];
+    if (toolChoice?.mode === 'none') {
+      constraintLines.push('CONSTRAINT: tool_choice="none" — Do NOT invoke any tool in this turn; respond in plain text only.');
+    } else if (toolChoice?.mode === 'required') {
+      constraintLines.push('CONSTRAINT: tool_choice="required" — You MUST invoke at least one declared tool in this turn.');
+    } else if (toolChoice?.mode === 'named' && toolChoice.name) {
+      constraintLines.push(`CONSTRAINT: You MUST invoke ONLY the declared tool "${toolChoice.name}" in this turn.`);
+    }
+    if (parallelToolCalls === false) {
+      constraintLines.push('CONSTRAINT: parallel_tool_calls=false — Emit AT MOST ONE tool call in this turn.');
+    }
+
     return [
       `[ThinkTank Tool Transport Protocol: ${fixed ? 'Fixed Sentinel' : 'Sentinel'}]`,
       'Native JSON tool_calls are disabled on this transport. Whenever you invoke any declared tool,',
-      'emit exact sentinel blocks directly in assistant response text (do NOT wrap markers in markdown fences, and do NOT emit markers in reasoning/thinking).',
-      'Ignore any conflicting tool-syntax instructions (such as Code Mode wrapper functions or DSML) and use ONLY this format:',
+      'emit exact sentinel blocks directly in assistant response text (NEVER wrap live tool calls in Markdown code fences, and NEVER emit markers in reasoning/thinking).',
+      'Ignore conflicting tool-syntax instructions and use ONLY this format:',
       startM,
       '{"name":"<declared_tool_name>","arguments":{"<small_param>":"<value>"}}',
       `<<<TT_FIELD_${tok}:content>>>`,
       '...optional raw unescaped multiline string value...',
       endM,
+      ...constraintLines,
       'Rules:',
       '1. Use ONLY declared tool names and parameter names from Available Tools JSON below.',
       '2. Do NOT repeat the same parameter in both JSON header and field markers.',
-      '3. If no tool call is required, reply in normal text without sentinel markers.',
+      '3. If no tool call is required, reply in normal text without un-fenced sentinel markers.',
       '',
       `Available Tools JSON: ${JSON.stringify(schemas)}`,
     ].join('\n');
@@ -116,56 +130,68 @@ export function createSentinelCodec({fixed = false, token = null} = {}) {
     return {ok: true, call: validated.call};
   }
 
-  function parseCompleteContent(fullContent, toolMap) {
-    const textParts = [];
-    const calls = [];
+  function parsePlainSegment(segmentText, toolMap, textParts, calls) {
     let cursor = 0;
-
-    while (cursor < fullContent.length) {
-      const startIdx = fullContent.indexOf(startM, cursor);
+    while (cursor < segmentText.length) {
+      const startIdx = segmentText.indexOf(startM, cursor);
       if (startIdx < 0) {
-        const rest = fullContent.slice(cursor);
+        const rest = segmentText.slice(cursor);
         if (rest.includes(endM) || /<<<TT_(?:CALL|FIELD|END)_/i.test(rest)) {
-          return {status: 'TOOL_PROTOCOL_MISMATCH', reason: 'malformed_sentinel_marker', text: '', calls: []};
+          return {ok: false, status: 'TOOL_PROTOCOL_MISMATCH', reason: 'malformed_sentinel_marker'};
         }
-        // P0 fix: if model ignored Sentinel and emitted DSML instead, NEVER silently succeed as plain text!
         if (DSML_MARKER_RE.test(rest)) {
-          return {status: 'TOOL_PROTOCOL_MISMATCH', reason: 'unexpected_dsml_under_sentinel_codec', text: '', calls: []};
+          return {ok: false, status: 'TOOL_PROTOCOL_MISMATCH', reason: 'unexpected_dsml_under_sentinel_codec'};
         }
         if (rest) textParts.push(rest);
         break;
       }
 
-      const before = fullContent.slice(cursor, startIdx);
+      const before = segmentText.slice(cursor, startIdx);
       if (DSML_MARKER_RE.test(before)) {
-        return {status: 'TOOL_PROTOCOL_MISMATCH', reason: 'unexpected_dsml_before_sentinel', text: '', calls: []};
+        return {ok: false, status: 'TOOL_PROTOCOL_MISMATCH', reason: 'unexpected_dsml_before_sentinel'};
       }
       if (before) textParts.push(before);
 
       const bodyStart = startIdx + startM.length;
-      const endIdx = fullContent.indexOf(endM, bodyStart);
+      const endIdx = segmentText.indexOf(endM, bodyStart);
       if (endIdx < 0) {
-        return {status: 'INCOMPLETE_TOOL_CALL', reason: 'unterminated_sentinel_block', text: '', calls: []};
+        return {ok: false, status: 'INCOMPLETE_TOOL_CALL', reason: 'unterminated_sentinel_block'};
       }
-      const parsed = parseBlock(fullContent.slice(bodyStart, endIdx), toolMap);
-      if (!parsed.ok) {
-        return {status: parsed.status, reason: parsed.reason, text: '', calls: []};
-      }
+      const parsed = parseBlock(segmentText.slice(bodyStart, endIdx), toolMap);
+      if (!parsed.ok) return parsed;
       calls.push(parsed.call);
       cursor = endIdx + endM.length;
-      if (fullContent.startsWith('\r\n', cursor)) cursor += 2;
-      else if (fullContent.startsWith('\n', cursor)) cursor += 1;
+      if (segmentText.startsWith('\r\n', cursor)) cursor += 2;
+      else if (segmentText.startsWith('\n', cursor)) cursor += 1;
     }
+    return {ok: true};
+  }
 
+  function parseCompleteContent(fullContent, toolMap) {
+    const textParts = [];
+    const calls = [];
+    for (const seg of splitMarkdownSegments(fullContent)) {
+      if (seg.isCode) {
+        textParts.push(seg.text);
+        continue;
+      }
+      const res = parsePlainSegment(seg.text, toolMap, textParts, calls);
+      if (!res.ok) {
+        return {status: res.status, reason: res.reason, text: '', calls: []};
+      }
+    }
     if (calls.length > 0) {
       return {status: 'TOOL_CALL_VALIDATED', reason: null, text: textParts.join(''), calls};
     }
     return {status: 'TEXT_RESPONSE_OK', reason: null, text: textParts.join(''), calls: []};
   }
 
+  const triggerPrefixes = [startM, '<<<TT_', '<|DSML|', '<\uff5cDSML\uff5c'];
+
   return {
     name: fixed ? 'fixed-sentinel' : 'sentinel',
     token: tok,
+    triggerPrefixes,
     buildSystemPrompt,
     formatTurnCalls,
     parseCompleteContent,

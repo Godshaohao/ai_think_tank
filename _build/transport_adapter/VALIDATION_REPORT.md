@@ -1,27 +1,23 @@
-# Transport Adapter P2.1 协议兼容性整改验收报告（`_build/transport_adapter/`）
+# Transport Adapter P2.2 多 Agent 并发与兼容性验收报告（`_build/transport_adapter/`）
 
 > **严格 5 态分类**：`OFFLINE_PASS` / `MOCK_HOST_PASS` / `REAL_MODEL_HOST_PASS` / `FAIL` / `NOT_TESTED`。
-> 严禁将 `MOCK_HOST_PASS` 表述为真实模型或内网 OpenCode 2.5.0 验收通过。全部关键实机项达到 `REAL_MODEL_HOST_PASS` 且 `FAIL = 0` 之前，**禁止合并至生产 `.opencode/plugins/thinktank-runtime/`**。
+> 全部关键实机项达到 `REAL_MODEL_HOST_PASS` 且 `FAIL = 0` 前，继续保持隔离部署，不删除本地代理，不合并至生产 `.opencode/plugins/thinktank-runtime/`。
 
-## 1. 安全与隔离约束核对
+## 1. P2.2 P0/P1 整改验收矩阵
 
-| 检查项 | 状态 | 证据 |
-|---|---|---|
-| GitHub 仓库密钥审计 | `OFFLINE_PASS` | 扫描 `c7a8fee` 全部跟踪文件，无真实 API Key 或内部密钥泄露（提醒：用户截图曾暴露内网密钥，请立即轮换） |
-| 生产 Runtime / 全局配置 / 本地代理未改动 | `OFFLINE_PASS` | `.opencode/plugins/thinktank-runtime/`、`tools/tool_stream_proxy/`、`~/.config/opencode/` 零改动；仍为 13 Agent / 37 Skill |
-| 插件不直接执行任何工具或修改工程文件 | `OFFLINE_PASS` | 仅改写 HTTP/SSE 传输层，工具执行完全由 OpenCode 原生执行器与权限机制负责 |
-
-## 2. P0/P1 整改与测试矩阵
-
-| 阶段 / 验收项 | 状态 | 实测证据与范围边界 |
-|---|---|---|
-| **Stage 1 工具**：真模型 DSML Unicode 探针 + 6×5 协议选型脚本（`bench_protocols.py`） | `OFFLINE_PASS` | 语法校验通过；尚未对内网真实 `dsv4.1-flash-1017-nx14` 执行 |
-| **Stage 2 解耦**：`codecs/dsml.mjs`（全角 `｜` + ASCII `|` + `string="false"` JSON）+ `codecs/sentinel.mjs` + `validation.mjs`（递归嵌套 Schema、重复参数检查）+ Codec 一致历史转换 | `OFFLINE_PASS` | `node tests/test-codecs.mjs`（含 50KB 中文/HTML、普通 XML/日志/工具结果零误执行） |
-| **Stage 3 P0/P1 修复**：消灭静默失败（`TOOL_PROTOCOL_MISMATCH` / `TOOL_SCHEMA_INVALID`）、完整校验后原子提交（Call #2 失败时 Call #1 零执行）、严格 SSE EOF/`length` 检查、移除不安全 FIFO 猜测（`CORRELATION_UNAVAILABLE` fail-closed）、4 MiB 有界缓冲、同 Session 乱序无串扰、零密钥日志 | `OFFLINE_PASS` | `node tests/test-reliability.mjs` |
-| **宿主闭环（Mock 上游）**：OpenCode 2.6.4 + DSML Codec：Read + 2K/5K/15K/50K Write + Edit + Shell + Runtime Guard 共存 | `MOCK_HOST_PASS` | `tests/test_opencode_264_host.py::test_1`（真实 OpenCode 2.6.4 + Mock 网关，**非真模型**） |
-| **宿主闭环（Mock 上游）**：OpenCode 2.6.4 + Fixed Sentinel Codec 兼容对照 | `MOCK_HOST_PASS` | `tests/test_opencode_264_host.py::test_2`（Mock 网关） |
-| **宿主闭环（Mock 上游）**：OpenCode 2.6.4 原子中断保护（多调用中 Call #2 断流，Call #1 与 Call #2 均未落盘）+ 次轮重试恢复 | `MOCK_HOST_PASS` | `tests/test_opencode_264_host.py::test_3`（Mock 网关） |
-| **宿主闭环（Mock 上游）**：OpenCode 2.6.4 连续 20 轮 DSML 工具循环 | `MOCK_HOST_PASS` | `tests/test_opencode_264_host.py::test_4`（Mock 网关） |
-| **宿主闭环（Mock 上游）**：OpenCode 2.6.4 双 Chief 并发 + 非目标模型透传 + 真实 `subagent` 父→子 Builder 会话经同一 Hook | `MOCK_HOST_PASS` | `tests/test_opencode_264_host.py::test_5`（Mock 网关） |
-| **Stage 1 内网真模型调研**：原始 DSML Unicode 字节核实 + 6 组协议 × 5 类工具（每项 3→10→30 次）与误执行率统计 | `NOT_TESTED` | 需在内网用 `bench_protocols.py` 对真实 `dsv4.1-flash-1017-nx14` 实测 |
-| **Stage 4 内网真机 P2/P3**：OpenCode 2.5.0 + 真实 `dsv4.1-flash-1017-nx14`：自主 Read、2K/5K/15K/50K Write、**真实生成 >60s 成功写入**、多字段 Edit 保真、Shell 原生权限确认、Chief→Builder→Verifier 完整链路、多并发与 Compaction、非目标模型原样透传 | `NOT_TESTED` | 需在内网 OpenCode 2.5.0 隔离工作区实测后回填 `REAL_MODEL_HOST_PASS` |
+| 优先级 | 验收项 | 状态 | 证据与适用范围 |
+|---|---|---|---|
+| **P0 并发** | 两个请求共享同一个 `AbortSignal` 时不误关联（缺 Request ID/引用时报 `CORRELATION_AMBIGUOUS`，原请求状态不受损） | `OFFLINE_PASS` | `tests/test-reliability.mjs` |
+| **P0 并发** | 稳定 `requestID` > `Request` 引用 > 1对多 `AbortSignal` 关联；彻底禁止 FIFO 猜测；移除计数器重复扣减漏洞（改用 `Set<RequestContext>`） | `OFFLINE_PASS` | `tests/test-reliability.mjs` |
+| **P0 并发** | 重复 `http.response` Hook 幂等忽略；`signal_ref` 消费后清理原 `byRequest`；统一请求生命周期（`REGISTERED→ATTACHED→STREAMING→VALIDATED→COMPLETED/FAILED/CANCELLED`）且清理幂等 | `OFFLINE_PASS` | `tests/test-reliability.mjs` |
+| **P0 并发** | 单请求取消、单 Agent 协议失败互不影响其他并发 Agent；原生与改写模型混合并发互不干扰 | `OFFLINE_PASS` | `tests/test-reliability.mjs` |
+| **P0 协议** | 无歧义 DSML 兼容（全/半角竖线、`calls`/`function_calls`、空行缩进、属性乱序、单双引号）；Write/Edit 正文原样保真 | `OFFLINE_PASS` | `tests/test-codecs.mjs` |
+| **P0 协议** | Markdown 围栏代码块（```` ``` ```` / `~~~`）与行内反引号中的完整/残缺 DSML 示例不误执行、不误报协议错误 | `OFFLINE_PASS` + `MOCK_HOST_PASS` | `tests/test-codecs.mjs` + `tests/test_opencode_264_host.py::test_6`（OpenCode 2.6.4 + Mock） |
+| **P0 协议** | 保留 `tool_choice`（`none`/`required`/具名）与 `parallel_tool_calls: false` 语义约束 | `OFFLINE_PASS` | `tests/test-codecs.mjs` + `tests/test-reliability.mjs` |
+| **P0 协议** | 错误分类隔离（`protocol.mismatch` / `protocol.schema_invalid` / `protocol.incomplete_call` / `adapter.infrastructure` / `adapter.resource_limit` / `provider.transport`）；结构预校验补齐键序无关 `enum`/`const`、`allOf`/`not`/`pattern`/`exclusiveMinimum`/`uniqueItems`/Boolean Schema 与 `$ref` 透传 | `OFFLINE_PASS` | `tests/test-codecs.mjs` + `tests/test-reliability.mjs` |
+| **P1 流式** | 普通文本与 `reasoning_content` 实时透传（首块早于上游 EOF 到达）；仅缓冲未围栏协议块并完整校验后原子提交 | `OFFLINE_PASS` | `tests/test-reliability.mjs` |
+| **P1 资源** | 有界非阻塞异步遥测队列 + 10 MiB 自动轮转 + `active_requests`/`rss_mb`/`buffered_bytes`/`request_elapsed_ms`/`cleanup_ok` | `OFFLINE_PASS` | `tests/test-reliability.mjs` |
+| **P1 并发** | 4 Chief + 8 Subagent（12 并发混合多 Provider/Model Profile：`dsml` / `fixed-sentinel` / `native`）+ 连续 100 轮零泄漏（`active_requests === 0`） | `OFFLINE_PASS` | `tests/test-reliability.mjs` |
+| **宿主闭环（Mock）** | OpenCode 2.6.4 + Mock 网关：DSML & Fixed-Sentinel P2（Read + 2K/5K/15K/50K Write + Edit + Shell + Runtime Guard 共存）、原子断流阻断多调用、连续 20 轮 DSML、双 Chief 并发 + 真实 `subagent` 父子会话 + 非目标透传 + Markdown DSML 零误执行 | `MOCK_HOST_PASS` | `tests/test_opencode_264_host.py` **6/6 PASS（26.8s）**（仅限 OpenCode 2.6.4 + Mock 上游） |
+| **真实宿主 keepalive** | SSE `: tt-keepalive` 注释在超过 60 秒长生成时是否真正重置 OpenCode 2.5.0 SDK 超时计时器 | `NOT_TESTED` | 需在内网 OpenCode 2.5.0 + 真实长生成实测验证 |
+| **内网真机 Stage 1 + Stage 4** | 内网 OpenCode 2.5.0 + 真实 `dsv4.1-flash-1017-nx14`：`bench_protocols.py` 原始 DSML Unicode 实测与 6×5 协议选型、真实 >60s 生成、双 Chief + 多 Builder + Verifier 并发协作、Compaction 后继续、原生权限交互确认 | `NOT_TESTED` | 本机无法直连内网 OpenCode 2.5.0 与企业网关；需现场实测转为 `REAL_MODEL_HOST_PASS` |

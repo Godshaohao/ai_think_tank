@@ -296,6 +296,20 @@ class ScriptedCodecGateway:
                     self.wfile.write(b"data: [DONE]\n\n")
                     return
 
+
+                if outer.scenario == "markdown_dsml_example":
+                    # Complete valid DSML write call wrapped inside Markdown code fence -> MUST NOT execute!
+                    doc = (
+                        "Here is an example DSML call in Markdown:\n\n"
+                        "```xml\n"
+                        + _fmt_dsml([("write", {"path": "must_not_exist.txt", "content": "EVIL_FALSE_POSITIVE\n"})])
+                        + "\n```\n\nMARKDOWN_EXAMPLE_SAFE\n"
+                    )
+                    emit({"role": "assistant", "content": doc})
+                    emit({}, finish="stop")
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    return
+
         self.port = _free_port()
         self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
@@ -331,7 +345,7 @@ class OpenCode264CodecHostTests(unittest.TestCase):
         ta_dst = plugins_dir / "transport-adapter"
         if not ta_dst.exists():
             ta_dst.mkdir(parents=True)
-            for fname in ("index.ts", "adapter.mjs", "request.mjs", "history.mjs", "validation.mjs", "sse.mjs", "response.mjs"):
+            for fname in ("index.ts", "adapter.mjs", "request.mjs", "history.mjs", "validation.mjs", "sse.mjs", "response.mjs", "telemetry.mjs"):
                 shutil.copyfile(ADAPTER_DIR / fname, ta_dst / fname)
             shutil.copytree(ADAPTER_DIR / "codecs", ta_dst / "codecs")
 
@@ -483,6 +497,15 @@ class OpenCode264CodecHostTests(unittest.TestCase):
             rows = [json.loads(l) for l in tel.read_text(encoding="utf-8").splitlines() if l.strip()]
             distinct_sessions = {r.get("sessionID") for r in rows if r.get("step") == "request-rewritten" and r.get("sessionID")}
             self.assertGreaterEqual(len(distinct_sessions), 2)
+
+    def test_6_p0_markdown_dsml_example_never_executed_on_host(self):
+        with tempfile.TemporaryDirectory(prefix="oc_p22_md_") as td:
+            ws = Path(td)
+            self.gw.scenario = "markdown_dsml_example"
+            proc = self._run_host(ws, model="dsv4.1-flash-1017-nx14", prompt="Explain DSML with a code block", codec="dsml")
+            self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+            self.assertIn("MARKDOWN_EXAMPLE_SAFE", proc.stdout)
+            self.assertFalse((ws / "must_not_exist.txt").exists(), "Markdown DSML example MUST NOT be executed as a tool call!")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,9 @@
-// Dynamic Tool Schema extraction and recursive JSON Schema validation.
-// Zero hardcoded tool names or parameter schemas.
+// Dynamic Tool Schema extraction and structural pre-validation.
+//
+// Scope boundary: performs structural pre-validation (required, types, nested objects/arrays,
+// key-order-independent enum/const, allOf/anyOf/oneOf/not, pattern, numeric/length bounds,
+// uniqueItems, boolean schemas) while passing `$ref`/`$defs` through so final execution-time
+// validation stays aligned with OpenCode's native tool executor (no conflicting dual standard).
 import {createHash, randomBytes} from 'node:crypto';
 
 export function extractToolSchemas(tools) {
@@ -21,6 +25,13 @@ export function extractToolSchemas(tools) {
   return map;
 }
 
+export function canonicalStringify(val) {
+  if (val === null || typeof val !== 'object') return JSON.stringify(val);
+  if (Array.isArray(val)) return '[' + val.map(canonicalStringify).join(',') + ']';
+  const keys = Object.keys(val).sort();
+  return '{' + keys.map(k => `${JSON.stringify(k)}:${canonicalStringify(val[k])}`).join(',') + '}';
+}
+
 function matchesPrimitiveType(val, expectedType) {
   switch (expectedType) {
     case 'string': return typeof val === 'string';
@@ -35,24 +46,42 @@ function matchesPrimitiveType(val, expectedType) {
 }
 
 export function validateValueAgainstSchema(val, schema, path = '$') {
-  if (!schema || typeof schema !== 'object') return {ok: true, reason: null};
+  if (schema === true || schema === null || schema === undefined) return {ok: true, reason: null};
+  if (schema === false) return {ok: false, reason: `boolean_schema_false:${path}`};
+  if (typeof schema !== 'object') return {ok: true, reason: null};
+  // Defer $ref resolution to OpenCode's native tool executor rather than false-rejecting valid schemas.
+  if (typeof schema.$ref === 'string') return {ok: true, reason: null};
 
   if (Object.hasOwn(schema, 'const')) {
-    if (JSON.stringify(val) !== JSON.stringify(schema.const)) {
+    if (canonicalStringify(val) !== canonicalStringify(schema.const)) {
       return {ok: false, reason: `const_mismatch:${path}`};
     }
   }
   if (Array.isArray(schema.enum)) {
-    const matched = schema.enum.some(item => JSON.stringify(item) === JSON.stringify(val));
-    if (!matched) return {ok: false, reason: `enum_mismatch:${path}`};
+    const target = canonicalStringify(val);
+    if (!schema.enum.some(item => canonicalStringify(item) === target)) {
+      return {ok: false, reason: `enum_mismatch:${path}`};
+    }
+  }
+  if (Array.isArray(schema.allOf)) {
+    for (const sub of schema.allOf) {
+      const res = validateValueAgainstSchema(val, sub, path);
+      if (!res.ok) return res;
+    }
   }
   if (Array.isArray(schema.anyOf) && schema.anyOf.length > 0) {
-    const anyOk = schema.anyOf.some(sub => validateValueAgainstSchema(val, sub, path).ok);
-    if (!anyOk) return {ok: false, reason: `anyOf_failed:${path}`};
+    if (!schema.anyOf.some(sub => validateValueAgainstSchema(val, sub, path).ok)) {
+      return {ok: false, reason: `anyOf_failed:${path}`};
+    }
   }
   if (Array.isArray(schema.oneOf) && schema.oneOf.length > 0) {
     const matches = schema.oneOf.filter(sub => validateValueAgainstSchema(val, sub, path).ok).length;
     if (matches !== 1) return {ok: false, reason: `oneOf_failed:${path}`};
+  }
+  if (schema.not !== undefined) {
+    if (validateValueAgainstSchema(val, schema.not, path).ok) {
+      return {ok: false, reason: `not_failed:${path}`};
+    }
   }
 
   if (schema.type !== undefined) {
@@ -69,6 +98,15 @@ export function validateValueAgainstSchema(val, schema, path = '$') {
     if (Number.isInteger(schema.maxLength) && val.length > schema.maxLength) {
       return {ok: false, reason: `maxLength:${path}`};
     }
+    if (typeof schema.pattern === 'string') {
+      try {
+        if (!new RegExp(schema.pattern).test(val)) {
+          return {ok: false, reason: `pattern_mismatch:${path}`};
+        }
+      } catch {
+        // Ignore invalid regex in third-party schema; let native executor decide.
+      }
+    }
   }
 
   if (typeof val === 'number') {
@@ -78,6 +116,12 @@ export function validateValueAgainstSchema(val, schema, path = '$') {
     if (typeof schema.maximum === 'number' && val > schema.maximum) {
       return {ok: false, reason: `maximum:${path}`};
     }
+    if (typeof schema.exclusiveMinimum === 'number' && val <= schema.exclusiveMinimum) {
+      return {ok: false, reason: `exclusiveMinimum:${path}`};
+    }
+    if (typeof schema.exclusiveMaximum === 'number' && val >= schema.exclusiveMaximum) {
+      return {ok: false, reason: `exclusiveMaximum:${path}`};
+    }
   }
 
   if (Array.isArray(val)) {
@@ -86,6 +130,14 @@ export function validateValueAgainstSchema(val, schema, path = '$') {
     }
     if (Number.isInteger(schema.maxItems) && val.length > schema.maxItems) {
       return {ok: false, reason: `maxItems:${path}`};
+    }
+    if (schema.uniqueItems === true) {
+      const seen = new Set();
+      for (const item of val) {
+        const key = canonicalStringify(item);
+        if (seen.has(key)) return {ok: false, reason: `uniqueItems:${path}`};
+        seen.add(key);
+      }
     }
     if (schema.items && typeof schema.items === 'object' && !Array.isArray(schema.items)) {
       for (let i = 0; i < val.length; i++) {
