@@ -28,18 +28,23 @@ def canonical_digest(data):
 def candidate_fingerprint(root: Path, timeout: float) -> str:
     """Hash candidate contents, including tracked changes and visible new files."""
     started = time.monotonic()
-    revision = subprocess.run(
-        ['git', 'rev-parse', '--show-toplevel'], cwd=root, capture_output=True, timeout=timeout
-    )
-    if revision.returncode == 0:
+    git_env = {**os.environ, 'LC_ALL': 'C', 'LANG': 'C'}
+    try:
+        revision = subprocess.run(
+            ['git', 'rev-parse', '--show-toplevel'],
+            cwd=root, capture_output=True, timeout=timeout, env=git_env,
+        )
+    except FileNotFoundError:
+        revision = None
+    if revision is not None and revision.returncode == 0:
         if Path(os.fsdecode(revision.stdout.rstrip(b'\n'))).resolve() != root:
             raise ValueError('review workspace must be the repository root')
         listing = subprocess.run(
             ['git', 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
-            cwd=root, capture_output=True, check=True, timeout=timeout
+            cwd=root, capture_output=True, check=True, timeout=timeout, env=git_env,
         )
         names = {os.fsdecode(name) for name in listing.stdout.split(b'\0') if name}
-    elif b'not a git repository' in revision.stderr:
+    elif revision is None or b'not a git repository' in revision.stderr:
         names = set()
         for directory, dirs, files in os.walk(root, followlinks=False):
             here = Path(directory)

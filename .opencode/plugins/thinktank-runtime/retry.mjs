@@ -1,10 +1,10 @@
 // Unified Runtime V2 Provider Retry controller (single retry authority; never replays streams).
-// Default candidate: up to 4 extra retries, initial 5s exponential backoff + jitter, honors 429 Retry-After.
-// Auth, policy rejections, and context-limit errors are strictly non-retryable.
+// Default candidate: up to 2 extra retries (3 total attempts), initial 5s exponential backoff + jitter, honors 429 Retry-After.
+// Auth, policy rejections, protocol errors, and context-limit errors are strictly non-retryable.
 import {isDeterministicBufferedTimeout} from './model-profile.mjs';
 
 export const DEFAULT_RETRY_POLICY = Object.freeze({
-  max_retries: 4,
+  max_retries: 2,
   initial_delay_ms: 5000,
   backoff_multiplier: 2,
   max_delay_ms: 60000,

@@ -350,6 +350,25 @@ class Tests(unittest.TestCase):
         self.assertEqual(attempts[0], attempts[1])
         self.assertEqual(get_status(self.root)['review']['minutes_status'], 'SAVED')
 
+    def test_candidate_fingerprint_non_git_under_chinese_locale(self):
+        from goal_loop_v2.deliberation import candidate_fingerprint
+        old_lang, old_lc = os.environ.get('LANG'), os.environ.get('LC_ALL')
+        try:
+            os.environ['LANG'] = 'zh_CN.UTF-8'
+            os.environ.pop('LC_ALL', None)
+            fp1 = candidate_fingerprint(self.root, 5.0)
+            self.assertEqual(len(fp1), 64)
+            (self.root / 'locale_probe.txt').write_text('中文\n', encoding='utf-8')
+            fp2 = candidate_fingerprint(self.root, 5.0)
+            self.assertNotEqual(fp1, fp2)
+        finally:
+            if old_lang is None:
+                os.environ.pop('LANG', None)
+            else:
+                os.environ['LANG'] = old_lang
+            if old_lc is not None:
+                os.environ['LC_ALL'] = old_lc
+
     # --- Existing V2 controller tests ---
     def test_pass(self):
         self.assertEqual(self.runloop(), 'PASS')

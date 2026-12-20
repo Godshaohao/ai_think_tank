@@ -77,7 +77,7 @@
     "stop_after": 3
   },
   "retry": {
-    "max_retries": 4,
+    "max_retries": 2,
     "initial_delay_ms": 5000,
     "backoff_multiplier": 2,
     "max_delay_ms": 60000,

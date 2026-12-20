@@ -27,7 +27,7 @@ OpenCode 2.5.0 的 `subagent` 返回后台子会话 ID。Chief 记录回执后�
 ## 默认轻量护栏核 vs 实验性严格编排锁（`THINKTANK_STRICT_ORCHESTRATION`）
 
 遵循“插件只做无状态/单次软拦截与观测，不做跨会话持久锁”原则：
-- **默认模式（`THINKTANK_RUNTIME_MODE=enforce`，未设 `THINKTANK_STRICT_ORCHESTRATION=1`）**：仅启用 **4 项零死锁核心能力**——① 瞬时网络 4 次退避重试（`retry.mjs`）；② 单次参数超预算拒绝并提示拆分（`generation.mjs`，纯单次 `SPLIT_REQUIRED`，不累计停写）；③ 超长纯文本工具输出截断预览与原文落盘；④ Context 观测与脱敏 `events.jsonl` 审计留痕（含 `dispatch_intent` 仅审计不阻断）。角色权限交由 OpenCode 原生 `permissions`（Chief 已原生放行常用只读 `shell` 命令），并行写隔离建议采用 `git worktree`，完成判定交由外部 `goal_loop_v2 verify`。
+- **默认模式（`THINKTANK_RUNTIME_MODE=enforce`，未设 `THINKTANK_STRICT_ORCHESTRATION=1`）**：仅启用 **4 项零死锁核心能力**——① 瞬时网络 2 次退避重试（`retry.mjs`，共 3 次请求）；② 单次参数超预算拒绝并提示拆分（`generation.mjs`，纯单次 `SPLIT_REQUIRED`，不累计停写）；③ 超长纯文本工具输出截断预览与原文落盘；④ Context 观测与脱敏 `events.jsonl` 审计留痕（含 `dispatch_intent` 仅审计不阻断）。角色权限交由 OpenCode 原生 `permissions`（Chief 已原生放行常用只读 `shell` 命令），并行写隔离建议采用 `git worktree`，完成判定交由外部 `goal_loop_v2 verify`。
 - **实验性严格编排锁（需显式设 `THINKTANK_STRICT_ORCHESTRATION=1`）**：仅在专项实验或受控自动循环联调时开启 `ownership.mjs` 所有权拦截、`task-guard.json` 跨工具累计停写、`dispatch-state.json` 派发互斥与 `recovery-executor.mjs` 外部桥。
 
 ## Task Guard 绑定与错误隔离（需 `THINKTANK_STRICT_ORCHESTRATION=1`）
@@ -36,7 +36,7 @@ Task Guard 默认 `task_guard.unbound_policy: "auto_session"`，新会话首次�
 
 ## 瞬时网络故障容错、7 态派发与分层恢复
 
-- **统一瞬时重试策略（单一重试控制权）**：由 `.opencode/plugins/thinktank-runtime/retry.mjs` 与 `policy.json`（`single_authority: "runtime_v2_retry_hook"`）统一掌管。默认候选策略为最多 **4 次额外重试**（共 5 次请求），初始退避 **5 秒**、指数退避（×2，上限 60s）并叠加 **±20% 随机抖动**；HTTP `429` 严格遵循 `Retry-After`（秒数或 HTTP-Date）。**认证错误（401/403）、策略拒绝（`POLICY_REJECTION` / `UNBOUND` / `SPLIT_REQUIRED` / `REVIEW_REQUIRED` / `REPLAN_REQUIRED` / `STATE_UNAVAILABLE`）与上下文超限（413 / token limit）永不进入网络重试**。
+- **统一瞬时重试策略（单一重试控制权）**：由 `.opencode/plugins/thinktank-runtime/retry.mjs` 与 `policy.json`（`single_authority: "runtime_v2_retry_hook"`）统一掌管。默认候选策略为最多 **2 次额外重试**（共 3 次请求），初始退避 **5 秒**、指数退避（×2，上限 60s）并叠加 **±20% 随机抖动**；HTTP `429` 严格遵循 `Retry-After`（秒数或 HTTP-Date）。**认证错误（401/403）、策略拒绝（`POLICY_REJECTION` / `UNBOUND` / `SPLIT_REQUIRED` / `REVIEW_REQUIRED` / `REPLAN_REQUIRED` / `STATE_UNAVAILABLE`）、协议错误（`PROTOCOL_ERROR`）与上下文超限（413 / token limit）永不进入网络重试**。
 - **防止多层重试相乘**：通过 `session.hook('model.request')` 统计每会话实际尝试次数并与 `session.hook('retry')` 共同执行总尝试上限，防止 SDK、OpenCode 宿主、Runtime 与 Goal Loop 各自独立重试相乘；`opencode_adapter.py` 严禁对 `POST /prompt` 自动重试。部署到内网时必须核对宿主/SDK 重试配置（期望 `sdk_max_retries_expected: 0`）以及真实 `attempt` 编号口径（`policy.json` 支持 `attempt_base: 2` 或 `1`，未在真实 2.5.0 宿主实测前保持 `attempt_numbering: "1_based_initial_request_verify_on_host"`）。
 - **关键事件脱敏持久化**：Runtime V2 默认将关键事件（Retry 决策、实际重试、失败、委托意图/状态/核对、Session 事件、恢复证据与 Task Guard 事件）以 `0600` 权限持久化至 `.thinktank/runtime-v2/events.jsonl`；严格脱敏认证密钥/Token/Cookie 并省略完整业务源码与原始命令正文。
 - **7 态确定性任务派发与自动终态回填**：`.opencode/plugins/thinktank-runtime/dispatch.mjs` 维护原子持久化账本 `.thinktank/runtime-v2/dispatch-state.json`，严格区分 `PLANNED`、`DISPATCHING`、`DISPATCHED`、`DISPATCH_UNKNOWN`、`DISPATCH_FAILED`、`RUNNING`、`COMPLETED`。当宿主未提供 `callID` 时自动生成唯一 `dispatchId` 避免误报 `DISPATCH_IDENTITY_UNAVAILABLE`；子会话收到 `session.execution.started` / `succeeded` / `failed` / `deleted`（含同步先完成于 `execute.after` 场景）时自动回填 `RUNNING` / `COMPLETED` / `DISPATCH_FAILED`，已完成任务不再阻断后续新派发。遗留悬空记录可通过可信 `admin.mjs ROOT dispatch-status` / `dispatch-reconcile` / `dispatch-close-stale` 清理。
@@ -49,7 +49,7 @@ Task Guard 默认 `task_guard.unbound_policy: "auto_session"`，新会话首次�
 由于当前开发机未安装 OpenCode 2.5.0 二进制，**要求 1 与要求 11 尚未实测**；迁入内网后必须使用本地故障注入代理（拦截 Provider HTTP 流量）依次实测并保留证据，不得以模拟 Hook 测试冒充验收：
 1. 核对真实 `opencode --version`、SDK `maxRetries`、宿主默认重试次数与 `session.hook('retry')` 的真实 `attempt` 起始值（确认 `attempt_base` 为 `2` 或 `1`），直接抓取代理 HTTP 请求计数（不得凭调用栈推断）。
 2. 注入首次 `504` 与连续两次 `ECONNRESET`，验证实际 HTTP 请求次数、退避间隔（~5s / ~10s ±20%）、任务成功恢复且 `events.jsonl` 完整落盘且无密钥/源码泄露。
-3. 注入 5 次连续 `ECONNRESET` 触发重试耗尽（1 次初始 + 4 次重试），验证进入 Session Recovery、检查点校验、新 Session 续跑与 Task ID/拒绝记录继承，以及累计预算超限正确停止。
+3. 注入 3 次连续 `ECONNRESET` 触发重试耗尽（1 次初始 + 2 次重试），验证进入 Session Recovery、检查点校验、新 Session 续跑与 Task ID/拒绝记录继承，以及累计预算超限正确停止。
 4. 在 Chief 委托子 Agent 前/后注入 `ECONNRESET`，核对真实子 Session 数量（确保零重复 Builder）、接管路径及不确定态暂停核对。
 
 ## 受信宿主桥与部署

@@ -1,5 +1,12 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2026-12-20 审议补丁审查修复（中文 Locale / 缺 git 兜底）与网络重试上限收敛至 2 次
+
+- 基于 `843a6a9`（`codex/think-tank-deliberation`）完成独立代码审查与定点修复：
+  1. **修复中文 Locale 下 `candidate_fingerprint()` 崩溃（P0）**：`tools/goal_loop_v2/deliberation.py` 调用 `git rev-parse`/`git ls-files` 时显式固定 `LC_ALL=C` / `LANG=C`，修复 `zh_CN.UTF-8` 环境下因 `git` 输出中文错误导致非 Git 工作区全部误报 `BLOCKED`（19/33 用例失败）的缺陷；同时补齐宿主机缺失 `git` 命令时的 `FileNotFoundError` 安全降级，并在 `tools/goal_loop_v2/controller.py` 收敛 `review_candidate()` 异常，在 `tests/test_controller.py` 新增中文 Locale 回归测试。
+  2. **瞬时网络重试上限收敛为 `2` 次**：`.opencode/plugins/thinktank-runtime/policy.json` 与 `retry.mjs` 默认 `retry.max_retries` 由 `4` 调整为 `2`（最多 2 次额外重试、共 3 次请求），同步更新 `tests/test-runtime-v2.mjs`、`tests/test-resilience-v2.mjs` 与 `docs/RUNTIME_V2_INTEGRATION.md`（协议纠正 `protocol_recovery.max_attempts` 仍保持独立配置 `2`）。
+- **本机实测（默认 `LANG=zh_CN.UTF-8`）**：`python3 -B tools/run_all_tests.py --with-graphviz --with-opencode-e2e` 全量 **35/35 套件 PASS**（含 14 Agent / 37 Skill / 1 生产插件入口、34 项 Controller 测试、414 文件 SHA-256 校验）；`tests/test_opencode_production_transport.py` **4/4 PASS**（真实 OpenCode 2.6.4 + Mock）。内网 OpenCode 2.5.0 真模型与生产只读审议执行器仍为 `NOT_TESTED / BLOCKED`。
+
 ## Chief 审议、独立复核与决策记录
 
 - 基线 `545783c755587e94046bde22723d06dbf534c751`。包内 408 文件校验通过。默认沙箱运行 30/32 套件通过，回环代理和 Node 子进程受限。允许本地测试依赖后，基线 32/32 通过。

@@ -92,8 +92,8 @@ function readEvents(root) {
       assert.equal(d.retryExhausted, false);
     }
 
-    // 1f. Anti-multiplication: if SDK/host already fired 5 actual requests (max_retries=4), even a reset attempt=2 MUST stop
-    for (let i = 0; i < 5; i++) {
+    // 1f. Anti-multiplication: if SDK/host already fired 3 actual requests (max_retries=2), even a reset attempt=2 MUST stop
+    for (let i = 0; i < 3; i++) {
       await hooks['model.request']({sessionID: 's_mult', kind: 'chat'});
     }
     const mult = {sessionID: 's_mult', attempt: 2, error: {status: 504}, decision: {retry: true, delay: 0}};
@@ -136,15 +136,15 @@ function readEvents(root) {
       recoveryAdapter: null,
     });
 
-    // Exhaust all 4 extra retries (attempts 2..5 retry; attempt 6 exhausts and triggers Session Recovery)
-    for (let attempt = 2; attempt <= 5; attempt++) {
+    // Exhaust all 2 extra retries (attempts 2..3 retry; attempt 4 exhausts and triggers Session Recovery)
+    for (let attempt = 2; attempt <= 3; attempt++) {
       await hooks['model.request']({sessionID: 's_ex', kind: 'chat'});
       const ev = {sessionID: 's_ex', attempt, error: {code: 'ECONNRESET'}, decision: {retry: true, delay: 0}};
       await hooks.retry(ev);
       assert.equal(ev.decision.retry, true, `attempt ${attempt} should retry`);
     }
     await hooks['model.request']({sessionID: 's_ex', kind: 'chat'});
-    const exhausted = {sessionID: 's_ex', attempt: 6, error: {code: 'ECONNRESET'}, decision: {retry: true, delay: 0}};
+    const exhausted = {sessionID: 's_ex', attempt: 4, error: {code: 'ECONNRESET'}, decision: {retry: true, delay: 0}};
     await hooks.retry(exhausted);
     assert.equal(exhausted.decision.retry, false);
     assert(runtimeEvents.some(info => info.kind === 'recovery_evidence' &&

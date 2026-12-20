@@ -650,6 +650,8 @@ class Controller:
             candidate = self.review_candidate()
         except (TimeoutError, subprocess.TimeoutExpired):
             return self.stop('BUDGET_LIMIT', 'elapsed while checking review candidate')
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            return self.stop('BLOCKED', str(exc)[:256])
         evidence = canonical_digest({
             'required': required,
             'logs': [digest(Path(log)) for log in self.s.get('verify_logs', [])],
@@ -795,6 +797,8 @@ class Controller:
             current_candidate = self.review_candidate()
         except (TimeoutError, subprocess.TimeoutExpired):
             return self.stop('BUDGET_LIMIT', 'elapsed while rechecking candidate')
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            return self.stop('BLOCKED', str(exc)[:256])
         if current_candidate != candidate:
             return self.stop('BLOCKED', 'candidate changed during review; verify again before proceeding')
         if not self.intact() or self.a.quiescent(self.s['sessions']) is not True:
