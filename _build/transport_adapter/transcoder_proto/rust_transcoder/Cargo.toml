@@ -1,0 +1,10 @@
+[package]
+name = "dsml-transcoder-proto"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Zero-dependency Rust prototype of incremental KMP/FSM DSML Argument Transcoder (P2.3A)"
+
+[profile.release]
+opt-level = 3
+lto = true
