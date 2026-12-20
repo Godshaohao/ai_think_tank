@@ -89,6 +89,22 @@ Chief 通过 OpenCode 2.5.0 的 `subagent` 工具委派。系统架构师、信�
 
 本地按项目约束重写方法。固定版本无法访问时，以变更规范和现有工程事实为准，并记录复核缺口。源码可访问、静态检查及真实行为观测分别记录。
 
+| 验收用例 | 固定上游方法 | 本地负责人和行为 | 验证 |
+|---|---|---|---|
+| S05 | [obra/superpowers brainstorming 522986da][p1-a]，[mattpocock/skills Design It Twice 6634aff3][p1-b]，固定原文可读 | 系统架构师与 Decision Expert，比较至少两条实质不同路线，省去固定并行数量和新审批链 | 同负载比较 ai_lib 查询保留、局部优化及迁移；真实行为待验证 |
+| S06 | [mattpocock/skills improve-codebase-architecture 6634aff3][p1-c]，[codebase-design 6634aff3][p1-d] | 系统架构师，按真实调用定位职责泄漏和窄接口测试，按需产出结论 | 用审议信号及 Builder 继续条件做接口测试；行为待复验 |
+| S07 | Agent-Skills-for-Context-Engineering 的 [multi-agent-patterns][p1-e]、[tool-design][p1-f]，固定 9f062cad 未复核 | Chief 与架构师，采用短委派、证据引用、分阶段回执和对账，沿原权限和委派入口 | 覆盖找不到规格、未知结果和真实完成；行为待验证 |
+| S08 | Agent-Skills-for-Context-Engineering 的 [memory-systems][p1-g] 固定 9f062cad 未复核，[obra/superpowers verification-before-completion 522986da][p1-h] 已读 | Chief、知识架构师和 Verifier，回读生效决定、历史及本候选证据。失败仅重试授权的保存 | 用历史 A、有效 B、候选未测和保存失败组合复验；行为待验证 |
+
+[p1-a]: https://github.com/obra/superpowers/blob/522986dabe61efd8bee711a6ffe30df679cf6195/skills/brainstorming/SKILL.md
+[p1-b]: https://github.com/mattpocock/skills/blob/6634aff3416b6cd9cc6ac825ab68349096ff35eb/skills/engineering/codebase-design/DESIGN-IT-TWICE.md
+[p1-c]: https://github.com/mattpocock/skills/blob/6634aff3416b6cd9cc6ac825ab68349096ff35eb/skills/engineering/improve-codebase-architecture/SKILL.md
+[p1-d]: https://github.com/mattpocock/skills/blob/6634aff3416b6cd9cc6ac825ab68349096ff35eb/skills/engineering/codebase-design/SKILL.md
+[p1-e]: https://github.com/muratcankoylan/Agent-Skills-for-Context-Engineering/blob/9f062cad10b9d2d46c0aa4206b025be6bb5a85b1/skills/multi-agent-patterns/SKILL.md
+[p1-f]: https://github.com/muratcankoylan/Agent-Skills-for-Context-Engineering/blob/9f062cad10b9d2d46c0aa4206b025be6bb5a85b1/skills/tool-design/SKILL.md
+[p1-g]: https://github.com/muratcankoylan/Agent-Skills-for-Context-Engineering/blob/9f062cad10b9d2d46c0aa4206b025be6bb5a85b1/skills/memory-systems/SKILL.md
+[p1-h]: https://github.com/obra/superpowers/blob/522986dabe61efd8bee711a6ffe30df679cf6195/skills/verification-before-completion/SKILL.md
+
 [s01]: https://github.com/mattpocock/skills/blob/6634aff3416b6cd9cc6ac825ab68349096ff35eb/skills/productivity/grilling/SKILL.md
 [s01-entry]: https://github.com/mattpocock/skills/blob/6634aff3416b6cd9cc6ac825ab68349096ff35eb/skills/productivity/grill-me/SKILL.md
 [s01-license]: https://github.com/mattpocock/skills/blob/6634aff3416b6cd9cc6ac825ab68349096ff35eb/LICENSE

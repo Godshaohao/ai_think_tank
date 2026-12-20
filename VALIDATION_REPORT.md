@@ -6,6 +6,7 @@
 - A 复现。把新增 G01/G02 断言应用于基线，得到回归后直接 Builder 派发，以及停滞终态缺审议原因。R 组有对照提示和证据判据，未复现任何真实会话沉默。
 - B/C 路由与方法。14 个 Agent、37 个 Skill，继续使用一个生产 Runtime 入口。P0 分离定案前独立意见、Chief 回应、受控纪要与生效决定。授权时记录读回，文件或批准条件不明保留草案。上游来源及指定提交可达性见 [Skill 矩阵](docs/SKILL_MATRIX.md)。
 - D Goal V2 已在程序路径接通回归/停滞、审议优先于任务所有权、可信回执重查和累计预算。33 项 Controller、19 项 Adapter、7 项记录测试覆盖当前控制流。默认 `observe`。指定桥的协议已接通；生产只读执行器和真实模型闭环未配置。
+- E P0 全量回归 `python3 -B tools/run_all_tests.py --with-graphviz` 34/34 通过。P1 分开交付 S05–S08 的架构选项、接口走查、短委派回执和决定/验收回读方法。
 - OpenCode 2.5.0 本机实测。隔离工作区借宿主 API 创建了两个子会话，`decision-expert` 与 `challenger` 均核实角色、父会话和空闲状态。Provider 调用量 0。读写隔离、真实参与率、Chief 回应率、断连续跑及最终 Builder 放行待实机验证。
 - 合成读回示例。Controller 报告必要 AC2 回归，独立审议完成并回传重大异议 O1，Chief 标记 ACCEPTED，随后才派 Builder。另一个用例中，首次回执丢失，授权记录先读回 INTERRUPTED；resume 查询同一审议后把同 ID 更新至 revision 2、COMPLETED，三个参与者引用可回读。生效决定由独立审批测试覆盖。示例均无真实模型发言。
 - 26 项逐项结果、复验方法与生产前提见 [验收矩阵](docs/ACCEPTANCE_PLAN.md#chief-审议试点)。配套 [回退步骤](docs/GOAL_LOOP_V2.md#五独立审议关口) 和 [授权记录配置](templates/REVIEW_RECORDS.md)。

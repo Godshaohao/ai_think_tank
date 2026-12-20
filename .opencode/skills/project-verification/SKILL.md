@@ -19,4 +19,6 @@ env PYTHONPATH=tools python3 -B -m goal_loop_v2 verify --workspace /absolute/pro
 
 V2 `verify` 支持单次独立验收。必需命令失败返回 `FAIL`，资源或输入变更等阻断返回 `BLOCKED`，自动项通过且必须人工复核时保留 `USER_REVIEW` 和 `PENDING`。根据实际范围补充 `NOT_TESTED` 或 `INCONCLUSIVE`，保留 V2 的原始结果。
 
+签发结论前回读验收记录，核对实际检查结果的候选版本、范围与独立来源。未验证的候选保留待验证状态，沿用历史证据引用作对照。
+
 详细发现步骤见 `references/verification-discovery.md`，计划用 `templates/VERIFICATION_PLAN.md`，合成案例见 `examples/standalone-verification.md`。
