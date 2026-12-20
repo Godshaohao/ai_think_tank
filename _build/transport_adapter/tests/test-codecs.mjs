@@ -311,8 +311,99 @@ async function runStreamWithChunkSizes(codec, wire, chunkSizes) {
     }
     const err = evs.find(e => e.type === 'error');
     assert.equal(err?.code, 'INCOMPLETE_TOOL_CALL');
-    assert.equal(err?.reason, 'unclosed_dsml_parameter:content');
+    assert.equal(err?.reason, 'INCOMPLETE_TOOL_ARGUMENT:unclosed_dsml_parameter:content');
     assert.equal(evs.filter(e => e.type === 'tool_closed').length, 0);
+  }
+
+  // =========================================================================
+  // P2.6 Differential Parity (Rust WASM vs JS, 1-char & full-chunk):
+  // 1. Prose quoting DSML markers (quotes, Chinese quotes, inline prose, blockquotes, closing tags, placeholders)
+  // 2. Deterministic Bare Invoke compatibility (allowed vs disabled vs unknown tool vs incomplete)
+  // 3. Orphan Parameter strict rejection with exact ORPHAN_PARAMETER:<name>
+  // =========================================================================
+  const runTx = (eng, wire, {step = wire.length, cleanStop = true, allowBareInvoke = true} = {}) => {
+    const tx = createDsmlTranscoder({engine: eng, toolMap, allowBareInvoke, mintId: i => `c_${i}`});
+    const evs = [];
+    let usedBare = false;
+    let deferredCloses = 0;
+    try {
+      for (let i = 0; i < wire.length; i += step) {
+        evs.push(...tx.feed(wire.slice(i, i + step)));
+      }
+      evs.push(...tx.finish({cleanStop}));
+      usedBare = tx.usedBareInvoke;
+      deferredCloses = tx.deferredClosesEmitted;
+    } finally {
+      tx.dispose();
+    }
+    return {
+      text: evs.filter(e => e.type === 'text').map(e => e.text).join(''),
+      closed: evs.filter(e => e.type === 'tool_closed').map(e => ({name: e.name, args: JSON.parse(e.argumentsJson)})),
+      err: evs.find(e => e.type === 'error') ?? null,
+      usedBare,
+      deferredCloses,
+    };
+  };
+
+  // P2.6-1: Prose referencing DSML markers (never false fail, never false execute)
+  const proseDsml = [
+    `日志分析：出现 "<${B}DSML${B} calls>" 与 '</${B}DSML${B} invoke>' 及「<${B}DSML${B} parameter name="x">」。`,
+    `正常协议使用 <${B}DSML${B} calls> 包裹调用，省略 </${B}DSML${B} calls> 或只有 <${B}DSML${B} parameter> 没有 <${B}DSML${B} invoke> 会报错。`,
+    `说明：格式 <${B}DSML${B} invoke name="read"> 用于读文件，占位 <${B}DSML${B} invoke name="...">。`,
+    `> <${B}DSML${B} invoke name="write"><${B}DSML${B} parameter name="path" string="true">never.txt</${B}DSML${B} parameter></${B}DSML${B} invoke>`,
+    '讨论结束。',
+  ].join('\n');
+  for (const step of [1, 7, proseDsml.length]) {
+    const rRust = runTx('rust', proseDsml, {step});
+    const rJs = runTx('js', proseDsml, {step});
+    assert.deepEqual(rRust, rJs, `Rust/JS mismatch on prose DSML step=${step}`);
+    assert.equal(rRust.err, null);
+    assert.equal(rRust.closed.length, 0);
+    assert.equal(rRust.text, proseDsml);
+  }
+
+  // P2.6-2: Bare invoke deterministic compatibility (allowed vs disabled vs aborted vs unknown tool)
+  const bareWire = `先读文件：\n<${B}DSML${B} invoke name="read">\n<${B}DSML${B} parameter name="path" string="true">probe.txt</${B}DSML${B} parameter>\n</${B}DSML${B} invoke>\n`;
+  for (const step of [1, 5, bareWire.length]) {
+    const rRust = runTx('rust', bareWire, {step, allowBareInvoke: true});
+    const rJs = runTx('js', bareWire, {step, allowBareInvoke: true});
+    assert.deepEqual(rRust, rJs, `Rust/JS mismatch on bare invoke step=${step}`);
+    assert.equal(rRust.err, null);
+    assert.equal(rRust.usedBare, true);
+    assert.equal(rRust.deferredCloses, 1);
+    assert.deepEqual(rRust.closed, [{name: 'read', args: {path: 'probe.txt'}}]);
+  }
+  // Disabled allowBareInvoke -> MISSING_CALLS_ENVELOPE (0 deferred closes)
+  for (const eng of ['rust', 'js']) {
+    const rOff = runTx(eng, bareWire, {step: 3, allowBareInvoke: false});
+    assert.equal(rOff.err?.code, 'TOOL_PROTOCOL_MISMATCH');
+    assert.equal(rOff.err?.reason, 'MISSING_CALLS_ENVELOPE');
+    assert.equal(rOff.deferredCloses, 0);
+  }
+  // Bare invoke with unknown tool -> UNKNOWN_TOOL:<name> (0 deferred closes)
+  const bareUnknown = `<${B}DSML${B} invoke name="ghost_tool"><${B}DSML${B} parameter name="x" string="true">1</${B}DSML${B} parameter></${B}DSML${B} invoke>`;
+  for (const eng of ['rust', 'js']) {
+    const rUnk = runTx(eng, bareUnknown, {step: 4, allowBareInvoke: true});
+    assert.equal(rUnk.err?.code, 'TOOL_SCHEMA_INVALID');
+    assert.equal(rUnk.err?.reason, 'UNKNOWN_TOOL:ghost_tool');
+    assert.equal(rUnk.deferredCloses, 0);
+  }
+  // Bare invoke interrupted (cleanStop=false) -> INCOMPLETE_TOOL_CALL, 0 deferred closes
+  for (const eng of ['rust', 'js']) {
+    const rCut = runTx(eng, bareWire, {step: 5, cleanStop: false, allowBareInvoke: true});
+    assert.equal(rCut.err?.code, 'INCOMPLETE_TOOL_CALL');
+    assert.equal(rCut.deferredCloses, 0);
+  }
+
+  // P2.6-3: Orphan parameter strictly rejected with ORPHAN_PARAMETER:<name>, 0 deferred closes
+  const orphanWire = `<${B}DSML${B} parameter name="path" string="true">probe.txt</${B}DSML${B} parameter>`;
+  for (const step of [1, orphanWire.length]) {
+    const rRust = runTx('rust', orphanWire, {step});
+    const rJs = runTx('js', orphanWire, {step});
+    assert.deepEqual(rRust, rJs, `Rust/JS mismatch on orphan param step=${step}`);
+    assert.equal(rRust.err?.code, 'TOOL_PROTOCOL_MISMATCH');
+    assert.equal(rRust.err?.reason, 'ORPHAN_PARAMETER:path');
+    assert.equal(rRust.deferredCloses, 0);
   }
 
   // Deferred Close multi-tool abort + malformed SSE JSON + finish_reason="length" + single-chunk non-string overflow

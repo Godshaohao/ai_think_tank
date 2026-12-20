@@ -19,15 +19,67 @@ import {createAsyncTelemetry} from './telemetry.mjs';
 
 const DEFAULT_STALE_REQUEST_MS = 10 * 60 * 1000; // 10 min orphan expiry for requests that fail before http.response
 const NON_RETRYABLE_ADAPTER_CODE_RE = /\b(?:TOOL_PROTOCOL_MISMATCH|TOOL_SCHEMA_INVALID|BUFFER_LIMIT_EXCEEDED|CORRELATION_UNAVAILABLE|CORRELATION_AMBIGUOUS|CORRELATION_CONFLICT|INVALID_TOOL_CHOICE|UNSUPPORTED_TOOL_SCHEMA|upstream_truncated_length|upstream_content_filter)\b/;
+const RECOVERABLE_INCOMPLETE_REASON_RE = /^INCOMPLETE_TOOL_ARGUMENT:(?:unclosed_dsml_|truncated_dsml_tag)/;
 const SUPPORTED_MODES = Object.freeze(['text-tool', 'native']);
 const SUPPORTED_STREAMING_MODES = Object.freeze(['incremental', 'buffered']);
 const SUPPORTED_ENGINES = Object.freeze(['rust', 'js']);
 const SUPPORTED_SSE_CONTRACTS = Object.freeze(['stop_and_done', 'done_only']);
+const DEFAULT_PROTOCOL_RECOVERY_MAX_ATTEMPTS = 2;
+const MAX_PROTOCOL_RECOVERY_ATTEMPTS = 5;
+const DEFAULT_PROTOCOL_RECOVERY_DELAY_MS = 100;
 const REWRITTEN_REQUESTS_SYM = Symbol.for('thinktank.transport.rewrittenRequests');
 const rewrittenRequests =
   globalThis[REWRITTEN_REQUESTS_SYM] instanceof WeakSet
     ? globalThis[REWRITTEN_REQUESTS_SYM]
     : (globalThis[REWRITTEN_REQUESTS_SYM] = new WeakSet());
+
+export function isRecoverableProtocolFailure(outcome, reason = '') {
+  const r = String(reason || '');
+  if (outcome === 'TOOL_PROTOCOL_MISMATCH' || outcome === 'TOOL_SCHEMA_INVALID') {
+    return true;
+  }
+  if (outcome === 'INCOMPLETE_TOOL_CALL' && RECOVERABLE_INCOMPLETE_REASON_RE.test(r)) {
+    return true;
+  }
+  return false;
+}
+
+export function buildProtocolCorrectionFeedback({
+  outcome,
+  reason,
+  toolNames = [],
+  attempt = 1,
+  maxAttempts = 2,
+  dialect = 'v41',
+}) {
+  const r = String(reason || outcome || 'protocol_error');
+  const b = '\uff5c';
+  const envTag = dialect === 'v32' ? 'function_calls' : dialect === 'v4' ? 'tool_calls' : ' calls';
+  const invTag = dialect === 'v41' ? ' invoke' : 'invoke';
+  const paramTag = dialect === 'v41' ? ' parameter' : 'parameter';
+  let hint = '';
+  if (r.startsWith('MISSING_CALLS_ENVELOPE')) {
+    hint = `Wrap every <${b}DSML${b}${invTag} ...> inside <${b}DSML${b}${envTag}>...</${b}DSML${b}${envTag}>.`;
+  } else if (r.startsWith('ORPHAN_PARAMETER')) {
+    hint = `Emit <${b}DSML${b}${envTag}> and <${b}DSML${b}${invTag} name="..."> around every <${b}DSML${b}${paramTag} ...>.`;
+  } else if (r.startsWith('UNKNOWN_TOOL:')) {
+    const allowed = Array.isArray(toolNames) && toolNames.length > 0 ? toolNames.join(', ') : '(check Available Tools JSON)';
+    hint = `Use ONLY a declared tool name from: ${allowed}.`;
+  } else if (r.startsWith('TOOL_SCHEMA_INVALID')) {
+    hint = 'Provide all required parameters with valid types matching Available Tools JSON.';
+  } else if (r.startsWith('INCOMPLETE_TOOL_ARGUMENT')) {
+    hint = `Close every </${b}DSML${b}${paramTag}>, </${b}DSML${b}${invTag}>, and </${b}DSML${b}${envTag}> tag cleanly before ending.`;
+  } else {
+    hint = `Use exact DSML syntax: <${b}DSML${b}${envTag}><${b}DSML${b}${invTag} name="..."><${b}DSML${b}${paramTag} name="..." string="true">...</${b}DSML${b}${paramTag}></${b}DSML${b}${invTag}></${b}DSML${b}${envTag}>.`;
+  }
+  return [
+    `[ThinkTank Protocol Correction ${attempt}/${maxAttempts}]`,
+    'The previous tool call was NOT executed.',
+    `Reason: ${outcome} (${r}).`,
+    hint,
+    'Regenerate the intended tool call using the required DSML protocol. Preserve the original task and arguments.',
+  ].join(' ');
+}
 
 function parseStrictBool(raw, fallback, name) {
   if (raw === undefined || raw === null || raw === '') return fallback;
@@ -100,6 +152,9 @@ function normalizeProfile(entry, defaults) {
     allowOmittedOuterClose: entry.allowOmittedOuterClose !== undefined
       ? Boolean(entry.allowOmittedOuterClose)
       : defaults.allowOmittedOuterClose,
+    allowBareInvoke: entry.allowBareInvoke !== undefined
+      ? Boolean(entry.allowBareInvoke)
+      : defaults.allowBareInvoke,
     requestKinds: new Set(
       Array.isArray(entry.requestKinds) && entry.requestKinds.length > 0
         ? entry.requestKinds
@@ -182,6 +237,45 @@ export function loadAdapterConfig(env = process.env, overrides = {}) {
       parseStrictBool(policyDefaults.allow_omitted_outer_close, true, 'policy.allow_omitted_outer_close'),
       'THINKTANK_TRANSPORT_ALLOW_OMITTED_OUTER_CLOSE',
     );
+  const allowBareInvoke = overrides.allowBareInvoke !== undefined
+    ? parseStrictBool(overrides.allowBareInvoke, true, 'overrides.allowBareInvoke')
+    : parseStrictBool(
+      env.THINKTANK_TRANSPORT_ALLOW_BARE_INVOKE,
+      parseStrictBool(policyDefaults.allow_bare_invoke, true, 'policy.allow_bare_invoke'),
+      'THINKTANK_TRANSPORT_ALLOW_BARE_INVOKE',
+    );
+
+  // Protocol Recovery independent switch (automatically OFF whenever Transport global switch is OFF).
+  const policyPr = (policyDefaults.protocol_recovery && typeof policyDefaults.protocol_recovery === 'object')
+    ? policyDefaults.protocol_recovery
+    : ((policyDefaults.protocolRecovery && typeof policyDefaults.protocolRecovery === 'object')
+      ? policyDefaults.protocolRecovery
+      : {});
+  const overridePr = overrides.protocolRecovery && typeof overrides.protocolRecovery === 'object'
+    ? overrides.protocolRecovery
+    : {};
+  const rawPrEnabled = overridePr.enabled !== undefined
+    ? parseStrictBool(overridePr.enabled, true, 'overrides.protocolRecovery.enabled')
+    : parseStrictBool(
+      env.THINKTANK_TRANSPORT_PROTOCOL_RECOVERY,
+      parseStrictBool(policyPr.enabled, true, 'policy.protocol_recovery.enabled'),
+      'THINKTANK_TRANSPORT_PROTOCOL_RECOVERY',
+    );
+  const rawPrMax = overridePr.maxAttempts !== undefined
+    ? Number(overridePr.maxAttempts)
+    : (env.THINKTANK_TRANSPORT_PROTOCOL_RECOVERY_MAX_ATTEMPTS !== undefined && env.THINKTANK_TRANSPORT_PROTOCOL_RECOVERY_MAX_ATTEMPTS !== ''
+      ? Number(env.THINKTANK_TRANSPORT_PROTOCOL_RECOVERY_MAX_ATTEMPTS)
+      : Number(policyPr.max_attempts ?? policyPr.maxAttempts ?? DEFAULT_PROTOCOL_RECOVERY_MAX_ATTEMPTS));
+  if (!Number.isSafeInteger(rawPrMax) || rawPrMax < 0 || rawPrMax > MAX_PROTOCOL_RECOVERY_ATTEMPTS) {
+    throw new Error(`Invalid protocolRecovery.maxAttempts: ${rawPrMax} (expected integer 0..${MAX_PROTOCOL_RECOVERY_ATTEMPTS})`);
+  }
+  const rawPrDelay = Number(overridePr.delayMs ?? policyPr.delay_ms ?? DEFAULT_PROTOCOL_RECOVERY_DELAY_MS);
+  const prDelayMs = Number.isFinite(rawPrDelay) && rawPrDelay >= 0 && rawPrDelay <= 10000 ? Math.round(rawPrDelay) : DEFAULT_PROTOCOL_RECOVERY_DELAY_MS;
+  const protocolRecovery = Object.freeze({
+    enabled: enabled ? Boolean(rawPrEnabled && rawPrMax > 0) : false,
+    maxAttempts: enabled ? rawPrMax : 0,
+    delayMs: prDelayMs,
+  });
   const rawMaxBuf = Number(overrides.maxBufferBytes ?? env.THINKTANK_TRANSPORT_MAX_BUFFER_BYTES ?? DEFAULT_MAX_BUFFER_BYTES);
   const maxBufferBytes = Number.isSafeInteger(rawMaxBuf) && rawMaxBuf >= 4096 ? rawMaxBuf : DEFAULT_MAX_BUFFER_BYTES;
   const rawStaleMs = Number(overrides.staleRequestTimeoutMs ?? env.THINKTANK_TRANSPORT_STALE_MS ?? DEFAULT_STALE_REQUEST_MS);
@@ -206,6 +300,7 @@ export function loadAdapterConfig(env = process.env, overrides = {}) {
     sseEndContract,
     explicitSseEndContract,
     allowOmittedOuterClose,
+    allowBareInvoke,
     requestKinds,
   };
   const profiles = [];
@@ -254,6 +349,8 @@ export function loadAdapterConfig(env = process.env, overrides = {}) {
     engine,
     streamingMode,
     sseEndContract,
+    allowBareInvoke,
+    protocolRecovery,
     profiles: Object.freeze(profiles),
     requestKinds,
     maxBufferBytes,
@@ -343,18 +440,26 @@ export async function setupTransportAdapter(ctx, opts = {}) {
     report: opts.report ?? (x => console.error('[thinktank-transport]', JSON.stringify(x))),
   });
   const log = telemetry.log;
+  const emitAudit = payload => {
+    log({step: payload.kind ?? 'audit', ...payload});
+    if (typeof opts.onAuditEvent === 'function') {
+      try { opts.onAuditEvent(payload); } catch {}
+    }
+  };
 
   if (!cfg.enabled) {
     log({
       step: 'transport-disabled',
       enabled: false,
       default_mode: cfg.defaultMode,
+      protocol_recovery_enabled: false,
       wasm_loaded: isWasmLoaded(),
       proxy_active: cfg.proxyActive,
     });
     const noop = async () => { await telemetry.flush(); };
     noop.diagnostics = () => ({
       enabled: false,
+      protocolRecoveryEnabled: false,
       activeCount: 0,
       registeredSlots: 0,
       hostReqIds: 0,
@@ -362,6 +467,8 @@ export async function setupTransportAdapter(ctx, opts = {}) {
       wasmLoaded: isWasmLoaded(),
       telemetry: telemetry.stats(),
     });
+    noop.onSessionReset = () => {};
+    noop.onSessionDeleted = () => {};
     return noop;
   }
   if (cfg.profiles.length === 0) {
@@ -377,6 +484,13 @@ export async function setupTransportAdapter(ctx, opts = {}) {
   const consumedResponses = new WeakSet();
   const toolStartTimes = new Map();
   const registrations = [];
+  // Per-session protocol recovery state (strictly isolated by sessionID; separate from network retries!)
+  const pendingFailureBySession = new Map();
+  const protocolAttemptsBySession = new Map();
+  const activeCorrectionTicketBySession = new Map();
+  let totalProtocolCorrections = 0;
+  let totalProtocolExhausted = 0;
+  let totalProtocolBlockedUnknown = 0;
 
   const addSignalEntry = (sig, reqCtx) => {
     if (!sig || typeof sig !== 'object') return;
@@ -631,6 +745,7 @@ export async function setupTransportAdapter(ctx, opts = {}) {
       dsmlDialect: profile.dsmlDialect,
       engine: profile.engine,
       allowOmittedOuterClose: profile.allowOmittedOuterClose,
+      allowBareInvoke: profile.allowBareInvoke,
       preserveReasoningContent: cfg.preserveReasoningContent,
       now,
     });
@@ -647,6 +762,26 @@ export async function setupTransportAdapter(ctx, opts = {}) {
         sessionID: e.sessionID ?? null,
       });
       throw new Error(`${rw.errorCode}: ${rw.errorReason}`);
+    }
+
+    // Consume single-use protocol correction ticket if scheduled for this session
+    let correctionTicket = null;
+    if (e.sessionID && activeCorrectionTicketBySession.has(e.sessionID)) {
+      correctionTicket = activeCorrectionTicketBySession.get(e.sessionID);
+      activeCorrectionTicketBySession.delete(e.sessionID);
+      rw.rewrittenBody.messages = [
+        ...(Array.isArray(rw.rewrittenBody.messages) ? rw.rewrittenBody.messages : []),
+        {role: 'user', content: correctionTicket.feedbackText},
+      ];
+      emitAudit({
+        kind: 'protocol_recovery',
+        action: 'INJECTED',
+        session: e.sessionID,
+        attempt: correctionTicket.attempt,
+        maxAttempts: correctionTicket.maxAttempts,
+        outcome: correctionTicket.outcome,
+        reason: correctionTicket.reason,
+      });
     }
 
     const headers = new Headers(r.headers);
@@ -679,6 +814,10 @@ export async function setupTransportAdapter(ctx, opts = {}) {
         streamingMode: profile.streamingMode,
         sseEndContract: profile.sseEndContract,
         allowOmittedOuterClose: profile.allowOmittedOuterClose,
+        allowBareInvoke: profile.allowBareInvoke,
+        isProtocolCorrection: Boolean(correctionTicket),
+        protocolCorrectionAttempt: correctionTicket?.attempt ?? 0,
+        toolsExecuted: 0,
         token: rw.token,
         toolMap: rw.toolMap,
         toolChoice: rw.toolChoice,
@@ -815,6 +954,18 @@ export async function setupTransportAdapter(ctx, opts = {}) {
         now,
         getActiveCount: () => activeContexts.size,
         onLifecycleEnd: terminalState => reqCtx.cleanup(terminalState),
+        onProtocolFailure: info => {
+          if (info?.sessionID) {
+            pendingFailureBySession.set(info.sessionID, {...info, recordedAtMs: now()});
+          }
+        },
+        onProtocolSuccess: info => {
+          if (info?.sessionID) {
+            pendingFailureBySession.delete(info.sessionID);
+            activeCorrectionTicketBySession.delete(info.sessionID);
+            protocolAttemptsBySession.set(info.sessionID, 0);
+          }
+        },
         onSummary: summary => log({step: 'response-stream-summary', ...summary}),
       });
       const transformedBody = r.body.pipeThrough(transform);
@@ -869,17 +1020,104 @@ export async function setupTransportAdapter(ctx, opts = {}) {
     reqCtx.cleanup('COMPLETED');
   });
 
-  // Targeted non-network error guard on session.retry: prevents OpenCode from network-retrying
-  // our own synthesized non-network protocol/schema/correlation/buffer errors while NEVER touching
-  // INCOMPLETE_TOOL_CALL or real upstream network errors (502/503/504/ECONNRESET).
+  // Single authority for protocol error retry / semantic correction on session.retry:
+  // - Strictly separates PROTOCOL_CORRECTION from network retries (never falls through to network backoff).
+  // - Verifies zeroExecutionConfirmed (deferredClosesEmitted === 0 && toolsExecuted === 0) before
+  //   authorizing a bounded corrective generation (<= protocolRecovery.maxAttempts).
+  // - Non-recoverable adapter errors (CORRELATION_*, BUFFER_LIMIT_EXCEEDED, upstream_content_filter,
+  //   upstream_truncated_length) and exhausted/disabled/unknown-execution cases force retry: false.
   await hook(ctx.session, 'retry', e => {
     const err = e?.error;
     const text = `${err?.code ?? ''} ${err?.type ?? ''} ${err?.message ?? ''} ${err?.data?.code ?? ''} ${err?.data?.message ?? ''}`;
-    if (NON_RETRYABLE_ADAPTER_CODE_RE.test(text) && e?.decision?.retry === true) {
+    const sid = typeof e?.sessionID === 'string' && e.sessionID ? e.sessionID : null;
+    const pending = sid ? pendingFailureBySession.get(sid) : null;
+    const isAdapterCode = NON_RETRYABLE_ADAPTER_CODE_RE.test(text);
+    const matchesPendingIncomplete = Boolean(
+      pending && isRecoverableProtocolFailure(pending.outcome, pending.reason) && text.includes(pending.outcome),
+    );
+
+    if (pending && (isAdapterCode || matchesPendingIncomplete)) {
+      pendingFailureBySession.delete(sid);
+      if (isRecoverableProtocolFailure(pending.outcome, pending.reason)) {
+        if (!cfg.protocolRecovery.enabled || cfg.protocolRecovery.maxAttempts <= 0) {
+          e.decision = {retry: false};
+          emitAudit({
+            kind: 'protocol_recovery',
+            action: 'DISABLED',
+            session: sid,
+            outcome: pending.outcome,
+            reason: pending.reason,
+          });
+          return;
+        }
+        if (!pending.zeroExecutionConfirmed) {
+          totalProtocolBlockedUnknown++;
+          e.decision = {retry: false};
+          emitAudit({
+            kind: 'protocol_recovery',
+            action: 'BLOCKED_EXECUTION_UNKNOWN',
+            session: sid,
+            outcome: pending.outcome,
+            reason: pending.reason,
+            deferredClosesEmitted: pending.deferredClosesEmitted,
+            toolsExecuted: pending.toolsExecuted,
+          });
+          return;
+        }
+        const used = protocolAttemptsBySession.get(sid) ?? 0;
+        if (used >= cfg.protocolRecovery.maxAttempts) {
+          totalProtocolExhausted++;
+          e.decision = {retry: false};
+          emitAudit({
+            kind: 'protocol_recovery',
+            action: 'EXHAUSTED',
+            session: sid,
+            attempts: used,
+            maxAttempts: cfg.protocolRecovery.maxAttempts,
+            outcome: pending.outcome,
+            reason: pending.reason,
+          });
+          return;
+        }
+        const nextAttempt = used + 1;
+        protocolAttemptsBySession.set(sid, nextAttempt);
+        totalProtocolCorrections++;
+        const feedbackText = buildProtocolCorrectionFeedback({
+          outcome: pending.outcome,
+          reason: pending.reason,
+          toolNames: pending.toolNames,
+          attempt: nextAttempt,
+          maxAttempts: cfg.protocolRecovery.maxAttempts,
+          dialect: pending.dialect,
+        });
+        activeCorrectionTicketBySession.set(sid, {
+          attempt: nextAttempt,
+          maxAttempts: cfg.protocolRecovery.maxAttempts,
+          outcome: pending.outcome,
+          reason: pending.reason,
+          feedbackText,
+        });
+        e.decision = {retry: true, delay: cfg.protocolRecovery.delayMs};
+        emitAudit({
+          kind: 'protocol_recovery',
+          action: 'CORRECT',
+          session: sid,
+          attempt: nextAttempt,
+          maxAttempts: cfg.protocolRecovery.maxAttempts,
+          delayMs: cfg.protocolRecovery.delayMs,
+          outcome: pending.outcome,
+          reason: pending.reason,
+          zeroExecutionConfirmed: true,
+        });
+        return;
+      }
+    }
+
+    if (isAdapterCode && e?.decision?.retry === true) {
       e.decision = {retry: false};
       log({
         step: 'retry-blocked-non-network',
-        sessionID: e.sessionID ?? null,
+        sessionID: sid,
         attempt: e.attempt ?? null,
         error_snippet: text.trim().slice(0, 140),
       });
@@ -890,6 +1128,13 @@ export async function setupTransportAdapter(ctx, opts = {}) {
     await hook(ctx.tool, 'execute.before', e => {
       const key = e.callID ?? e.callId ?? e.toolCallID ?? `${e.sessionID ?? ''}:${e.tool ?? ''}`;
       toolStartTimes.set(key, now());
+      if (e.sessionID) {
+        for (const reqCtx of activeContexts) {
+          if (reqCtx.sessionID === e.sessionID) {
+            reqCtx.toolsExecuted = (reqCtx.toolsExecuted ?? 0) + 1;
+          }
+        }
+      }
     });
     await hook(ctx.tool, 'execute.after', e => {
       const key = e.callID ?? e.callId ?? e.toolCallID ?? `${e.sessionID ?? ''}:${e.tool ?? ''}`;
@@ -912,6 +1157,8 @@ export async function setupTransportAdapter(ctx, opts = {}) {
     engine: cfg.engine,
     streaming_mode: cfg.streamingMode,
     sse_end_contract: cfg.sseEndContract,
+    allow_bare_invoke: cfg.allowBareInvoke,
+    protocol_recovery: cfg.protocolRecovery,
     wasm_loaded: isWasmLoaded(),
     proxy_active: cfg.proxyActive,
     profiles: cfg.profiles.map(p => ({
@@ -922,6 +1169,7 @@ export async function setupTransportAdapter(ctx, opts = {}) {
       dialect: p.dsmlDialect,
       streamingMode: p.streamingMode,
       engine: p.engine,
+      allowBareInvoke: p.allowBareInvoke,
     })),
     maxBufferBytes: cfg.maxBufferBytes,
     staleRequestTimeoutMs: cfg.staleRequestTimeoutMs,
@@ -930,6 +1178,11 @@ export async function setupTransportAdapter(ctx, opts = {}) {
 
   const getRuntimeDiagnostics = () => ({
     enabled: true,
+    protocolRecoveryEnabled: cfg.protocolRecovery.enabled,
+    protocolRecoveryMaxAttempts: cfg.protocolRecovery.maxAttempts,
+    protocolCorrections: totalProtocolCorrections,
+    protocolExhausted: totalProtocolExhausted,
+    protocolBlockedUnknown: totalProtocolBlockedUnknown,
     activeCount: activeContexts.size,
     registeredSlots: registeredBySessionKind.size,
     hostReqIds: byHostReqId.size,
@@ -937,6 +1190,20 @@ export async function setupTransportAdapter(ctx, opts = {}) {
     wasmLoaded: isWasmLoaded(),
     telemetry: telemetry.stats(),
   });
+
+  const onSessionReset = sessionID => {
+    if (!sessionID) return;
+    pendingFailureBySession.delete(sessionID);
+    activeCorrectionTicketBySession.delete(sessionID);
+    protocolAttemptsBySession.set(sessionID, 0);
+  };
+
+  const onSessionDeleted = sessionID => {
+    if (!sessionID) return;
+    pendingFailureBySession.delete(sessionID);
+    activeCorrectionTicketBySession.delete(sessionID);
+    protocolAttemptsBySession.delete(sessionID);
+  };
 
   const cleanup = async () => {
     for (const reg of registrations.reverse()) {
@@ -948,8 +1215,13 @@ export async function setupTransportAdapter(ctx, opts = {}) {
     byHostReqId.clear();
     registeredBySessionKind.clear();
     toolStartTimes.clear();
+    pendingFailureBySession.clear();
+    activeCorrectionTicketBySession.clear();
+    protocolAttemptsBySession.clear();
     await telemetry.flush();
   };
   cleanup.diagnostics = getRuntimeDiagnostics;
+  cleanup.onSessionReset = onSessionReset;
+  cleanup.onSessionDeleted = onSessionDeleted;
   return cleanup;
 }

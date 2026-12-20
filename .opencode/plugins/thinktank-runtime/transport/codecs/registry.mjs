@@ -13,6 +13,7 @@ export function createProtocolCodec(
     model = '',
     engine = 'rust',
     allowOmittedOuterClose = true,
+    allowBareInvoke = true,
   } = {},
 ) {
   const mode = String(codecName || 'dsml').trim().toLowerCase();
@@ -24,6 +25,7 @@ export function createProtocolCodec(
       model,
       engine,
       allowOmittedOuterClose,
+      allowBareInvoke,
     });
   }
   if (mode === 'sentinel') {

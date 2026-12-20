@@ -40,6 +40,7 @@ export function rewriteChatRequestBody(
     dsmlDialect = 'auto',
     engine = 'rust',
     allowOmittedOuterClose = true,
+    allowBareInvoke = true,
     preserveReasoningContent = true,
     now = Date.now,
   } = {},
@@ -77,6 +78,7 @@ export function rewriteChatRequestBody(
     model: typeof body.model === 'string' ? body.model : '',
     engine,
     allowOmittedOuterClose,
+    allowBareInvoke,
   });
   const protocolPrompt = codec.buildSystemPrompt(toolMap, {toolChoice, parallelToolCalls});
   const rewritten = {...body};

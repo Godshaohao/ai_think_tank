@@ -97,6 +97,10 @@ export function classifyError(error) {
   if (/\b(?:POLICY_REJECTION|UNBOUND|SPLIT_REQUIRED|REVIEW_REQUIRED|REPLAN_REQUIRED|PROTECTED_STATE_WRITE|STATE_UNAVAILABLE|TASK_OWNER_[A-Z_]+|DISPATCH_(?:IDENTITY|OWNERSHIP)_[A-Z_]+|DUPLICATE_DISPATCH_BLOCKED)\b/i.test(combined)) {
     return {retryable: false, category: 'NON_RETRYABLE_POLICY', status};
   }
+  // 1b. Transport / DSML protocol errors NEVER enter network retry (routed exclusively to Transport protocol recovery)
+  if (/\b(?:TOOL_PROTOCOL_MISMATCH|TOOL_SCHEMA_INVALID|BUFFER_LIMIT_EXCEEDED|CORRELATION_UNAVAILABLE|CORRELATION_AMBIGUOUS|CORRELATION_CONFLICT|INVALID_TOOL_CHOICE|UNSUPPORTED_TOOL_SCHEMA)\b|INCOMPLETE_TOOL_ARGUMENT:(?:unclosed_dsml_|truncated_dsml_tag)/i.test(combined)) {
+    return {retryable: false, category: 'PROTOCOL_ERROR', status};
+  }
   // 2. Auth / permission errors NEVER enter network retry (explicit 401/403 or non-transient auth error text)
   const isTransientHttp = status !== null && (status === 429 || TRANSIENT_HTTP_STATUSES.has(status));
   if (
@@ -196,15 +200,16 @@ export function decide(
   }
 
   if (!cls.retryable) {
+    const isProto = cls.category === 'PROTOCOL_ERROR';
     return {
-      action: 'STOP',
-      reason: 'non_retryable_error',
+      action: isProto ? 'PROTOCOL_ERROR' : 'STOP',
+      reason: isProto ? 'protocol_error_not_network_retry' : 'non_retryable_error',
       category: cls.category,
       retryIndex,
       maxRetries: policy.max_retries,
       actualAttempts: observedAttempts,
       retryExhausted: false,
-      nextLayer: null,
+      nextLayer: isProto ? 'PROTOCOL_RECOVERY' : null,
       decision: {retry: false},
     };
   }

@@ -152,6 +152,8 @@ export function createResponseTransform(
   {
     onSummary = null,
     onLifecycleEnd = null,
+    onProtocolFailure = null,
+    onProtocolSuccess = null,
     getActiveCount = null,
     emitChunkSize = 16384,
     maxBufferBytes = DEFAULT_MAX_BUFFER_BYTES,
@@ -206,9 +208,11 @@ export function createResponseTransform(
         parallelToolCalls: reqCtx.parallelToolCalls !== false,
         maxNonStringBytes: maxBufferBytes,
         allowOmittedOuterClose: reqCtx.allowOmittedOuterClose !== false,
+        allowBareInvoke: reqCtx.allowBareInvoke !== false,
         deferredClose: true,
       })
     : null;
+  let bufferedCallsEmitted = 0;
 
   // P0 Fix 2.2: Register idempotent transcoder.dispose() into RequestContext cleanup so
   // upstream errors, downstream cancel, AbortSignal, stale orphan timeout, and plugin unload
@@ -224,8 +228,21 @@ export function createResponseTransform(
     finalized = true;
     const parserPeak = transcoder ? transcoder.peakBufferedBytes : peakBufferedBytes;
     const argJsonBytes = transcoder ? transcoder.emittedArgJsonBytes : emittedArgJsonBytes;
+    const usedBareInvoke = transcoder ? transcoder.usedBareInvoke : false;
+    const deferredCloses = transcoder ? transcoder.deferredClosesEmitted : bufferedCallsEmitted;
     if (transcoder) transcoder.dispose();
     const cleanupOk = typeof onLifecycleEnd === 'function' ? Boolean(onLifecycleEnd(terminalState)) : true;
+    if (terminalState === 'COMPLETED' && typeof onProtocolSuccess === 'function') {
+      try {
+        onProtocolSuccess({
+          requestId: reqCtx.requestId,
+          sessionID: reqCtx.sessionID,
+          kind: reqCtx.kind,
+          outcome: summaryExtra?.outcome ?? null,
+          usedBareInvoke,
+        });
+      } catch {}
+    }
     if (typeof onSummary !== 'function') return;
     const rssMb = Math.round((process.memoryUsage().rss / (1024 * 1024)) * 10) / 10;
     onSummary({
@@ -238,6 +255,10 @@ export function createResponseTransform(
       engine: transcoder ? transcoder.engine : (reqCtx.engine ?? 'js'),
       streaming_mode: streamingMode,
       sse_end_contract: sseEndContract,
+      compat_bare_invoke: usedBareInvoke,
+      deferred_closes_emitted: deferredCloses,
+      is_protocol_correction: Boolean(reqCtx.isProtocolCorrection),
+      protocol_correction_attempt: reqCtx.protocolCorrectionAttempt ?? 0,
       model,
       correlation: reqCtx.correlation ?? 'unknown',
       lifecycle_state: terminalState,
@@ -302,6 +323,9 @@ export function createResponseTransform(
 
   const emitErrorAndAbort = (controller, {outcome, reason, upstreamOk, terminalState = 'FAILED'}) => {
     streamAbortedEarly = true;
+    const deferredCloses = transcoder ? transcoder.deferredClosesEmitted : bufferedCallsEmitted;
+    const toolsExecuted = reqCtx.toolsExecuted ?? 0;
+    const zeroExecutionConfirmed = deferredCloses === 0 && toolsExecuted === 0;
     const errType = ERROR_TYPE_BY_OUTCOME[outcome] ?? 'provider.transport';
     const errPayload = {
       error: {
@@ -310,11 +334,29 @@ export function createResponseTransform(
         code: outcome,
       },
     };
+    if (typeof onProtocolFailure === 'function') {
+      try {
+        onProtocolFailure({
+          requestId: reqCtx.requestId,
+          sessionID: reqCtx.sessionID,
+          kind: reqCtx.kind,
+          dialect: reqCtx.dialect ?? 'v41',
+          outcome,
+          reason,
+          toolNames: reqCtx.toolMap ? [...reqCtx.toolMap.keys()] : [],
+          deferredClosesEmitted: deferredCloses,
+          toolsExecuted,
+          zeroExecutionConfirmed,
+        });
+      } catch {}
+    }
     controller.enqueue(encoder.encode(`data: ${JSON.stringify(errPayload)}\n\n`));
     finishLifecycle(terminalState, {
       outcome,
       error_type: errType,
       error_reason: reason,
+      zero_execution_confirmed: zeroExecutionConfirmed,
+      tools_executed: toolsExecuted,
       upstream_stream_ok: upstreamOk,
       local_synthesis_ok: false,
       incomplete_abort: outcome === 'INCOMPLETE_TOOL_CALL' || outcome === 'UPSTREAM_TRANSPORT_ERROR',
@@ -670,6 +712,7 @@ export function createResponseTransform(
         const validatedCalls = parsed.calls ?? [];
         for (let i = 0; i < validatedCalls.length; i++) {
           emitChunkedToolCall(d => emitDelta(controller, d), i, validatedCalls[i], emitChunkSize);
+          bufferedCallsEmitted++;
         }
 
         const finalFinish = validatedCalls.length > 0 ? 'tool_calls' : (ending.finishReason || 'stop');

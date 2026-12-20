@@ -73,7 +73,7 @@ function formatTaskError(t,r){
  return `ThinkTank POLICY_REJECTION ${payload}`;
 }
 const PERSISTED_KINDS=new Set([
- 'loaded','retry','failure','session_recovery_triggered','recovery_evidence',
+ 'loaded','retry','failure','session_recovery_triggered','recovery_evidence','protocol_recovery',
  'dispatch_intent','dispatch_state','dispatch_reconcile','host_event',
  'task_session_registered','task_generation','task_guard_error','task_guard_protection','task_ownership',
  'context','quota_exceeded','output_preservation_failed','event_stream_failed',
@@ -428,7 +428,13 @@ export async function setupRuntime(ctx,{
    retryExhausted:Boolean(r.retryExhausted),
    nextLayer:r.nextLayer??null,
   });
-  if(mode==='enforce'&&r.decision)e.decision=r.decision;
+  if(mode==='enforce'&&r.decision){
+   // Protocol errors are routed exclusively to Transport Adapter's retry hook when transport is enabled,
+   // so network retry and semantic protocol correction stay cleanly separated with zero multiplication.
+   if(!(transportEnabled&&r.category==='PROTOCOL_ERROR')){
+    e.decision=r.decision;
+   }
+  }
   if(r.retryExhausted){
    emit({kind:'session_recovery_triggered',session:sid??'unknown',category:r.category,
     actualAttempts:r.actualAttempts??observed,mode});
@@ -502,6 +508,7 @@ export async function setupRuntime(ctx,{
      failures.set(session,0);
      requestAttempts.set(session,0);
      requestStartedAt.delete(session);
+     transportCleanup?.onSessionReset?.(session);
     }
     if(e.type==='session.step.failed'){
      // Always reset per-step attempt counter so a failed step never poisons the next turn into 0-retry exhaustion.
@@ -518,6 +525,7 @@ export async function setupRuntime(ctx,{
      failures.delete(session);requestAttempts.delete(session);requestStartedAt.delete(session);
      sessionModels.delete(session);terminalEvents.delete(session);
      completedSessions.delete(session);failedSessions.delete(session);
+     transportCleanup?.onSessionDeleted?.(session);
      syncDispatchLifecycle(session,'DISPATCH_FAILED',e.type);
     }
    }
@@ -530,6 +538,7 @@ export async function setupRuntime(ctx,{
    policyDefaults:config.transport_adapter,
    proxyActive:isProxyActive,
    report,
+   onAuditEvent:emit,
    now,
    ...transportOverrides,
   });
@@ -543,6 +552,7 @@ export async function setupRuntime(ctx,{
   transportEngine:transportEnabled?transportCfg.engine:'disabled',
   transportStreamingMode:transportEnabled?transportCfg.streamingMode:'native',
   transportSseEndContract:transportEnabled?transportCfg.sseEndContract:null,
+  transportProtocolRecovery:transportCfg.protocolRecovery,
   transportProfiles:transportEnabled?transportCfg.profiles.map(p=>({provider:p.provider,model:p.model,mode:p.mode,codec:p.codec,engine:p.engine,streamingMode:p.streamingMode})):[],
   transportWasmLoaded:isWasmLoaded(),
   transportWasmHandles:getActiveWasmHandles()});

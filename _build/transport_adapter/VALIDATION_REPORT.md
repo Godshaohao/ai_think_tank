@@ -1,10 +1,23 @@
-# Transport Adapter P2.5（可靠性收敛、三级开关与生产灰度集成）验收报告
+# Transport Adapter P2.6（协议兼容、零执行协议纠正闭环与局部故障隔离）验收报告
 
-> **审查基线**：`c8e3297`（P2.4）
+> **审查基线**：`a5fd94614452d2ed3f4f178bf134e6120c21a47d`（P2.5）
 > **严格 5 态分类**：`OFFLINE_PASS` / `MOCK_HOST_PASS` / `REAL_MODEL_HOST_PASS` / `FAIL` / `NOT_TESTED`。
-> 生产已按**默认关闭（`THINKTANK_TRANSPORT_ENABLED=0`）**合入 `.opencode/plugins/thinktank-runtime/transport/`（单一生产插件入口，13 Agent / 37 Skill）；保留 `tools/tool_stream_proxy/` 应急备用；禁止将 Mock 测试与旧版 P2.4 实测直接等同于 P2.5 生产全量验收。
+> 生产已按**默认关闭（`THINKTANK_TRANSPORT_ENABLED=0`）**集成于 `.opencode/plugins/thinktank-runtime/transport/`（13 Agent / 37 Skill / 1 插件入口）；保留 `tools/tool_stream_proxy/` 应急备用；禁止将 2.6.4 Mock 测试直接宣称为内网 2.5.0 实机通过。
 
-## 1. P2.5 P0 缺陷先复现后修复证据
+## 1. P2.6 验收矩阵（严格 5 态）
+
+| 场景 | 验收项 | 状态 | 证据与适用范围 |
+|---|---|---|---|
+| **S1 正文引用 DSML** | Markdown 围栏、行内反引号、引用行 `> ...`、中英文引号包裹、无属性/占位标签与行内闭合标签提及均正常输出 `TEXT_RESPONSE_OK`、零执行 | `OFFLINE_PASS` + `MOCK_HOST_PASS` | `cargo test`、`test-codecs.mjs`（Rust/JS 1B/7B/全块全一致）、`test_opencode_production_transport.py::test_4` |
+| **S2 裸 `<invoke>` 兼容** | 动作边界明确+工具声明+参数完整+干净 `stop+[DONE]` 下兼容放行；`ALLOW_BARE_INVOKE=0` 报 `MISSING_CALLS_ENVELOPE` 并可纠正；断流/未声明工具零执行 | `OFFLINE_PASS` + `MOCK_HOST_PASS` | `cargo test`、`test-codecs.mjs`、`test_opencode_production_transport.py::test_4` |
+| **S3 不完整/孤立参数** | 孤立 `<parameter>` 报 `ORPHAN_PARAMETER:<name>`，未闭合 `</parameter>` 报 `INCOMPLETE_TOOL_ARGUMENT:unclosed_dsml_parameter:<name>`，释放 0 个 `}` | `OFFLINE_PASS` + `MOCK_HOST_PASS` | `cargo test`、`test-codecs.mjs`、`test_opencode_production_transport.py::test_4` |
+| **S4–S6 零执行协议纠正与预算** | 首次协议错误核实 `zeroExecutionConfirmed: true` 后注入单次纠正反馈由原 Session 续跑写盘 1 次；连续错误达 `maxAttempts=2` 报 `EXHAUSTED`；执行状态未知报 `BLOCKED_EXECUTION_UNKNOWN`；多工具部分失败零重复副作用；与网络 Retry 计数分离并持久化至 `events.jsonl` | `OFFLINE_PASS` + `MOCK_HOST_PASS` | `tests/test-transport-integration.mjs`、`tests/test_opencode_production_transport.py::test_4`（OpenCode 2.6.4） |
+| **S7–S10 局部隔离、防接管、回执与 Compaction** | 并行 Builder A 协议耗尽不影响 Builder B；Chief 派发防自动接管；模型仅文字声称完成但无产物时 `goal_loop_v2 verify` 判 `FAIL`；`session.step.ended`（含 Compaction 后）重置纠正计数 | `OFFLINE_PASS` + `MOCK_HOST_PASS` | `tests/test-runtime-ownership-v2.mjs`、`tests/test-transport-integration.mjs`、`tests/test_opencode_production_transport.py::test_4` |
+| **S11–S12 独立开关与 Goal V2** | `ENABLED=0` 同时关闭 Transport 与协议纠正（零 WASM/零 Hook）；`ENABLED=1` + `PROTOCOL_RECOVERY=0` 保持 Rust 流式并独立关闭纠正；单插件 + `goal_loop_v2 verify` 闭环通过 | `OFFLINE_PASS` + `MOCK_HOST_PASS` | `tests/test-transport-integration.mjs`、`tests/test_opencode_production_transport.py::test_1..4`、`test_opencode_264_host.py` **9/9** |
+| **内网 2.5.0 实机已覆（P2.4）** | 353.7s 长参数生成、20/20 连续工具调用、3/3 15KB Write、50KB 分块 Write、双 Session、Subagent、Compaction、非目标模型透传 | `REAL_MODEL_HOST_PASS` | 用户于内网 OpenCode 2.5.0 + `dsv4.1-flash-1017-nx14` 实测记录（P2.4 隔离版） |
+| **内网 2.5.0 P2.6 待实机验证** | 验证内网 **OpenCode 2.5.0** `session.retry` Hook 对 SSE `TOOL_PROTOCOL_MISMATCH` 的放行与原 Session 纠正能力（若 2.5.0 限制则切回 Session Recovery / Goal V2 续跑）；真模型正文 DSML 引用与裸 invoke 实测；Runtime Guard 共存与 Chief → Builder → Verifier → Goal V2 真实业务闭环 | `NOT_TESTED` | 待迁入内网 OpenCode 2.5.0 执行实机验证 |
+
+## 2. 历史 P2.5 缺陷收敛记录（归档参照）
 
 | 缺陷编号 | 修复前复现（基线 `c8e3297`） | 修复实现（P2.5） | 修复后验证 |
 |---|---|---|---|

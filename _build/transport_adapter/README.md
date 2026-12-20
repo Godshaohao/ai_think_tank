@@ -1,14 +1,21 @@
-# ThinkTank In-Process HTTP Transport Adapter（P2.5 可靠性收敛 + 生产灰度集成版）
+# ThinkTank In-Process HTTP Transport Adapter（P2.6 协议兼容 + 零执行协议纠正闭环）
 
-本目录 `_build/transport_adapter/` 为研发、基准测试与 Rust WASM 构建源目录；经过 P2.5 收敛后的运行时模块已同步集成至单一生产插件入口 `.opencode/plugins/thinktank-runtime/transport/`（**生产默认关闭 `THINKTANK_TRANSPORT_ENABLED=0`**，不新增独立插件，不删 `tools/tool_stream_proxy/`，维持 13 Agent / 37 Skill）。
+本目录 `_build/transport_adapter/` 为研发、基准测试与 Rust WASM 构建源目录；经过 P2.6 收敛后的运行时模块已同步集成至单一生产插件入口 `.opencode/plugins/thinktank-runtime/transport/`（**生产默认关闭 `THINKTANK_TRANSPORT_ENABLED=0`**，不新增独立插件，不删 `tools/tool_stream_proxy/`，维持 13 Agent / 37 Skill）。
 
-**设计原则**：协议严格、格式兼容、请求隔离、任务调度自由。本层只负责 HTTP/SSE 协议转换、请求级隔离与流完整性，绝不接管 Agent 调度、任务归属、Goal 状态或独立网络重试。
+**设计原则**：协议严格、格式兼容、请求隔离、任务调度自由。本层只负责 HTTP/SSE 协议转换、请求级隔离、流完整性与零执行协议纠正反馈，绝不自行执行工具或接管 Agent 调度。
 
-## 核心架构（P2.5 收敛要点）
+## 核心架构（P2.6 新增与收敛要点）
 
-- **Rust 核心引擎（零依赖 WASM）**：[`rust_transcoder/`](rust_transcoder/)（`edition = "2024"`、`std` 零外部 crate）编译为 67 KB [`codecs/dsml_transcoder.wasm`](codecs/dsml_transcoder.wasm)（`wasm32-unknown-unknown`），零 glibc/N-API 依赖，在 OpenCode（Bun）与 Node.js 中同步直调，零子进程 IPC 开销。同时保留 100% 语义等价的纯 JS 引擎（`THINKTANK_TRANSPORT_ENGINE=js`，完全不加载 WASM）用于差异测试与应急回退。
-- **严格上游结束契约（P2.5 P0-1）**：默认 `sse_end_contract: "stop_and_done"`（支持配置 `done_only`），严格要求干净 `finish_reason: "stop"` + 上游 `[DONE]` 才释放延迟闭合符 `}`；`stop` 无 `[DONE]`、`[DONE]` 缺失 `finish_reason`、未知结束原因、`length`、`content_filter` 与用户取消均释放 0 个 `}`。同时保留 V4.1 空格兼容与干净 `stop + [DONE]` 下所有内部 `</parameter>`/`</invoke>` 均闭合时省略外层 `</｜DSML｜ calls>` 的安全放行。
-- **WASM Handle 统一生命周期（P2.5 P0-2）**：`transcoder.dispose()` 注册入 `RequestContext.registerDisposer()` 并绑定 `AbortSignal` 与插件卸载清理；无论正常完成、上游异常、取消、孤儿超时，终止后 `activeCount = registeredSlots = hostReqIds = wasmHandles = 0`。
+- **Rust 核心引擎（零依赖 WASM）**：[`rust_transcoder/`](rust_transcoder/)（`edition = "2024"`、`std` 零外部 crate）编译为 77 KB [`codecs/dsml_transcoder.wasm`](codecs/dsml_transcoder.wasm)（`wasm32-unknown-unknown`），零 glibc/N-API 依赖，与纯 JS 引擎（`THINKTANK_TRANSPORT_ENGINE=js`）100% 语义等价。
+- **P2.6 四类 DSML 输出精准分治（Rust + JS 同步）**：
+  1. **完整 `<calls>` 包裹**：正常增量流式 + 延迟闭合执行。
+  2. **普通正文引用 DSML marker**：Markdown 围栏、行内反引号、引用行（`> ...`）、中英文引号包裹、无属性/占位标签及行内闭合标签提及均输出 `TEXT_RESPONSE_OK`，零误杀、零误执行。
+  3. **裸 `<invoke>` 有条件确定性兼容（`allow_bare_invoke: true`）**：仅当非引用/非围栏、属性严格合法、紧跟 `<parameter>`/`</invoke>`、工具在白名单声明、内部标签完整闭合且上游干净 `stop + [DONE]` 时放行；关闭时明确报 `MISSING_CALLS_ENVELOPE`。
+  4. **孤立 `<parameter>` / 残缺工具**：严格拒绝（`ORPHAN_PARAMETER:<name>` / `INCOMPLETE_TOOL_ARGUMENT:<detail>`），释放 0 个 `}`。
+- **P2.6 零执行协议纠正闭环（独立开关 `protocol_recovery`）**：
+  - 协议错误在 `retry.mjs` 归类为 `PROTOCOL_ERROR`，与瞬时网络 Retry 彻底分离；
+  - 仅在 `zeroExecutionConfirmed === true`（`deferredClosesEmitted === 0 && toolsExecuted === 0`）且未超 `max_attempts`（默认 2）时向原 Session 下一次 `http.request` 注入单次简短纠正反馈（不递归调用 `session.prompt`），达上限报 `EXHAUSTED`，执行状态未知强制 `BLOCKED_EXECUTION_UNKNOWN`，全链路持久化至 `.thinktank/runtime-v2/events.jsonl`。
+- **严格上游结束契约（P2.5）与 WASM Handle 统一生命周期**：默认 `stop_and_done`，`transcoder.dispose()` 纳入 `RequestContext.registerDisposer()`，`activeCount = registeredSlots = hostReqIds = wasmHandles = 0`。
 - **三级独立开关与防双重转换（P2.5）**：
   - 全局开关 `THINKTANK_TRANSPORT_ENABLED`（生产默认 `0`；关闭时零 WASM 加载、零 Hook 注册、零 Prompt 注入）；
   - 引擎开关 `THINKTANK_TRANSPORT_ENGINE=rust|js`；

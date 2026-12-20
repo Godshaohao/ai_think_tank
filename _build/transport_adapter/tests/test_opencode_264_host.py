@@ -442,6 +442,7 @@ class OpenCode264CodecHostTests(unittest.TestCase):
         codec: str = "dsml",
         with_runtime_guard: bool = False,
         telemetry_path: Path | None = None,
+        extra_env: dict[str, str] | None = None,
         timeout_s: int = 60,
     ) -> subprocess.CompletedProcess[str]:
         oc_dir = ws / ".opencode"
@@ -500,6 +501,8 @@ class OpenCode264CodecHostTests(unittest.TestCase):
             )
             if telemetry_path is not None:
                 env["THINKTANK_TRANSPORT_TELEMETRY"] = str(telemetry_path)
+            if extra_env:
+                env.update(extra_env)
             if with_runtime_guard:
                 env.update(
                     {
@@ -637,6 +640,7 @@ class OpenCode264CodecHostTests(unittest.TestCase):
                 model="dsv4.1-flash-1017-nx14",
                 prompt="Read x.txt",
                 codec="fixed-sentinel",
+                extra_env={"THINKTANK_TRANSPORT_PROTOCOL_RECOVERY": "0"},
                 timeout_s=15,
             )
             self.assertNotEqual(proc.returncode, 0, "Protocol mismatch must surface as error, not exit 0!")

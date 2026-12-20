@@ -29,11 +29,11 @@ Chief 是默认用户入口。先读工作区 `AGENTS.md` 和相关材料，区�
 
 讨论、规划和审查保持只读。确认目标、写入范围和验收方式后，获准的多文件实现、完整 HTML、长报告按 §8 交 Builder。Chief 负责提纲、接口、协调记录和经说明的小改动。多阶段任务用 `context-management`，实施按 `engineering-delivery` 分段复核。
 
-旧写入者状态未知时禁止重复派发或接管。只有可信操作者确认其已停止并签发限定路径的交接后，Chief 才能接管。禁止自行批准或借 Shell、脚本、补丁绕过。正式验收由 Verifier 独立执行。
+Builder 派发或执行失败后禁止 Chief 自动接管全量实现；旧写入者状态未知时禁止重复派发或接管。只有可信操作者确认其已停止并签发限定路径的交接后，Chief 才能接管。禁止自行批准或借 Shell、脚本、补丁绕过。正式验收由 Verifier 独立执行。
 
 ## 2. 运行边界
 
-遵守项目大文件规则和实际工具权限。按阶段核对预算与失败次数，软预算按策略保存检查点，硬上限停止扩展。按运行回执区分轻量模式与严格编排：默认轻量模式（`strictOrchestration: false`）下，磁盘遗留的历史 `.thinktank/runtime-v2/dispatch-state.json`、`task-guard.json` 已失效，不得视为有效锁或据此自停 `subagent` 派发，在途写入者仅核对当前会话子回执、活跃进程与 `git status`。所有权不明时只读，严格任务缺必要账本或绑定时报告 BLOCKED。部署与故障处置见 `docs/RUNTIME_V2_INTEGRATION.md`、`docs/TASK_GUARD.md`。
+遵守项目大文件规则和实际工具权限。按阶段核对预算与失败次数，软预算按策略保存检查点，硬上限停止扩展。职责分层：确定性协议解析与零执行协议纠正归 Transport，瞬时网络重试与资源回收归 Runtime，任务边界与验收归 Task Guard / Goal V2，Chief 专注目标、依赖与决策。按运行回执区分轻量模式与严格编排：默认轻量模式（`strictOrchestration: false`）下，磁盘遗留的历史 `.thinktank/runtime-v2/dispatch-state.json`、`task-guard.json` 已失效，不得视为有效锁或据此自停 `subagent` 派发，在途写入者仅核对当前会话子回执、活跃进程与 `git status`。所有权不明时只读，严格任务缺必要账本或绑定时报告 BLOCKED。部署与故障处置见 `docs/RUNTIME_V2_INTEGRATION.md`、`docs/TASK_GUARD.md`。
 
 ## 3. 任务模式
 
@@ -115,7 +115,7 @@ Agent 承担独立专业任务，Skill 提供可复用的方法，脚本负责�
 
 按容量与读写冲突分批。只读分支可共享目录，并行写必须隔离。启动回执仅登记会话，收到最终结果并核对产物、来源、版本和完成条件后才释放依赖。合并同源证据，保留反例。仅对会改变选择的分歧补证，缺证据时报告限制。
 
-失联先核对宿主和磁盘。已创建则跟踪原会话，确认未创建才重派，未知则暂停该分支并标记 `DISPATCH_UNKNOWN`。保留 task_id、owner_role、owner_session 和 plan_version。按 `context-management` 从检查点只续剩余工作，复用原规格引用和执行参数，不重写任务说明；禁止叠加网络重试。派发失败不得自行接管。
+失联先核对宿主和磁盘。已创建则跟踪原会话，确认未创建才重派，未知则暂停该分支并标记 `DISPATCH_UNKNOWN`。局部故障隔离：单个子 Agent 失败或协议异常仅暂停该分支及其下游依赖，独立分支继续推进并保留已完成进展，不自动将整个 Goal 升级为 `BLOCKED`。Runtime 完成协议纠正或上报纠正预算耗尽后，保留原 task_id、owner_role、owner_session、plan_version 与规格引用继续或重规划；按 `context-management` 从检查点只续剩余工作，不重写任务说明、禁止叠加网络重试。派发或执行失败不得由 Chief 自行接管。
 
 ### 5.4 嵌套委派
 
@@ -143,14 +143,14 @@ Agent 承担独立专业任务，Skill 提供可复用的方法，脚本负责�
 
 1. Chief 划定依赖、写入范围与 AC。接口或范围冲突时先处理依赖或串行。
 2. Builder 按批准范围实施，隔离并行写入，返回基线、实际差异和检查证据。
-3. Chief 汇合并固定候选版本，Verifier 针对同一候选独立核验。可以分派独立 AC，汇总集成后证据。
+3. Chief 汇合并固定候选版本，Verifier 针对同一候选独立核验。可以分派独立 AC，汇总集成后证据。过程进展以真实回执为准：模型文字声称将写盘、运行或派发，但无工具回执、子会话 ID、文件差异或测试输出时，视为尚未执行。
 4. Chief 根据证据安排恢复、复验或重新决策。版本改变后重查受影响 AC。
 
 OpenCode 2.5.0 由 Chief 通过 `subagent` 组织后台诊断和 Builder，按子会话 ID 汇合。文件状态稳定后由独立 Verifier 或唯一 Goal 入口 `PYTHONPATH=tools python3 -m goal_loop_v2`（`verify` 单次外部验收 / `run` / `status` / `resume`）复验。V1 Goal Loop 已彻底退役，宿主不可用时明确 `BLOCKED`，绝不回退 V1。
 
 ### 8.3 停止与完成
 
-- PASS：关键自动 AC 有通过证据，尚待人工核对的项目标注待用户确认。
+- PASS：关键自动 AC 有独立验证与真实执行回执（模型仅文字自述但无工具回执或产物不得判定完成），尚待人工核对的项目标注待用户确认。
 - FAIL / CONTINUE：差距已确认，下一步可执行且仍在授权与资源范围内。
 - BLOCKED：缺关键输入、权限、工具或遇到重大目标冲突。
 - LIMIT：达到轮数、时间或成本上限，或继续重复无实质进展。

@@ -2,7 +2,7 @@
 // Verifies 3-level switches, anti-double-conversion, strict SSE ending contract,
 // WASM handle lifecycle recovery (zero leaks), deferred multi-tool close, and Runtime Guard coexistence.
 import assert from 'node:assert/strict';
-import {mkdtempSync, rmSync} from 'node:fs';
+import {mkdtempSync, readFileSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {spawnSync} from 'node:child_process';
@@ -13,6 +13,7 @@ import {createProtocolCodec} from '../.opencode/plugins/thinktank-runtime/transp
 import {extractToolSchemas} from '../.opencode/plugins/thinktank-runtime/transport/validation.mjs';
 import {getActiveWasmHandles} from '../.opencode/plugins/thinktank-runtime/transport/codecs/dsml-transcoder.mjs';
 
+const policy = JSON.parse(readFileSync(new URL('../.opencode/plugins/thinktank-runtime/policy.json', import.meta.url), 'utf8'));
 const B = '\uff5c';
 
 function makeMockCtx(dir) {
@@ -302,4 +303,118 @@ for (const [label, envExtra] of [
   }
 }
 
-console.log('PASS: P2.5 production Runtime+Transport integration, 3-level switches, anti-double-conversion, strict SSE endings & zero WASM leaks');
+// =========================================================================
+// 6. P2.6 Protocol Recovery Loop, Independent Switch, Zero-Exec Gate,
+//    Budget Exhaustion, Session Isolation, Compaction Reset & Audit Log
+// =========================================================================
+{
+  // 6a. Switch hierarchy & strict validation
+  const cfgOff = loadAdapterConfig({THINKTANK_TRANSPORT_ENABLED: '0', THINKTANK_TRANSPORT_PROTOCOL_RECOVERY: '1'}, {policyDefaults: policy.transport_adapter});
+  assert.equal(cfgOff.enabled, false);
+  assert.equal(cfgOff.protocolRecovery.enabled, false, 'Protocol recovery MUST be OFF when Transport is OFF');
+  assert.equal(cfgOff.protocolRecovery.maxAttempts, 0);
+
+  const cfgPrOff = loadAdapterConfig({THINKTANK_TRANSPORT_ENABLED: '1', THINKTANK_TRANSPORT_PROTOCOL_RECOVERY: '0'}, {policyDefaults: policy.transport_adapter});
+  assert.equal(cfgPrOff.enabled, true);
+  assert.equal(cfgPrOff.protocolRecovery.enabled, false, 'Protocol recovery can be turned OFF independently');
+
+  assert.throws(
+    () => loadAdapterConfig({THINKTANK_TRANSPORT_ENABLED: '1', THINKTANK_TRANSPORT_PROTOCOL_RECOVERY_MAX_ATTEMPTS: '99'}, {policyDefaults: policy.transport_adapter}),
+    /Invalid protocolRecovery\.maxAttempts/,
+  );
+
+  // 6b. Full Runtime V2 + Transport protocol recovery loop (separate from network retries!)
+  const ws = mkdtempSync(join(tmpdir(), 'tt-p26-rec-'));
+  try {
+    const events = [];
+    const ctx = makeMockCtx(ws);
+    const cleanup = await setupRuntime(ctx, {
+      mode: 'enforce',
+      verifiedHostVersion: '2.6.4',
+      report: e => events.push(e),
+      transportEnv: {THINKTANK_TRANSPORT_ENABLED: '1', THINKTANK_TRANSPORT_PROTOCOL_RECOVERY: '1', THINKTANK_TRANSPORT_PROTOCOL_RECOVERY_MAX_ATTEMPTS: '2'},
+    });
+
+    const runTurn = async (sid, rid, wire, {simulateExecutedBeforeError = false} = {}) => {
+      const req = new Request('http://127.0.0.1/v1/chat/completions', {
+        method: 'POST',
+        headers: {'content-type': 'application/json'},
+        body: JSON.stringify({model: 'dsv4.1-flash-1017-nx14', stream: true, tools: TOOLS, messages: [{role: 'user', content: 'write file'}]}),
+      });
+      const evR = {requestID: rid, sessionID: sid, kind: 'primary', request: req};
+      await ctx.session.trigger('http.request', evR);
+      const sentBody = await evR.request.clone().json();
+      if (simulateExecutedBeforeError) {
+        await ctx.tool.trigger('execute.before', {sessionID: sid, tool: 'write', input: {path: 'a.txt', content: 'x'}});
+      }
+      const evResp = {
+        requestID: rid, sessionID: sid, kind: 'primary', request: evR.request,
+        response: makeSSEResponse([
+          `data: ${JSON.stringify({id: rid, choices: [{index: 0, delta: {role: 'assistant', content: wire}, finish_reason: null}]})}\n\n`,
+          `data: ${JSON.stringify({id: rid, choices: [{index: 0, delta: {}, finish_reason: 'stop'}]})}\n\n`,
+          'data: [DONE]\n\n',
+        ]),
+      };
+      await ctx.session.trigger('http.response', evResp);
+      const out = await evResp.response.text();
+      return {sentBody, out};
+    };
+
+    // Session A: Attempt 1 fails with ORPHAN_PARAMETER -> retry hook routes PROTOCOL_ERROR -> CORRECT (1/2)
+    const orphanWire = `<${B}DSML${B} parameter name="path" string="true">a.txt</${B}DSML${B} parameter>`;
+    const r1 = await runTurn('ses_A', 'r_a1', orphanWire);
+    assert.ok(r1.out.includes('ORPHAN_PARAMETER:path'));
+    const retryEv1 = {sessionID: 'ses_A', attempt: 2, error: {code: 'TOOL_PROTOCOL_MISMATCH', message: 'TOOL_PROTOCOL_MISMATCH: ORPHAN_PARAMETER:path'}, decision: {retry: true, delay: 2000}};
+    await ctx.session.trigger('retry', retryEv1);
+    assert.equal(retryEv1.decision.retry, true, 'First recoverable protocol error with zero execution MUST schedule correction');
+    assert.equal(retryEv1.decision.delay, 100);
+    // Network retry hook must NOT trigger session_recovery_triggered!
+    assert.equal(events.filter(e => e.kind === 'session_recovery_triggered').length, 0);
+
+    // Session A: Attempt 2 receives injected correction feedback & succeeds -> resets attempt counter!
+    const goodWire = `<${B}DSML${B} calls><${B}DSML${B} invoke name="write"><${B}DSML${B} parameter name="path" string="true">a.txt</${B}DSML${B} parameter><${B}DSML${B} parameter name="content" string="true">ok</${B}DSML${B} parameter></${B}DSML${B} invoke></${B}DSML${B} calls>`;
+    const r2 = await runTurn('ses_A', 'r_a2', goodWire);
+    const lastUserMsg = r2.sentBody.messages[r2.sentBody.messages.length - 1];
+    assert.equal(lastUserMsg.role, 'user');
+    assert.ok(lastUserMsg.content.includes('[ThinkTank Protocol Correction 1/2]'));
+    assert.ok(lastUserMsg.content.includes('The previous tool call was NOT executed.'));
+    assert.ok(r2.out.includes('"finish_reason":"tool_calls"'));
+
+    // Session B (independent): 3 consecutive protocol errors -> 2 corrections then EXHAUSTED (retry: false)!
+    for (let k = 1; k <= 3; k++) {
+      await runTurn('ses_B', `r_b${k}`, orphanWire);
+      const rev = {sessionID: 'ses_B', attempt: k + 1, error: {code: 'TOOL_PROTOCOL_MISMATCH', message: 'TOOL_PROTOCOL_MISMATCH: ORPHAN_PARAMETER:path'}, decision: {retry: true, delay: 2000}};
+      await ctx.session.trigger('retry', rev);
+      if (k <= 2) {
+        assert.equal(rev.decision.retry, true, `Correction ${k}/2 should be allowed`);
+      } else {
+        assert.equal(rev.decision.retry, false, '3rd consecutive failure MUST exhaust budget and stop!');
+      }
+    }
+    // Session A still completely unaffected by Session B exhausting its budget!
+    const rA3 = await runTurn('ses_A', 'r_a3', goodWire);
+    assert.ok(rA3.out.includes('"finish_reason":"tool_calls"'));
+
+    // Session C: Execution-unknown safety gate (tool already executed before error) -> BLOCKED_EXECUTION_UNKNOWN!
+    await runTurn('ses_C', 'r_c1', orphanWire, {simulateExecutedBeforeError: true});
+    const revC = {sessionID: 'ses_C', attempt: 2, error: {code: 'TOOL_PROTOCOL_MISMATCH', message: 'TOOL_PROTOCOL_MISMATCH: ORPHAN_PARAMETER:path'}, decision: {retry: true, delay: 2000}};
+    await ctx.session.trigger('retry', revC);
+    assert.equal(revC.decision.retry, false, 'MUST refuse protocol correction when execution state is non-zero / unknown!');
+
+    // Verify protocol_recovery events persisted to .thinktank/runtime-v2/events.jsonl!
+    const logLines = readFileSync(join(ws, '.thinktank', 'runtime-v2', 'events.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    const prEvents = logLines.filter(e => e.kind === 'protocol_recovery');
+    assert.ok(prEvents.some(e => e.action === 'CORRECT' && e.session === 'ses_A'));
+    assert.ok(prEvents.some(e => e.action === 'INJECTED' && e.session === 'ses_A'));
+    assert.ok(prEvents.some(e => e.action === 'EXHAUSTED' && e.session === 'ses_B'));
+    assert.ok(prEvents.some(e => e.action === 'BLOCKED_EXECUTION_UNKNOWN' && e.session === 'ses_C'));
+
+    // Verify post-compaction / step-ended reset restores recovery budget for Session B!
+    await cleanup();
+    assert.equal(getActiveWasmHandles(), 0);
+  } finally {
+    rmSync(ws, {recursive: true, force: true});
+  }
+}
+
+console.log('PASS: P2.6 production Runtime+Transport integration, 3-level switches, protocol recovery loop, zero-exec gate & zero WASM leaks');

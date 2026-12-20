@@ -77,6 +77,7 @@ pub enum Event {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProtoState {
     Outside,
+    InspectCandidate,
     InEnvelope,
     InInvoke,
     InParamString,
@@ -213,6 +214,56 @@ fn is_envelope_tag(name: &str) -> bool {
     matches!(name, "function_calls" | "tool_calls" | "calls")
 }
 
+fn matching_close_quote(open: Option<char>) -> Option<char> {
+    match open? {
+        '"' => Some('"'),
+        '\'' => Some('\''),
+        '\u{201c}' => Some('\u{201d}'), // “ ”
+        '\u{2018}' => Some('\u{2019}'), // ‘ ’
+        '\u{300c}' => Some('\u{300d}'), // 「 」
+        '\u{300e}' => Some('\u{300f}'), // 『 』
+        '\u{3010}' => Some('\u{3011}'), // 【 】
+        '(' => Some(')'),
+        '\u{ff08}' => Some('\u{ff09}'), // （ ）
+        _ => None,
+    }
+}
+
+fn is_placeholder_name(name: &str) -> bool {
+    let t = name.trim();
+    t.is_empty()
+        || t == "..."
+        || t.contains('<')
+        || t.contains('>')
+        || t.contains("...")
+}
+
+fn split_tag_word(rest: &str) -> (&str, &str) {
+    let b = rest.as_bytes();
+    let mut i = 0;
+    while i < b.len() && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
+        i += 1;
+    }
+    (&rest[..i], &rest[i..])
+}
+
+fn starts_with_any_trigger(s: &str) -> bool {
+    OPEN_TRIGGERS.iter().any(|t| s.starts_with(t))
+}
+
+fn is_prefix_of_any_trigger(s: &str) -> bool {
+    !s.is_empty() && OPEN_TRIGGERS.iter().any(|t| t.starts_with(s))
+}
+
+fn leading_blockquote_match(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() && i < 3 && b[i] == b' ' {
+        i += 1;
+    }
+    i < b.len() && b[i] == b'>'
+}
+
 fn leading_fence_match(s: &str) -> Option<(usize, u8, usize)> {
     let b = s.as_bytes();
     let mut i = 0;
@@ -255,22 +306,32 @@ pub struct DsmlTranscoder {
     max_tag_bytes: usize,
     allow_omitted_outer_close: bool,
     deferred_close: bool,
+    allow_bare_invoke: bool,
 
     // UTF-8 incremental byte buffer
     utf8_tail: Vec<u8>,
 
-    // Outside-protocol Markdown scanner state
+    // Outside-protocol Markdown & prose-citation scanner state
     outside_buf: String,
     at_line_start: bool,
+    line_has_prose: bool,
+    in_blockquote_line: bool,
+    prev_outside_char: Option<char>,
     in_fence_char: Option<u8>,
     in_fence_len: usize,
     in_inline_ticks: usize,
+
+    // Candidate tag lookahead state (P2.6 prose vs live DSML discrimination)
+    candidate_buf: String,
+    candidate_prev_char: Option<char>,
+    candidate_line_has_prose: bool,
 
     // Protocol FSM state
     state: ProtoState,
     proto_buf: String,
     envelope_tag: Option<String>,
     envelope_call_count: usize,
+    in_bare_invoke: bool,
     next_tool_index: usize,
     active_tool_index: Option<usize>,
     active_tool_name: Option<String>,
@@ -285,6 +346,7 @@ pub struct DsmlTranscoder {
     // Telemetry
     pub peak_buffered_bytes: usize,
     pub total_calls_completed: usize,
+    pub used_bare_invoke: bool,
 }
 
 impl DsmlTranscoder {
@@ -294,22 +356,46 @@ impl DsmlTranscoder {
         allow_omitted_outer_close: bool,
         deferred_close: bool,
     ) -> Self {
+        Self::new_with_options(
+            max_non_string_bytes,
+            max_tag_bytes,
+            allow_omitted_outer_close,
+            deferred_close,
+            true,
+        )
+    }
+
+    pub fn new_with_options(
+        max_non_string_bytes: usize,
+        max_tag_bytes: usize,
+        allow_omitted_outer_close: bool,
+        deferred_close: bool,
+        allow_bare_invoke: bool,
+    ) -> Self {
         Self {
             max_plain_line_bytes: DEFAULT_MAX_PLAIN_LINE_BYTES,
             max_non_string_bytes: max_non_string_bytes.max(1024),
             max_tag_bytes: max_tag_bytes.max(256),
             allow_omitted_outer_close,
             deferred_close,
+            allow_bare_invoke,
             utf8_tail: Vec::new(),
             outside_buf: String::new(),
             at_line_start: true,
+            line_has_prose: false,
+            in_blockquote_line: false,
+            prev_outside_char: None,
             in_fence_char: None,
             in_fence_len: 0,
             in_inline_ticks: 0,
+            candidate_buf: String::new(),
+            candidate_prev_char: None,
+            candidate_line_has_prose: false,
             state: ProtoState::Outside,
             proto_buf: String::new(),
             envelope_tag: None,
             envelope_call_count: 0,
+            in_bare_invoke: false,
             next_tool_index: 0,
             active_tool_index: None,
             active_tool_name: None,
@@ -320,11 +406,12 @@ impl DsmlTranscoder {
             pending_closes: Vec::new(),
             peak_buffered_bytes: 0,
             total_calls_completed: 0,
+            used_bare_invoke: false,
         }
     }
 
     fn track_peak(&mut self) {
-        let cur = self.proto_buf.len() + self.active_param_buf.len();
+        let cur = self.proto_buf.len() + self.active_param_buf.len() + self.candidate_buf.len();
         if cur > self.peak_buffered_bytes {
             self.peak_buffered_bytes = cur;
         }
@@ -336,6 +423,7 @@ impl DsmlTranscoder {
         }
         self.state = ProtoState::Failed;
         self.proto_buf.clear();
+        self.candidate_buf.clear();
         self.active_param_buf.clear();
         self.pending_closes.clear();
         out.push(Event::Error { code, reason });
@@ -378,12 +466,19 @@ impl DsmlTranscoder {
         if self.state == ProtoState::Failed || text.is_empty() {
             return;
         }
-        if self.state == ProtoState::Outside {
-            self.outside_buf.push_str(text);
-            self.drain_outside(out, false);
-        } else {
-            self.proto_buf.push_str(text);
-            self.drain_protocol(out, false);
+        match self.state {
+            ProtoState::Outside => {
+                self.outside_buf.push_str(text);
+                self.drain_outside(out, false);
+            }
+            ProtoState::InspectCandidate => {
+                self.candidate_buf.push_str(text);
+                self.drain_candidate(out, false);
+            }
+            _ => {
+                self.proto_buf.push_str(text);
+                self.drain_protocol(out, false);
+            }
         }
         self.track_peak();
     }
@@ -397,13 +492,16 @@ impl DsmlTranscoder {
             return out;
         }
         if !self.utf8_tail.is_empty() {
-            self.fail(&mut out, "INCOMPLETE_TOOL_CALL", "truncated_utf8_at_eof".to_string());
+            self.fail(&mut out, "INCOMPLETE_TOOL_CALL", "INCOMPLETE_TOOL_ARGUMENT:truncated_utf8_at_eof".to_string());
             return out;
         }
         if self.state == ProtoState::Outside {
             self.drain_outside(&mut out, true);
         }
-        if self.state != ProtoState::Outside && self.state != ProtoState::Failed {
+        if self.state == ProtoState::InspectCandidate {
+            self.drain_candidate(&mut out, true);
+        }
+        if self.state != ProtoState::Outside && self.state != ProtoState::InspectCandidate && self.state != ProtoState::Failed {
             self.drain_protocol(&mut out, true);
         }
         if self.state == ProtoState::Failed {
@@ -415,7 +513,7 @@ impl DsmlTranscoder {
                 self.fail(
                     &mut out,
                     "INCOMPLETE_TOOL_CALL",
-                    format!("aborted_or_non_stop_finish:{:?}", self.state),
+                    format!("INCOMPLETE_TOOL_ARGUMENT:aborted_or_non_stop_finish:{:?}", self.state),
                 );
             }
             return out;
@@ -424,6 +522,14 @@ impl DsmlTranscoder {
         match self.state {
             ProtoState::Outside => {
                 // Clean end outside any protocol block -> release all deferred closes!
+                self.release_deferred_closes(&mut out);
+            }
+            ProtoState::InspectCandidate => {
+                // Unresolved candidate at EOF shouldn't remain after drain_candidate(true),
+                // but fail safe by flushing as plain prose if any residual exists.
+                let rest = std::mem::take(&mut self.candidate_buf);
+                self.state = ProtoState::Outside;
+                self.emit_plain(&mut out, &rest);
                 self.release_deferred_closes(&mut out);
             }
             ProtoState::InEnvelope => {
@@ -439,14 +545,14 @@ impl DsmlTranscoder {
                     self.fail(
                         &mut out,
                         "TOOL_PROTOCOL_MISMATCH",
-                        "malformed_dsml_envelope_tail".to_string(),
+                        "UNSUPPORTED_TOOL_SYNTAX:malformed_dsml_envelope_tail".to_string(),
                     );
                 } else {
                     let tag = self.envelope_tag.as_deref().unwrap_or("calls");
                     self.fail(
                         &mut out,
                         "INCOMPLETE_TOOL_CALL",
-                        format!("unclosed_dsml_{tag}"),
+                        format!("INCOMPLETE_TOOL_ARGUMENT:unclosed_dsml_{tag}"),
                     );
                 }
             }
@@ -455,7 +561,7 @@ impl DsmlTranscoder {
                 self.fail(
                     &mut out,
                     "INCOMPLETE_TOOL_CALL",
-                    format!("unclosed_dsml_invoke:{name}"),
+                    format!("INCOMPLETE_TOOL_ARGUMENT:unclosed_dsml_invoke:{name}"),
                 );
             }
             ProtoState::InParamString | ProtoState::InParamNonString => {
@@ -463,7 +569,7 @@ impl DsmlTranscoder {
                 self.fail(
                     &mut out,
                     "INCOMPLETE_TOOL_CALL",
-                    format!("unclosed_dsml_parameter:{pname}"),
+                    format!("INCOMPLETE_TOOL_ARGUMENT:unclosed_dsml_parameter:{pname}"),
                 );
             }
             ProtoState::Failed => {}
@@ -480,12 +586,335 @@ impl DsmlTranscoder {
 
     fn emit_plain(&mut self, out: &mut Vec<Event>, s: &str) {
         if !s.is_empty() {
+            if let Some(ch) = s.chars().last() {
+                self.prev_outside_char = Some(ch);
+            }
+            for ch in s.chars() {
+                if ch == '\n' {
+                    self.line_has_prose = false;
+                } else if ch != ' ' && ch != '\t' && ch != '\r' {
+                    self.line_has_prose = true;
+                }
+            }
             out.push(Event::Text(s.to_owned()));
+        }
+    }
+
+    fn return_candidate_as_plain(&mut self, out: &mut Vec<Event>, plain_len: usize, is_eof: bool) {
+        let emit_part = self.candidate_buf[..plain_len].to_owned();
+        let rest = self.candidate_buf[plain_len..].to_owned();
+        self.candidate_buf.clear();
+        self.state = ProtoState::Outside;
+        self.at_line_start = emit_part.ends_with('\n');
+        self.emit_plain(out, &emit_part);
+        if !rest.is_empty() {
+            self.outside_buf.push_str(&rest);
+            self.drain_outside(out, is_eof);
+        }
+    }
+
+    fn drain_candidate(&mut self, out: &mut Vec<Event>, is_eof: bool) {
+        if self.state != ProtoState::InspectCandidate {
+            return;
+        }
+        // Check if newline appears before any `>` -> incomplete non-tag prefix like "前缀 <｜DSML｜\n"
+        let gt_pos = self.candidate_buf.find('>');
+        if let Some(nl) = self.candidate_buf.find('\n') {
+            if gt_pos.is_none_or(|g| nl < g) {
+                let len = self.candidate_buf.len();
+                self.return_candidate_as_plain(out, len, is_eof);
+                return;
+            }
+        }
+        let Some(gt) = gt_pos else {
+            if self.candidate_buf.len() > self.max_tag_bytes {
+                self.fail(out, "TOOL_PROTOCOL_MISMATCH", "UNSUPPORTED_TOOL_SYNTAX:oversized_dsml_tag".to_string());
+                return;
+            }
+            if is_eof {
+                if self.candidate_line_has_prose {
+                    let len = self.candidate_buf.len();
+                    self.return_candidate_as_plain(out, len, true);
+                } else {
+                    self.fail(out, "INCOMPLETE_TOOL_CALL", "INCOMPLETE_TOOL_ARGUMENT:truncated_dsml_tag".to_string());
+                }
+            }
+            return;
+        };
+        if gt + 1 > self.max_tag_bytes {
+            self.fail(out, "TOOL_PROTOCOL_MISMATCH", "UNSUPPORTED_TOOL_SYNTAX:oversized_dsml_tag".to_string());
+            return;
+        }
+
+        // 1. Quote-wrapped DSML tag on the same line: e.g. "<｜DSML｜ calls>" / '<｜DSML｜ invoke>' / 「</｜DSML｜ calls>」
+        if let Some(close_q) = matching_close_quote(self.candidate_prev_char) {
+            let after_gt = &self.candidate_buf[gt + 1..];
+            if after_gt.is_empty() && !is_eof {
+                return; // Wait for 1 char to confirm closing quote
+            }
+            if after_gt.starts_with(close_q) {
+                let plain_len = gt + 1 + close_q.len_utf8();
+                self.return_candidate_as_plain(out, plain_len, is_eof);
+                return;
+            }
+        }
+
+        let tag = self.candidate_buf[..=gt].to_owned();
+        let inner = &tag[..tag.len() - 1];
+        let Some((closing, rest)) = strip_dsml_prefix(inner) else {
+            let plain_len = gt + 1;
+            self.return_candidate_as_plain(out, plain_len, is_eof);
+            return;
+        };
+        let (raw_word, after_word) = split_tag_word(rest);
+        let word = raw_word.to_ascii_lowercase();
+
+        // 2. Non-DSML tag keyword (e.g. `<｜DSML｜>` or `<｜DSML｜example>`):
+        if !matches!(word.as_str(), "function_calls" | "tool_calls" | "calls" | "invoke" | "parameter") {
+            if self.candidate_line_has_prose {
+                self.return_candidate_as_plain(out, gt + 1, is_eof);
+            } else {
+                self.fail(out, "TOOL_PROTOCOL_MISMATCH", "UNSUPPORTED_TOOL_SYNTAX:unknown_dsml_tag".to_string());
+            }
+            return;
+        }
+
+        // 3. Closing tag outside any envelope (`</｜DSML｜ calls>` / `</｜DSML｜ invoke>` / `</｜DSML｜ parameter>`):
+        if closing {
+            if self.candidate_line_has_prose {
+                // Preceded by prose on the same line -> unmistakable prose mention (e.g. "缺少 </｜DSML｜ calls> 标签")
+                self.return_candidate_as_plain(out, gt + 1, is_eof);
+                return;
+            }
+            // At line start: check if followed by prose on the SAME line before newline
+            let after_gt = &self.candidate_buf[gt + 1..];
+            let trimmed_same_line = after_gt.trim_start_matches([' ', '\t', '\r']);
+            if trimmed_same_line.is_empty() && !is_eof {
+                return; // Wait for next char or newline
+            }
+            if !trimmed_same_line.is_empty() && !trimmed_same_line.starts_with('\n') {
+                // Followed by text on same line -> e.g. "</｜DSML｜ calls> 表示块结束" -> prose mention
+                self.return_candidate_as_plain(out, gt + 1, is_eof);
+                return;
+            }
+            // Standalone stray closing tag on its own line -> protocol error
+            self.fail(out, "TOOL_PROTOCOL_MISMATCH", "UNSUPPORTED_TOOL_SYNTAX:stray_closing_dsml_tag".to_string());
+            return;
+        }
+
+        // 4. Opening envelope tag (`<｜DSML｜ calls>` / `<｜DSML｜tool_calls>` / `<｜DSML｜function_calls>`):
+        if is_envelope_tag(&word) && after_word.trim().is_empty() {
+            if !self.candidate_line_has_prose {
+                // Clean line-start envelope -> enter InEnvelope immediately!
+                let handoff = std::mem::take(&mut self.candidate_buf);
+                self.proto_buf.push_str(&handoff);
+                self.state = ProtoState::InEnvelope;
+                self.envelope_tag = None;
+                self.envelope_call_count = 0;
+                self.in_bare_invoke = false;
+                self.drain_protocol(out, is_eof);
+                return;
+            }
+            // Inline envelope mention after prose on same line: peek past whitespace for a DSML tag
+            let after_gt = &self.candidate_buf[gt + 1..];
+            let next_non_ws = after_gt.trim_start();
+            if next_non_ws.is_empty() {
+                if is_eof {
+                    // Sentence ended with `<｜DSML｜ calls>` -> prose mention!
+                    self.return_candidate_as_plain(out, gt + 1, true);
+                }
+                return;
+            }
+            if starts_with_any_trigger(next_non_ws) {
+                // Real live envelope immediately following intro sentence (e.g. "我来检查。<｜DSML｜ calls>\n<｜DSML｜ invoke ...>")
+                let handoff = std::mem::take(&mut self.candidate_buf);
+                self.proto_buf.push_str(&handoff);
+                self.state = ProtoState::InEnvelope;
+                self.envelope_tag = None;
+                self.envelope_call_count = 0;
+                self.in_bare_invoke = false;
+                self.drain_protocol(out, is_eof);
+                return;
+            }
+            if is_prefix_of_any_trigger(next_non_ws) && !is_eof {
+                return; // Wait for more bytes to decide if next token is a DSML trigger
+            }
+            // Next non-ws is ordinary prose (e.g. "请用 <｜DSML｜ calls> 包裹工具调用") -> prose mention!
+            self.return_candidate_as_plain(out, gt + 1, is_eof);
+            return;
+        }
+
+        // 5. Bare `<｜DSML｜ invoke ...>` outside any `<calls>` envelope:
+        if word == "invoke" {
+            let after_trim = after_word.trim();
+            // Attribute-less `<｜DSML｜ invoke>`
+            if after_trim.is_empty() {
+                if self.candidate_line_has_prose {
+                    self.return_candidate_as_plain(out, gt + 1, is_eof);
+                    return;
+                }
+                let next_non_ws = self.candidate_buf[gt + 1..].trim_start();
+                if next_non_ws.is_empty() && !is_eof {
+                    return;
+                }
+                if starts_with_any_trigger(next_non_ws) {
+                    self.fail(out, "TOOL_PROTOCOL_MISMATCH", "UNSUPPORTED_TOOL_SYNTAX:missing_dsml_invoke_name".to_string());
+                    return;
+                }
+                if is_prefix_of_any_trigger(next_non_ws) && !is_eof {
+                    return;
+                }
+                self.return_candidate_as_plain(out, gt + 1, is_eof);
+                return;
+            }
+            if !after_word.as_bytes()[0].is_ascii_whitespace() {
+                if self.candidate_line_has_prose {
+                    self.return_candidate_as_plain(out, gt + 1, is_eof);
+                } else {
+                    self.fail(out, "TOOL_PROTOCOL_MISMATCH", "UNSUPPORTED_TOOL_SYNTAX:malformed_dsml_invoke_tag".to_string());
+                }
+                return;
+            }
+            let attrs = match parse_attrs_strict(after_word) {
+                Ok(a) => a,
+                Err(reason) => {
+                    if self.candidate_line_has_prose {
+                        self.return_candidate_as_plain(out, gt + 1, is_eof);
+                    } else {
+                        self.fail(out, "TOOL_PROTOCOL_MISMATCH", format!("UNSUPPORTED_TOOL_SYNTAX:{reason}"));
+                    }
+                    return;
+                }
+            };
+            let mut tool_name: Option<String> = None;
+            for (k, v) in &attrs {
+                if k != "name" {
+                    self.fail(out, "TOOL_PROTOCOL_MISMATCH", format!("UNSUPPORTED_TOOL_SYNTAX:unknown_dsml_invoke_attr:{k}"));
+                    return;
+                }
+                tool_name = Some(v.clone());
+            }
+            let Some(tname) = tool_name else {
+                self.fail(out, "TOOL_PROTOCOL_MISMATCH", "UNSUPPORTED_TOOL_SYNTAX:missing_dsml_invoke_name".to_string());
+                return;
+            };
+            // Documentation placeholder like `name="..."` or `name="<declared_tool_name>"` -> prose citation!
+            if is_placeholder_name(&tname) {
+                self.return_candidate_as_plain(out, gt + 1, is_eof);
+                return;
+            }
+            // Peek past whitespace after bare `<invoke name="...">` to confirm a real action body follows
+            let next_non_ws = self.candidate_buf[gt + 1..].trim_start();
+            if next_non_ws.is_empty() {
+                if is_eof {
+                    if self.candidate_line_has_prose {
+                        // Sentence ended mentioning `<｜DSML｜ invoke name="read">` -> prose!
+                        self.return_candidate_as_plain(out, gt + 1, true);
+                    } else {
+                        // Line-start truncated bare invoke at EOF -> incomplete tool call!
+                        self.fail(out, "INCOMPLETE_TOOL_CALL", format!("INCOMPLETE_TOOL_ARGUMENT:unclosed_dsml_invoke:{tname}"));
+                    }
+                }
+                return;
+            }
+            if is_prefix_of_any_trigger(next_non_ws) && !starts_with_any_trigger(next_non_ws) && !is_eof {
+                return;
+            }
+            if !starts_with_any_trigger(next_non_ws) {
+                // Followed by ordinary prose text (e.g. "格式 <｜DSML｜ invoke name=\"read\"> 用于读文件") -> prose mention!
+                self.return_candidate_as_plain(out, gt + 1, is_eof);
+                return;
+            }
+            // Confirmed live bare invoke followed by DSML parameter/close!
+            if !self.allow_bare_invoke {
+                self.fail(out, "TOOL_PROTOCOL_MISMATCH", "MISSING_CALLS_ENVELOPE".to_string());
+                return;
+            }
+            // Deterministically compatible bare invoke: enter InInvoke with in_bare_invoke = true!
+            let rest_after_tag = self.candidate_buf[gt + 1..].to_owned();
+            self.candidate_buf.clear();
+            let idx = self.next_tool_index;
+            self.next_tool_index += 1;
+            self.active_tool_index = Some(idx);
+            self.active_tool_name = Some(tname.clone());
+            self.active_args_started = false;
+            self.seen_params.clear();
+            self.in_bare_invoke = true;
+            self.used_bare_invoke = true;
+            self.proto_buf.push_str(&rest_after_tag);
+            self.state = ProtoState::InInvoke;
+            out.push(Event::ToolStart { index: idx, name: tname });
+            self.drain_protocol(out, is_eof);
+            return;
+        }
+
+        // 6. Orphan `<｜DSML｜ parameter ...>` outside any `<invoke>`:
+        if word == "parameter" {
+            let after_trim = after_word.trim();
+            if after_trim.is_empty() {
+                // Attribute-less `<｜DSML｜ parameter>` in prose (e.g. "只有 <｜DSML｜parameter> 没有 invoke")
+                self.return_candidate_as_plain(out, gt + 1, is_eof);
+                return;
+            }
+            if after_word.as_bytes()[0].is_ascii_whitespace() {
+                if let Ok(attrs) = parse_attrs_strict(after_word) {
+                    let pname = attrs.iter().find(|(k, _)| k == "name").map(|(_, v)| v.as_str()).unwrap_or("");
+                    if is_placeholder_name(pname) {
+                        self.return_candidate_as_plain(out, gt + 1, is_eof);
+                        return;
+                    }
+                    // Real orphan parameter with concrete name -> reject strictly (zero execution, recoverable!)
+                    self.fail(out, "TOOL_PROTOCOL_MISMATCH", format!("ORPHAN_PARAMETER:{pname}"));
+                    return;
+                }
+            }
+            if self.candidate_line_has_prose {
+                self.return_candidate_as_plain(out, gt + 1, is_eof);
+            } else {
+                self.fail(out, "TOOL_PROTOCOL_MISMATCH", "ORPHAN_PARAMETER:malformed".to_string());
+            }
+            return;
+        }
+
+        // Fallback (e.g. envelope tag with unexpected attributes)
+        if self.candidate_line_has_prose {
+            self.return_candidate_as_plain(out, gt + 1, is_eof);
+        } else {
+            self.fail(out, "TOOL_PROTOCOL_MISMATCH", "UNSUPPORTED_TOOL_SYNTAX:malformed_dsml_tag".to_string());
         }
     }
 
     fn drain_outside(&mut self, out: &mut Vec<Event>, is_eof: bool) {
         while !self.outside_buf.is_empty() && self.state == ProtoState::Outside {
+            // 0. Inside Markdown blockquote line (`> ...`) -> emit verbatim as plain text until newline
+            if self.in_blockquote_line {
+                if let Some(nl) = self.outside_buf.find('\n') {
+                    let line = self.outside_buf[..=nl].to_owned();
+                    self.outside_buf.drain(..=nl);
+                    self.in_blockquote_line = false;
+                    self.at_line_start = true;
+                    self.emit_plain(out, &line);
+                    continue;
+                }
+                if is_eof || self.outside_buf.len() >= self.max_plain_line_bytes {
+                    let mut safe = if is_eof {
+                        self.outside_buf.len()
+                    } else {
+                        self.outside_buf.len().saturating_sub(16)
+                    };
+                    while safe > 0 && !self.outside_buf.is_char_boundary(safe) {
+                        safe -= 1;
+                    }
+                    if safe > 0 {
+                        let piece = self.outside_buf[..safe].to_owned();
+                        self.outside_buf.drain(..safe);
+                        self.at_line_start = false;
+                        self.emit_plain(out, &piece);
+                    }
+                }
+                return;
+            }
+
             // 1. Inside Markdown fenced code block (``` or ~~~)
             if let Some(fch) = self.in_fence_char {
                 if let Some(nl) = self.outside_buf.find('\n') {
@@ -572,6 +1001,10 @@ impl DsmlTranscoder {
 
             // 3. Normal prose outside fences & inline backticks
             if self.at_line_start {
+                if leading_blockquote_match(&self.outside_buf) {
+                    self.in_blockquote_line = true;
+                    continue;
+                }
                 if let Some((end_run, ch, run_len)) = leading_fence_match(&self.outside_buf) {
                     if run_len < 3 && end_run == self.outside_buf.len() && !is_eof {
                         return;
@@ -625,14 +1058,13 @@ impl DsmlTranscoder {
                         self.at_line_start = before.ends_with('\n');
                         self.emit_plain(out, &before);
                     }
-                    // Enter protocol parsing! Hand off entire remaining outside_buf verbatim.
+                    // Enter tag-level candidate inspection (prose citation vs live envelope vs bare invoke vs orphan param)
                     let handoff = std::mem::take(&mut self.outside_buf);
-                    self.proto_buf.push_str(&handoff);
-                    self.state = ProtoState::InEnvelope;
-                    // Actually parse opening envelope tag first:
-                    self.envelope_tag = None;
-                    self.envelope_call_count = 0;
-                    self.drain_protocol(out, is_eof);
+                    self.candidate_buf.push_str(&handoff);
+                    self.candidate_prev_char = self.prev_outside_char;
+                    self.candidate_line_has_prose = self.line_has_prose;
+                    self.state = ProtoState::InspectCandidate;
+                    self.drain_candidate(out, is_eof);
                     return;
                 } else if kind == 2 {
                     if pos > 0 {
@@ -703,7 +1135,7 @@ impl DsmlTranscoder {
     fn drain_protocol(&mut self, out: &mut Vec<Event>, is_eof: bool) {
         loop {
             match self.state {
-                ProtoState::Failed | ProtoState::Outside => return,
+                ProtoState::Failed | ProtoState::Outside | ProtoState::InspectCandidate => return,
                 ProtoState::InEnvelope => {
                     let trimmed_len = self.proto_buf.len() - self.proto_buf.trim_start().len();
                     if trimmed_len > 0 {
@@ -860,10 +1292,8 @@ impl DsmlTranscoder {
                             let closing = if self.active_args_started { "}" } else { "{}" };
                             self.active_args_started = false;
                             self.seen_params.clear();
-                            self.envelope_call_count += 1;
                             self.total_calls_completed += 1;
                             self.proto_buf.drain(..=gt);
-                            self.state = ProtoState::InEnvelope;
                             out.push(Event::InvokeReady {
                                 index: idx,
                                 name: name.clone(),
@@ -874,6 +1304,18 @@ impl DsmlTranscoder {
                             } else {
                                 out.push(Event::DeferredClose { index: idx, name, closing });
                             }
+                            if self.in_bare_invoke {
+                                self.in_bare_invoke = false;
+                                let tail = std::mem::take(&mut self.proto_buf);
+                                self.state = ProtoState::Outside;
+                                if !tail.is_empty() {
+                                    self.outside_buf.push_str(&tail);
+                                    self.drain_outside(out, is_eof);
+                                }
+                                return;
+                            }
+                            self.envelope_call_count += 1;
+                            self.state = ProtoState::InEnvelope;
                             continue;
                         }
                         Some((false, rest)) if rest.starts_with("parameter") => {
@@ -1113,17 +1555,19 @@ mod wasm_abi {
     pub extern "C" fn tx_new(
         max_non_string_bytes: u32,
         max_tag_bytes: u32,
-        flags: u32, // bit 0: allow_omitted_outer_close, bit 1: deferred_close
+        flags: u32, // bit 0: allow_omitted_outer_close, bit 1: deferred_close, bit 2: allow_bare_invoke
     ) -> u32 {
         HOST.with(|h| {
             let mut h = h.borrow_mut();
             let allow_outer = (flags & 1) != 0;
             let deferred = (flags & 2) != 0;
-            let tx = DsmlTranscoder::new(
+            let allow_bare = (flags & 4) != 0;
+            let tx = DsmlTranscoder::new_with_options(
                 max_non_string_bytes as usize,
                 max_tag_bytes as usize,
                 allow_outer,
                 deferred,
+                allow_bare,
             );
             for (idx, slot) in h.slots.iter_mut().enumerate() {
                 if slot.is_none() {
@@ -1178,6 +1622,21 @@ mod wasm_abi {
                 .get(i)
                 .and_then(|s| s.as_ref())
                 .map(|tx| tx.peak_buffered_bytes as u32)
+                .unwrap_or(0)
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tx_used_bare_invoke(handle: u32) -> u32 {
+        HOST.with(|h| {
+            let h = h.borrow();
+            let Some(i) = (handle as usize).checked_sub(1) else {
+                return 0;
+            };
+            h.slots
+                .get(i)
+                .and_then(|s| s.as_ref())
+                .map(|tx| if tx.used_bare_invoke { 1 } else { 0 })
                 .unwrap_or(0)
         })
     }
@@ -1273,8 +1732,70 @@ mod tests {
         );
         let (_, calls_bad, errs_bad, _) = run_chunks(&wire_unclosed_param, 7, true, true);
         assert_eq!(errs_bad[0].0, "INCOMPLETE_TOOL_CALL");
-        assert_eq!(errs_bad[0].1, "unclosed_dsml_parameter:content");
+        assert_eq!(errs_bad[0].1, "INCOMPLETE_TOOL_ARGUMENT:unclosed_dsml_parameter:content");
         assert!(!calls_bad[0].3);
+    }
+
+    #[test]
+    fn p26_prose_dsml_citations_never_false_fail_or_execute() {
+        let b = "\u{ff5c}";
+        let prose = format!(
+            "分析日志：\n\
+             1. 引号包裹 \"<{b}DSML{b} calls>\" 与 '</{b}DSML{b} invoke>' 以及「<{b}DSML{b} parameter name=\"x\">」。\n\
+             2. 正文提及：当前协议用 <{b}DSML{b} calls> 包裹工具调用，若省略 </{b}DSML{b} calls> 或只有 <{b}DSML{b} parameter> 没有 <{b}DSML{b} invoke> 会报错。\n\
+             3. 占位与说明：格式 <{b}DSML{b} invoke name=\"read\"> 用于读取文件，或 <{b}DSML{b} invoke name=\"...\">。\n\
+             > <{b}DSML{b} invoke name=\"write\"><{b}DSML{b} parameter name=\"path\" string=\"true\">never.txt</{b}DSML{b} parameter></{b}DSML{b} invoke>\n\
+             结论正常输出。"
+        );
+        let (p1, c1, e1, _) = run_chunks(&prose, 1, true, true);
+        let (pf, cf, ef, _) = run_chunks(&prose, prose.len(), true, true);
+        assert!(e1.is_empty() && ef.is_empty(), "prose errors: 1B={e1:?} full={ef:?}");
+        assert!(c1.is_empty() && cf.is_empty(), "prose must execute 0 tools");
+        assert_eq!(p1, prose);
+        assert_eq!(pf, prose);
+    }
+
+    #[test]
+    fn p26_bare_invoke_deterministic_compat_and_strict_gates() {
+        let b = "\u{ff5c}";
+        let bare = format!(
+            "先读取文件：\n<{b}DSML{b} invoke name=\"read\">\n<{b}DSML{b} parameter name=\"filePath\" string=\"true\">probe.txt</{b}DSML{b} parameter>\n</{b}DSML{b} invoke>\n"
+        );
+        // Allowed by default when complete + clean stop
+        let (p1, c1, e1, _) = run_chunks(&bare, 1, true, true);
+        let (pf, cf, ef, _) = run_chunks(&bare, bare.len(), true, true);
+        assert!(e1.is_empty() && ef.is_empty(), "bare errs: {e1:?}");
+        assert_eq!(p1, pf);
+        assert_eq!(c1, cf);
+        assert_eq!(c1.len(), 1);
+        assert_eq!(c1[0].1, "read");
+        assert!(c1[0].3);
+        assert_eq!(c1[0].2, r#"{"filePath":"probe.txt"}"#);
+
+        // Aborted bare invoke MUST release 0 deferred closers
+        let (_, c_ab, e_ab, _) = run_chunks(&bare, 5, false, true);
+        assert_eq!(e_ab[0].0, "INCOMPLETE_TOOL_CALL");
+        assert!(!c_ab[0].3);
+
+        // Disabled allow_bare_invoke MUST fail with MISSING_CALLS_ENVELOPE
+        let mut tx_strict = DsmlTranscoder::new_with_options(DEFAULT_MAX_NON_STRING_BYTES, DEFAULT_MAX_TAG_BYTES, true, true, false);
+        let evs = tx_strict.feed_str(&bare);
+        assert!(evs.iter().any(|e| matches!(e, Event::Error { code: "TOOL_PROTOCOL_MISMATCH", reason } if reason == "MISSING_CALLS_ENVELOPE")));
+    }
+
+    #[test]
+    fn p26_orphan_parameter_rejected_with_exact_reason() {
+        let b = "\u{ff5c}";
+        let orphan = format!(
+            "<{b}DSML{b} parameter name=\"filePath\" string=\"true\">probe.txt</{b}DSML{b} parameter>"
+        );
+        let (_, c1, e1, _) = run_chunks(&orphan, 1, true, true);
+        let (_, cf, ef, _) = run_chunks(&orphan, orphan.len(), true, true);
+        assert!(c1.is_empty() && cf.is_empty());
+        assert_eq!(e1.len(), 1);
+        assert_eq!(e1, ef);
+        assert_eq!(e1[0].0, "TOOL_PROTOCOL_MISMATCH");
+        assert_eq!(e1[0].1, "ORPHAN_PARAMETER:filePath");
     }
 
     #[test]

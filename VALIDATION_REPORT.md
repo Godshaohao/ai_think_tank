@@ -1,5 +1,26 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2026-12-20 Transport Adapter P2.6 — 协议兼容性、零执行协议纠正闭环与 Chief 局部故障隔离
+
+- 基于 `a5fd94614452d2ed3f4f178bf134e6120c21a47d`（P2.5），**不新增 Agent（维持 13）、不新增 Skill（维持 37）、不新增独立插件（单一 `.opencode/plugins/thinktank-runtime/` 入口）**，围绕内网实测暴露的 `stray_or_unwrapped_dsml_marker` 与 `Failed to drain Session` 补齐协议兼容与 Agent 级恢复闭环：
+  1. **Rust + JS 双引擎 Codec 兼容与细化原因（`rust_transcoder/src/lib.rs` + `dsml-transcoder.mjs` + 重编 77 KB `dsml_transcoder.wasm`）**：
+     - **普通正文 DSML 引用零误判**：在 `Outside` 扫描层增加 `InspectCandidate` 标签前瞻，支持 Markdown 围栏、行内反引号、Markdown 引用行（`> ...`）、中英文引号包裹（`"<｜DSML｜...>"` / `'<...>'` / `「...」` / `（...）`）、无属性/占位标签提及（`<｜DSML｜parameter>` / `<｜DSML｜invoke name="...">`）、行内闭合标签提及（`省略 </｜DSML｜ calls>`）及正文内联 `<｜DSML｜ calls>`，1 字节与整块切分 100% 一致输出 `TEXT_RESPONSE_OK` 且零误执行。
+     - **裸 `<invoke>` 有条件确定性兼容（`allow_bare_invoke: true`）**：仅当未加引号/围栏/引用、属性严格合法、紧随 `<parameter>` 或 `</invoke>`、工具在 `toolMap` 声明、全部内部参数与 `</invoke>` 显式闭合且上游干净 `stop + [DONE]` 时方才经延迟闭合放行（遥测记录 `compat_bare_invoke: true`）；`THINKTANK_TRANSPORT_ALLOW_BARE_INVOKE=0` 时显式报 `MISSING_CALLS_ENVELOPE`；断流/残缺/未声明工具均释放 0 个 `}`。
+     - **孤立 `<parameter>` 严格拒绝并可纠正**：报 `TOOL_PROTOCOL_MISMATCH: ORPHAN_PARAMETER:<name>`，零执行。
+     - **细化 `reason` 分类（沿用现有 `outcome/reason`，不新增复杂错误框架）**：`MISSING_CALLS_ENVELOPE`、`ORPHAN_PARAMETER:<p>`、`UNSUPPORTED_TOOL_SYNTAX:<d>`、`INCOMPLETE_TOOL_ARGUMENT:<d>`、`UNKNOWN_TOOL:<t>`、`TOOL_SCHEMA_INVALID:<d>`、`AMBIGUOUS_TOOL_INTENT:<d>`。
+  2. **协议错误与网络 Retry 彻底分离 + 零执行模型纠正闭环（`retry.mjs` + `adapter.mjs` + `response.mjs` + `runtime.mjs` + `policy.json`）**：
+     - `retry.mjs` 将适配器协议错误独立归类为 `PROTOCOL_ERROR`（绝不进入指数退避网络 Retry、绝不误报网络重试耗尽触发 Session Recovery），路由至 Transport 单一协议纠正权。
+     - **独立开关与预算**：`policy.json` 新增 `transport_adapter.protocol_recovery: { enabled: true, max_attempts: 2 }`（支持 `THINKTANK_TRANSPORT_PROTOCOL_RECOVERY=0|1` 与 `THINKTANK_TRANSPORT_PROTOCOL_RECOVERY_MAX_ATTEMPTS`）；Transport 全局关闭时自动联动关闭；协议纠正次数按 `sessionID` 独立统计、与网络 Retry 计数分离，并在 `session.step.ended`（含 Compaction 后）重置。
+     - **零执行确认门禁**：仅当 `deferredClosesEmitted === 0 && toolsExecuted === 0`（`zeroExecutionConfirmed: true`）且未超 `maxAttempts` 时，经实测验证的 OpenCode `session.retry` + 下次 `http.request` 注入单次简短纠正反馈（明确告知上一工具未执行及具体原因；`UNKNOWN_TOOL` 附可用工具清单），在不递归调用 `session.prompt`、不污染持久会话转录的前提下由原 Session 续跑；执行状态未知时强制 `BLOCKED_EXECUTION_UNKNOWN` 拒绝纠正，达上限报 `EXHAUSTED`，全部记录至 `.thinktank/runtime-v2/events.jsonl`（`kind: "protocol_recovery"`）。
+  3. **Chief 规则定点收敛（`.opencode/agents/chief.md` §1/§2/§5.3/§8.2/§8.3）**：补充局部故障隔离（单分支失败仅暂停自身及下游依赖，独立分支继续推进）、协议纠正后保留 task_id/规格引用续跑、Builder 失败禁止 Chief 自动接管、以及模型纯文字声称未落盘/无回执不可判定完成；保留 Reference Dispatch，未把 Runtime 逻辑塞入 Chief Prompt。
+- **验证状态（严格区分 5 态，`FAIL = 0`）**：
+  - `OFFLINE_PASS`：`cargo test` **7/7 PASS**；`test-codecs.mjs`（Rust WASM vs JS 1B/5B/7B/全块差异全一致）；`python3 -B tools/run_all_tests.py` 全量 **31/31 PASS**（含 `test-transport-integration.mjs` P2.6 开关/零执行门禁/预算耗尽/会话隔离/`events.jsonl` 持久化、`test-runtime-ownership-v2.mjs` Chief 防接管、`manifest` SHA-256）。
+  - `MOCK_HOST_PASS`：本机真实 `/usr/share/opencode/opencode-cli` v2.6.4 + Mock 上游：
+    - `tests/test_opencode_production_transport.py` **4/4 PASS**（单插件覆盖：正文引用 DSML 正常输出、裸 invoke 兼容及关闭后纠正、首次 `ORPHAN_PARAMETER` 纠正续跑写盘 1 次 + `events.jsonl` 证据、连续错误 `maxAttempts=2` 耗尽与 `PROTOCOL_RECOVERY=0` 独立关闭、多工具部分失败零重复副作用、并行 Builder A 失败不阻塞 Builder B、模型口头声称完成但无产物时 `goal_loop_v2 verify` 判 `FAIL`）。
+    - `_build/transport_adapter/tests/test_opencode_264_host.py` **9/9 PASS**；`tests/test_opencode_proxy_e2e.py` **5/5 PASS**。
+  - `REAL_MODEL_HOST_PASS`：**仅限用户此前在内网 OpenCode 2.5.0 + `dsv4.1-flash-1017-nx14` 对 P2.4 隔离版实测已覆项**（353.7s 长生成、20/20 连续工具调用、3/3 15KB Write、50KB 分块 Write、双 Session、Subagent、Compaction、非目标模型透传）。
+  - `NOT_TESTED`（**迁入内网 OpenCode 2.5.0 后的 P2.6 实机必验项**）：确认内网 **OpenCode 2.5.0** `session.retry` Hook 在收到 SSE `TOOL_PROTOCOL_MISMATCH` 时是否与 2.6.4 一致允许 `e.decision = { retry: true, delay }` 触发原 Session 纠正生成（若 2.5.0 宿主不支持在 `retry` 放行 200 SSE 错误，须明确记录并改走现有 Session Recovery / Goal V2 续跑）；真实 DeepSeek 模型下裸 invoke 兼容率、正文引用 DSML 实测、Runtime Guard 共存与 Chief → Builder → Verifier → Goal V2 真实业务闭环。
+
 ## 2026-12-20 Transport Adapter P2.5 — 可靠性收敛、三级独立开关与生产 Runtime 灰度集成
 
 - 基于 `c8e3297`（P2.4）与用户在内网真实 OpenCode 2.5.0 + `dsv4.1-flash-1017-nx14` 的实测证据，完成正式生产灰度集成：**保持 13 Agent / 37 Skill / 1 个生产插件入口（`.opencode/plugins/thinktank-runtime/`）**，保留 `tools/tool_stream_proxy/` 作为独立应急备用方案。

@@ -139,6 +139,11 @@
     "streaming_mode": "incremental",
     "sse_end_contract": "stop_and_done",
     "allow_omitted_outer_close": true,
+    "allow_bare_invoke": true,
+    "protocol_recovery": {
+      "enabled": true,
+      "max_attempts": 2
+    },
     "profiles": [
       {
         "model": "dsv4.1-flash-1017-nx14",

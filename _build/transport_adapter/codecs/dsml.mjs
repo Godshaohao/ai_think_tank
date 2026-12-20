@@ -57,6 +57,7 @@ export function createDsmlCodec({
   model = '',
   engine = 'rust',
   allowOmittedOuterClose = true,
+  allowBareInvoke = true,
 } = {}) {
   const b = barChar(bar);
   const resolvedDialect = resolveDsmlDialect(dialect, {model, envelope});
@@ -130,6 +131,7 @@ export function createDsmlCodec({
       toolChoice: opts.toolChoice ?? null,
       parallelToolCalls: opts.parallelToolCalls ?? true,
       allowOmittedOuterClose: opts.allowOmittedOuterClose ?? allowOmittedOuterClose,
+      allowBareInvoke: opts.allowBareInvoke ?? allowBareInvoke,
       deferredClose: true,
     });
     const textParts = [];
