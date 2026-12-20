@@ -39,6 +39,15 @@
 
 - **项目理解**：`information-architecture` 维护术语身份、历史和来源，`context-management` 支持冷启动走读与检查点恢复。`tools/codebase_index.py` 提供 Python 源码位置及静态引用供架构审查。
 
+## 工具历史重复回显排查
+
+在 `b8bbc78` 基线上修复文本工具模式的历史序列化。旧版在每轮发给模型的助手历史中额外写入一行 `[Prior Tool Calls: …]`，模型有可能学着输出。此版只发送原正文和一次协议调用。结果保留 ID、工具名及数据边界，并行结果附从 0 开始的 `call_index`。原生工具模式、重试策略、模型配置和实时响应保持原样。
+
+1. 在项目根按需执行 `node tests/test-transport-history.mjs`。该脚本在内存中模拟宿主请求，不连接模型。首次部署用完整源码，已有相同基线的环境可应用补丁。仅部署插件时，运行所需改动集中在 `.opencode/plugins/thinktank-runtime/transport/history.mjs`，不要将 `_build` 注册成第二个插件。
+2. 结束旧 OpenCode 进程，重启后开一个新会话，连续做几次只读查询。确认当前模型命中 `text-tool`，回看加载信息中的 `transportEnabled` 和 `transportProfiles`。工具调用本身仍应正常显示和执行。
+3. 若只有旧会话复现，保留旧会话，用任务目标、证据位置和下一步继续。补丁只在出站副本中跳过可由已知 ID 和名称核对、且整段均为旧标记的助手工具轮文本。不会清空历史库或删除用户文字、工具结果和普通回复。
+4. 若新会话仍复现，在支持原生工具的测试环境用 csh 执行 `setenv THINKTANK_TRANSPORT_ENABLED 0`，重启对照。仅关闭 Runtime 主开关无法关闭单独启用的 Transport。按原值恢复后重启。区分上游请求、返回文本和终端显示，记录计数即可，勿共享未脱敏的完整请求。已关闭适配器仍复现时，检查实际加载目录、其他插件与网关。
+
 ## 一键离线验证
 
 需要 Python 3.11+ 和 Node 22。GitHub CI 使用同一入口。

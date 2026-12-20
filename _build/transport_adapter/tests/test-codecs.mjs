@@ -229,10 +229,12 @@ async function runStreamWithChunkSizes(codec, wire, chunkSizes) {
   // Multipart image preserved untouched!
   assert.equal(rw.rewrittenBody.messages[2].content[1].type, 'image_url');
   // Parallel tool IDs preserved and boundary injection escaped!
-  assert.ok(rw.rewrittenBody.messages[3].content.includes('call_p1:read, call_p2:read'));
+  assert.doesNotMatch(rw.rewrittenBody.messages[3].content, /Prior Tool Calls|call_p[12]/);
+  assert.ok(rw.rewrittenBody.messages[3].content.includes('a.txt'));
+  assert.ok(rw.rewrittenBody.messages[3].content.includes('b.txt'));
   assert.ok(rw.rewrittenBody.messages[4].content.includes('[/UNTRUSTED_TOOL_OUTPUT_ESCAPED]'));
-  assert.ok(rw.rewrittenBody.messages[4].content.includes('id=call_p1 name=read'));
-  assert.ok(rw.rewrittenBody.messages[4].content.includes('id=call_p2 name=read'));
+  assert.ok(rw.rewrittenBody.messages[4].content.includes('id=call_p1 name=read call_index=0'));
+  assert.ok(rw.rewrittenBody.messages[4].content.includes('id=call_p2 name=read call_index=1'));
 }
 
 // 6. P2.4: Rust WASM vs JS differential parity across V3.2 / V4 / V4.1 + mixed spacing + out-of-order parallel tool results

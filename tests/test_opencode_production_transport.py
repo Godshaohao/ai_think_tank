@@ -68,7 +68,14 @@ class ProductionMockGateway:
                 )
 
                 with outer.lock:
-                    outer.requests.append({"model": model, "has_tools": bool(body.get("tools")), "is_dsml": is_dsml})
+                    outer.requests.append({
+                        "model": model, "has_tools": bool(body.get("tools")), "is_dsml": is_dsml,
+                        "has_tool_result": has_tool_res,
+                        "prior_headers": sum(
+                            str(m.get("content", "")).count("[Prior Tool Calls:")
+                            for m in msgs if m.get("role") == "assistant"
+                        ),
+                    })
 
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -384,6 +391,7 @@ class OpenCodeProductionSinglePluginTests(unittest.TestCase):
                     base = Path(td)
                     ws = base / "work"
                     ws.mkdir()
+                    before = len(self.gw.requests)
                     self.gw.scenario = "prod_v41_and_guard"
                     proc = self._run(
                         ws,
@@ -392,6 +400,9 @@ class OpenCodeProductionSinglePluginTests(unittest.TestCase):
                     )
                     self.assertEqual(proc.returncode, 0, f"engine={engine} stderr={proc.stderr}\nstdout={proc.stdout}")
                     self.assertIn("PROD_GUARD_AND_WRITE_OK", proc.stdout)
+                    replay = [r for r in self.gw.requests[before:] if r["has_tool_result"] and r["is_dsml"]]
+                    self.assertTrue(replay, "No rewritten follow-up was observed")
+                    self.assertFalse(any(r["prior_headers"] for r in replay))
                     # Runtime Guard MUST have blocked protected .thinktank/runtime-v2/task-guard.json write!
                     guard_file = ws / ".thinktank" / "runtime-v2" / "task-guard.json"
                     if guard_file.exists():

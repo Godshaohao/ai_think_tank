@@ -97,6 +97,22 @@ export function sortToolResultsByCallOrder(rawMessages) {
   return list;
 }
 
+// A model may echo the former adapter header as the entire text of a
+// tool turn. Drop only these metadata-only echoes on the outbound copy.
+// Never edit prose, quoted examples, arguments, tool output or live responses.
+function isLegacyToolEcho(content, callsById) {
+  if (typeof content !== 'string' || !content.includes('[Prior Tool Calls: ')) return false;
+  return content.trim().split(/\r?\n/).every(line => {
+    if (!line.trim()) return true; // Allow blank separators between echo lines.
+    const match = /^\[Prior Tool Calls: ([^\[\]\r\n]+)\]$/.exec(line.trim());
+    if (!match) return false;
+    return match[1].split(', ').every(pair => {
+      const sep = pair.lastIndexOf(':');
+      return sep > 0 && callsById.get(pair.slice(0, sep))?.name === pair.slice(sep + 1);
+    });
+  });
+}
+
 export function convertMessagesForCodec(
   rawMessages,
   protocolPrompt,
@@ -105,20 +121,18 @@ export function convertMessagesForCodec(
 ) {
   const orderedMessages = sortToolResultsByCallOrder(rawMessages);
   const out = [];
-  const toolIdToName = new Map();
+  const callsById = new Map();
 
   for (const msg of orderedMessages) {
     if (!msg || typeof msg !== 'object') continue;
 
     if (msg.role === 'assistant' && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
       const normalizedCalls = [];
-      const idAnnotations = [];
       for (const tc of msg.tool_calls) {
         if (!tc || typeof tc !== 'object') continue;
         const fn = tc.function && typeof tc.function === 'object' ? tc.function : {};
         const name = typeof fn.name === 'string' ? fn.name : '';
         const id = typeof tc.id === 'string' ? tc.id : '';
-        if (id && name) toolIdToName.set(id, name);
         let parsedArgs = {};
         if (typeof fn.arguments === 'string') {
           try {
@@ -130,15 +144,19 @@ export function convertMessagesForCodec(
           parsedArgs = fn.arguments;
         }
         if (name) {
+          // Call ordinals disambiguate missing or reordered parallel results,
+          // including multiple invocations of the same tool. Keep IDs off
+          // the assistant text so they cannot teach an extra output format.
+          if (id) callsById.set(id, {
+            name, index: msg.tool_calls.length > 1 ? normalizedCalls.length : null,
+          });
           normalizedCalls.push({name, arguments: parsedArgs});
-          if (id) idAnnotations.push(`${id}:${name}`);
         }
       }
-      const existing = contentPartsToText(msg.content);
       const parts = [];
-      if (existing) parts.push(existing);
-      if (idAnnotations.length > 0) {
-        parts.push(`[Prior Tool Calls: ${idAnnotations.join(', ')}]`);
+      const existing = contentPartsToText(msg.content);
+      if (existing && !(normalizedCalls.length && isLegacyToolEcho(msg.content, callsById))) {
+        parts.push(existing);
       }
       if (normalizedCalls.length > 0) {
         parts.push(codec.formatTurnCalls(normalizedCalls));
@@ -158,9 +176,12 @@ export function convertMessagesForCodec(
 
     if (msg.role === 'tool') {
       const id = typeof msg.tool_call_id === 'string' ? msg.tool_call_id : '';
-      const name = typeof msg.name === 'string' && msg.name ? msg.name : (toolIdToName.get(id) ?? 'unknown');
+      const call = callsById.get(id);
+      const name = typeof msg.name === 'string' && msg.name ? msg.name : (call?.name ?? 'unknown');
+      const ordinal = call?.index != null ? ` call_index=${call.index}` : '';
+      const header = `${TOOL_OUT_OPEN} id=${id} name=${name}${ordinal} data_only="true"]`;
       if (hasNonTextBlocks(msg.content)) {
-        const headerPart = {type: 'text', text: `${TOOL_OUT_OPEN} id=${id} name=${name} data_only="true"]`};
+        const headerPart = {type: 'text', text: header};
         const footerPart = {type: 'text', text: TOOL_OUT_CLOSE};
         const mapped = msg.content.map(item =>
           item && item.type === 'text' && typeof item.text === 'string'
@@ -171,7 +192,7 @@ export function convertMessagesForCodec(
         continue;
       }
       const escaped = escapeToolOutputBoundary(contentPartsToText(msg.content));
-      const wrapped = `${TOOL_OUT_OPEN} id=${id} name=${name} data_only="true"]\n${escaped}\n${TOOL_OUT_CLOSE}`;
+      const wrapped = `${header}\n${escaped}\n${TOOL_OUT_CLOSE}`;
       const prev = out[out.length - 1];
       if (
         prev
