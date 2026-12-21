@@ -868,8 +868,6 @@ class Controller:
                     return self.stop('REPLAN_REQUIRED', f"task guard paused tasks: {paused}")
             if self.s['round'] >= b['max_rounds']:
                 return self.stop('BUDGET_LIMIT', 'rounds')
-            if stall >= b['stall_rounds']:
-                return self.stop('STALLED', 'no required AC improvement; decision review')
             usage = self.recorded_input()
             if type(usage) is not int or usage < 0:
                 return self.stop('BLOCKED', 'task usage unknown')
@@ -890,12 +888,36 @@ class Controller:
             outcome = self.review_gate(due, required)
             if outcome is not None:
                 return outcome
+            if stall >= b['stall_rounds']:
+                review = self.s.get('review') or {}
+                rid = review.get('review_id')
+                used = set(self.s.get('stall_review_ids') or [])
+                dispatched = set(self.s.get('dispatched_review_ids') or [])
+                if (not due['triggers']
+                        or not rid
+                        or review.get('status') != 'COMPLETED'
+                        or review.get('disposition') != 'CONTINUE'
+                        or rid in used
+                        or rid in dispatched
+                        or self.s.get('stall_review_round') == self.s['round']):
+                    return self.stop('STALLED', 'no progress; independent review unavailable or already used')
+                used.add(rid)
+                self.save('EVALUATED', stall_review_round=self.s['round'], stall_review_ids=sorted(used))
             usage = self.recorded_input()
             if type(usage) is not int or usage < 0:
                 return self.stop('BLOCKED', 'task usage unknown before dispatch')
             if usage >= b['max_recorded_input'] or time.time() - self.s['started'] >= b['max_seconds']:
                 return self.stop('BUDGET_LIMIT', 'cumulative budget before dispatch')
-            self.save('REWORK', functional_status='FAIL', recorded_input=usage)
+            review = self.s.get('review') or {}
+            dispatched = set(self.s.get('dispatched_review_ids') or [])
+            if due['triggers'] and review.get('status') == 'COMPLETED' and review.get('review_id'):
+                dispatched.add(review['review_id'])
+            self.save(
+                'REWORK',
+                functional_status='FAIL',
+                recorded_input=usage,
+                dispatched_review_ids=sorted(dispatched),
+            )
             packet = {
                 'goal_id': self.c['goal_id'],
                 'version': self.c['version'],
@@ -907,7 +929,6 @@ class Controller:
                 'evidence_dir': str(self.dir),
                 'chief': self.s['chief'],
             }
-            review = self.s.get('review') or {}
             if due['triggers'] and review.get('status') == 'COMPLETED':
                 packet['review_ref'] = review['review_id']
                 packet['review_disposition'] = review['disposition']

@@ -219,6 +219,39 @@ class TestAdapter(unittest.TestCase):
         self.a.active = lambda: {'original'}
         self.assertEqual(self.a.reconcile_owned_round(receipt, 0.1), 'REPLAN_REQUIRED')
 
+    def test_builder_completion_accepts_wrapped_data_envelope_and_rejects_wrong_role_or_failure(self):
+        # Direct test of completed_builders() (P0A session_info unwrapping)
+        self.a.call = lambda path: {'data': {'agent': 'builder', 'outcome': 'succeeded'}}
+        self.assertTrue(self.a.completed_builders({'builders': ['b1']}))
+
+        self.a.call = lambda path: {'agent': 'builder', 'outcome': 'succeeded'}
+        self.assertTrue(self.a.completed_builders({'builders': ['b1']}))
+
+        self.a.call = lambda path: {'data': {'agent': 'chief', 'outcome': 'succeeded'}}
+        self.assertFalse(self.a.completed_builders({'builders': ['b1']}))
+
+        self.a.call = lambda path: {'data': {'agent': 'builder', 'outcome': 'failed'}}
+        self.assertFalse(self.a.completed_builders({'builders': ['b1']}))
+
+        # Owned-round reconciliation with wrapped {"data": {...}} envelope
+        receipt, _ = self.ownership_fixture(['original'])
+        self.a.call = lambda path: {'data': {
+            'agent': 'chief' if path.endswith('/chief') else 'builder',
+            'outcome': 'succeeded',
+        }}
+        self.assertEqual(self.a.reconcile_owned_round(receipt, 0.1), 'COMPLETED')
+        self.assertEqual(receipt['builders'], ['original'])
+
+        receipt_bad_role, _ = self.ownership_fixture(['original'])
+        self.a.call = lambda path: {'data': {'agent': 'chief', 'outcome': 'succeeded'}}
+        with self.assertRaisesRegex(RuntimeError, 'host owner role mismatch'):
+            self.a.reconcile_owned_round(receipt_bad_role, 0.01)
+
+        receipt_failed, _ = self.ownership_fixture(['original'])
+        self.a.call = lambda path: {'data': {'agent': 'builder', 'outcome': 'failed'}}
+        self.assertEqual(self.a.reconcile_owned_round(receipt_failed, 0.01), 'BLOCKED')
+        self.assertEqual(receipt_failed['builders'], [])
+
 
 class TestReviewBridge(unittest.TestCase):
     def setUp(self):

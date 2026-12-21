@@ -172,19 +172,46 @@ class Tests(unittest.TestCase):
         self.assertEqual(get_status(self.root)['recorded_input'], 6)
 
     def test_stall_threshold_and_reuses_same_evidence(self):
-        for threshold, expected in [(1, []), (2, ['Review']), (3, ['Review'])]:
+        for threshold, expected_reviews, expected_stall in [
+            (1, ['Review'], 2),
+            (2, ['Review'], 2),
+            (3, ['Review'], 3),
+        ]:
             with self.subTest(threshold=threshold):
                 self.setup_review(stall=threshold)
                 from shutil import rmtree
                 rmtree(self.root / '.thinktank', ignore_errors=True)
                 self.a.calls = 0
                 self.assertEqual(self.runloop(), 'STALLED')
-                self.assertEqual([item for item in self.a.order if item == 'Review'], expected)
+                self.assertEqual([item for item in self.a.order if item == 'Review'], expected_reviews)
                 status = get_status(self.root)
-                self.assertEqual(status['stall'], threshold)
+                self.assertEqual(status['stall'], expected_stall)
                 self.assertIn('NO_IMPROVEMENT', status['review_due']['triggers'])
-                if threshold == 1:
-                    self.assertEqual(status['review']['status'], 'DUE')
+                self.assertEqual(status['review']['status'], 'COMPLETED')
+
+    def test_stall_threshold_one_observe_stops_and_enforce_allows_one_fresh_rework(self):
+        from shutil import rmtree
+        # Observe mode: stall_rounds=1 stops immediately after 1 failed round without review
+        self.setup_review(stall=1)
+        self.c['review_mode'] = 'observe'
+        self.assertEqual(self.runloop(), 'STALLED')
+        self.assertEqual(self.a.order, ['Builder'])
+        self.assertEqual(get_status(self.root)['review']['status'], 'NOT_DISPATCHED')
+
+        # Enforce mode: stall_rounds=1 consults review_gate before stopping, allowing 1 bounded rework to PASS
+        rmtree(self.root / '.thinktank', ignore_errors=True)
+        self.a = Fake(self.root)
+        self.setup_review(stall=1)
+
+        def fix_on_second_round(receipt, timeout):
+            if self.a.calls == 2:
+                (self.root / 'ok').touch()
+            return 'COMPLETED'
+
+        self.a.wait = fix_on_second_round
+        self.assertEqual(self.runloop(), 'PASS')
+        self.assertEqual(self.a.order, ['Builder', 'Review', 'Builder'])
+        self.assertEqual(self.a.packet_sent['review_ref'], self.a.review_calls[0]['review_id'])
 
     def test_enforce_blocks_unavailable_and_observe_does_not_dispatch_review(self):
         self.setup_review(stall=2)
@@ -227,7 +254,9 @@ class Tests(unittest.TestCase):
         self.a.completion = self.review_receipt
         self.assertEqual(controller.resume(confirm_reconciled=True), 'STALLED')
         self.assertEqual(self.a.order, ['Builder', 'Review', 'Builder', 'Builder'])
-        self.assertEqual(len(self.a.reconcile_calls), 2)
+        # Round 1 resume + Round 2 + Round 3 stall review_gate check all reconcile the same review without restarting it
+        self.assertEqual(len(self.a.reconcile_calls), 3)
+        self.assertEqual(len(self.a.review_calls), 1)
         state = json.loads(controller.path.read_text())
         self.assertEqual(sum(state['review_usage'].values()), 6)
         self.assertEqual(state['round'], 3)

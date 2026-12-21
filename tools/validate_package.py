@@ -17,6 +17,10 @@ NESTED_AGENTS = {
     'system-architect': ('data-knowledge', 'math-algorithm'),
     'information-designer': ('information-architect', 'communication-expert'),
     'knowledge-architect': ('data-knowledge',),
+    'decision-expert': (
+        'challenger', 'philosopher', 'system-architect',
+        'product-expert', 'data-knowledge', 'verifier',
+    ),
 }
 CHIEF_READONLY_SHELL = (
     'ls *', 'find *', 'cat *', 'head *', 'tail *', 'wc *', 'grep *', 'pwd',

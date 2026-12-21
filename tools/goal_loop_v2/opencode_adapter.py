@@ -346,7 +346,7 @@ class Adapter:
         builders = receipt['builders']
         if len(builders) != 1:
             return False
-        info = self.call(self.path(builders[0]))
+        info = self.session_info(builders[0])
         return info.get('outcome') == 'succeeded' and info.get('agent') == 'builder'
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):

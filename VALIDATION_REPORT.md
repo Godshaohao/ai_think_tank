@@ -1,5 +1,19 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2026-12-21 P0A + P0B-1 精准补丁落地、停滞复审复用缺陷修复与包校验对齐
+
+- 基于 `456f8764cc808f6ba5f28e48ea7b96e4e128d5fe` 核验并合入 `AI_Think_Tank_P0A_P0B_456f876`（保持 **14 Agent / 37 Skill / 1 生产插件入口**，未改动 Transport/Runtime/Task Guard）：
+  1. **P0A — Builder 包装解包与停滞先审议**：
+     - `tools/goal_loop_v2/opencode_adapter.py`：`completed_builders()` 改为经 `self.session_info()` 解包 OpenCode `{"data": ...}` 响应；补充 `tests/test_v2_adapter.py` 回归覆盖（包装/非包装放行、错角色与失败仍拒）。
+     - `tools/goal_loop_v2/controller.py`：停滞判定（`stall >= stall_rounds`）移至 `review_gate()` 之后。**在全量回归中捕获并修复原补丁缺陷**：原补丁仅比对 `stall_review_round == self.s['round']`，在后续轮次因 `round` 自增而恒为 `False`，导致同一 `review_id` 无限复用直至打满 `BUDGET_LIMIT`（造成 `test_controller.py` 8/34 用例失败）。现按 `review_id` 持久记录 `stall_review_ids` 与 `dispatched_review_ids`，仅允许真正新增的 `COMPLETED/CONTINUE` 审议在停滞阈值处获得一次有界续跑，已用/重复 `review_id` 及 `observe` 模式立即有界停止为 `STALLED`。
+  2. **P0B-1 — Chief 决策停止边界与 Decision Expert 嵌套审议授权**：
+     - `.opencode/agents/chief.md` 新增 `### 6.1 决策与停止依据`；`.opencode/agents/decision-expert.md` 升级角色定位与 6 个只读嵌套 `subagent` 显式放行（`challenger`、`philosopher`、`system-architect`、`product-expert`、`data-knowledge`、`verifier`，仍严禁 `builder` 与写工具）。
+     - **包校验对齐**：同步在 `tools/validate_package.py` 的 `NESTED_AGENTS` 登记 `decision-expert` 的 6 个允许子角色，恢复严格静态校验全绿。
+- **验证状态（严格区分离线 / Mock 宿主 / 实机未测）**：
+  - `OFFLINE_PASS`：`python3 -B tools/run_all_tests.py --with-graphviz` 全量离线套件通过（含 `validate_package.py` 14 Agent / 37 Skill、`test_controller.py` 35/35、`test_v2_adapter.py` 20/20、`manifest` SHA-256）；`test_patch.py` 4/4 通过。
+  - `MOCK_HOST_PASS`：`tests/test_opencode_production_transport.py` 4/4 通过（本机 OpenCode 2.6.4 + Mock）。
+  - `NOT_TESTED`（迁入内网后待实机验证）：内网 OpenCode 2.5.0 + `dsv4.1-flash-1017-nx14` 下 `decision-expert` 嵌套只读子会话是否被宿主权限实际放行且隔离写入、真实 `ReviewBridge` 停滞后 `COMPLETED/CONTINUE` 放行与重复候选停止、以及 `OPTIMIZATION.md` 中列明的 P0B 其余项 / P0C / P1。
+
 ## 2026-12-20 审议补丁审查修复（中文 Locale / 缺 git 兜底）与网络重试上限收敛至 2 次
 
 - 基于 `843a6a9`（`codex/think-tank-deliberation`）完成独立代码审查与定点修复：
