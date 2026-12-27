@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Think Tank local tools. The host must restrict enrollment to operators."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+from tt_build.project import ident, plan, repository, require
+from tt_build.runner import execute
+from tt_build.state import CONTROL_DIRS, active, gate, initialize, load, local, private, reclaim, register, status
+
+
+def arguments():
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument('group', choices=['build'])
+    actions = parser.add_subparsers(dest='action', required=True)
+    for action in ('init', 'register', 'inspect', 'claim', 'run', 'status', 'reclaim'):
+        sub = actions.add_parser(action, allow_abbrev=False)
+        if action == 'init':
+            for name in ('cpu', 'reserve', 'memory-mib', 'disk-mib'):
+                sub.add_argument('--' + name, type=int, required=True)
+        if action in ('register', 'inspect'):
+            sub.add_argument('--project', required=True)
+        if action == 'register':
+            sub.add_argument('--root', required=True)
+            sub.add_argument('--candidate')
+        if action in ('register', 'claim', 'status', 'run'):
+            sub.add_argument('--task', required=True)
+        if action in ('claim', 'run'):
+            sub.add_argument('--jobs', type=int, default=1)
+            sub.add_argument('--memory-mib', type=int, default=1024)
+            sub.add_argument('--timeout', type=float, default=300)
+            sub.add_argument('command', nargs=argparse.REMAINDER)
+        if action == 'reclaim':
+            sub.add_argument('--dry-run', action='store_true', required=True)
+    return parser.parse_args()
+
+
+def main(args):
+    os.umask(0o077)
+    home = Path(os.environ.get('TT_BUILD_HOME', str(Path.home() / '.tt-build')))
+    require(home.is_absolute() and home.resolve() == home, 'require canonical TT_BUILD_HOME')
+    local(home)
+    if args.action != 'init':
+        require((home / 'registry.json').is_file(), 'operator must initialize build home')
+    private(home)
+    if args.action != 'init':
+        for entry in CONTROL_DIRS:
+            require((home / entry).is_dir(), 'incomplete private build home')
+            private(home / entry)
+    if args.action == 'register':
+        binding = repository(args.root)
+    with gate(home):
+        if args.action == 'init':
+            return initialize(home, args)
+        registry = load(home / 'registry.json')
+        require(registry['version'] == 1, 'unsupported registry')
+        tasks = registry['tasks']
+        if args.action == 'register':
+            return register(home, registry, args, binding)
+        if args.action == 'inspect':
+            project = ident(args.project)
+            rows = {k: v for k, v in tasks.items() if v['project'] == project}
+            require(rows, 'unknown project')
+            return dict(tasks=rows, budget={k: v for k, v in registry.items() if k != 'tasks'},
+                        active=[r for r in active(home) if r['project'] == project])
+        if args.action == 'reclaim':
+            return reclaim(home)
+        require(ident(args.task) in tasks, 'unregistered task')
+        if args.action == 'status':
+            row = status(home, args.task)
+    if args.action == 'status':
+        # Check historical evidence outside the admission gate.
+        if row['status'] == 'PASS':
+            row['recorded_status'] = 'PASS'
+            try:
+                current, *_ = plan(home, args.task, tasks[args.task], row['requested'])
+                changed = any(row[k] != v for k, v in current.items() if k != 'build_dir')
+                row['status'] = 'STALE' if changed else 'PASS'
+            except (ValueError, OSError, subprocess.SubprocessError):
+                row['status'] = 'UNKNOWN'
+        return row
+    return execute(home, registry, args)
+
+
+if __name__ == '__main__':
+    args = arguments()
+    try:
+        result = main(args)
+        code = {'FAIL': 1, 'UNKNOWN': 3, 'BLOCKED': 2}.get(result.get('status'), 0) if args.action in ('run', 'claim') else 0
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        result = dict(status='BLOCKED', error=str(exc))
+        code = 2
+    result.setdefault('status', 'OK')
+    result.update(schema_version=1, receipt_id=result.get('run_id'),
+                  evidence_refs=[result['log']] if result.get('log') else [],
+                  limitations=['Local advisory build only. No Goal or task authorization.'])
+    print(json.dumps(result, ensure_ascii=False))
+    sys.exit(code)
