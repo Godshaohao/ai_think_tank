@@ -14,4 +14,26 @@ jobs:
         with:
           node-version: '22'
       - run: python3 -B tools/run_all_tests.py
+      - name: Check the offline Cargo fixture with preinstalled tools
+        working-directory: tools/build_probe
+        env:
+          CARGO_NET_OFFLINE: 'true'
+          RUSTUP_AUTO_INSTALL: '0'
+        run: |
+          if ! command -v cargo >/dev/null || ! command -v rustc >/dev/null; then
+            echo "::warning::Rust fixture BLOCKED (no preinstalled compiler)"
+            exit 0
+          fi
+          if command -v rustup >/dev/null; then
+            for tool in cargo rustc rustfmt cargo-clippy; do
+              if ! rustup which "$tool" >/dev/null; then
+                echo "::warning::Rust fixture BLOCKED (missing $tool)"
+                exit 0
+              fi
+            done
+          fi
+          cargo fmt --all -- --check
+          cargo check --workspace --locked --offline
+          cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+          cargo test --workspace --locked --offline
       - run: git diff --check
