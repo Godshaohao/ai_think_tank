@@ -1,0 +1,19 @@
+{
+  "samples": [],
+  "concurrency": "NOT_TESTED",
+  "sccache": "NOT_TESTED",
+  "cpu_reserve": 1,
+  "memory_mib": 2048,
+  "jobs_per_worker": 1,
+  "limitations": [
+    "nearest-rank wall p50/p95",
+    "cold = empty target, OS cache retained",
+    "fresh/rebuilt = Cargo artifacts, not sccache",
+    "disk = final allocated bytes incl. hard links, RSS = per child wait4 KiB",
+    "lock_notice_to_exit_s = first poll with lock message to exit; exact time inside Cargo lock unknown",
+    "interval_ns records build.rs, reused on hot runs, host wall clock"
+  ],
+  "status": "BLOCKED",
+  "reason": "missing tools: rustc, cargo",
+  "wall": {}
+}

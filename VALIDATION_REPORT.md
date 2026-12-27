@@ -1,5 +1,11 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2026-12-27 P0.0 与 P0.1 构建隔离
+
+- 上游 b3c6524，初始离线 34 组通过。代码候选 c187052 执行 python3 -B tools/run_all_tests.py --with-graphviz --json，36 组通过，0 失败。包含 12 项新进程测试。后续 CI 配置和报告另行打包核验。
+- 实测捕获并修复 status 沿用上次构建失败退出码导致轮询退出。覆盖同槽竞争、四个独立进程、双 worktree、超时、父进程被杀、旧指纹失效、路径和参数拒绝、资源不足。构建子进程为测试替身。
+- python3 -B tools/bench_tt_build.py 在项目外的新目录运行后返回 2，缺 rustc、cargo，真实编译 BLOCKED。没有真实宿主验收。参见 [离线记录](docs/evidence/offline.json)、[真实实验入口返回](docs/evidence/cargo.json)、[逐项判定](docs/evidence/acceptance.json) 和 [工作站操作](docs/BUILD_MANAGER.md)。
+
 ## 2026-12-21 P0A + P0B-1 精准补丁落地、停滞复审复用缺陷修复与包校验对齐
 
 - 基于 `456f8764cc808f6ba5f28e48ea7b96e4e128d5fe` 核验并合入 `AI_Think_Tank_P0A_P0B_456f876`（保持 **14 Agent / 37 Skill / 1 生产插件入口**，未改动 Transport/Runtime/Task Guard）：
