@@ -1,5 +1,14 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2026-12-28 v1.1 R0（P0.1-FIX）+ R1（真实 2/4 路 Cargo 并发验证）
+
+- **分支与基线**：`codex/p0-1-cargo-build-isolation` 基于 `b7c6a573a83344c18cec18005de387e95797a14f`（PR #1 保持 Draft，未合入 `main`）。
+- **核心变更**：移除强制内存准入（`--memory-mib` 仅兼容忽略）；新增 `schema_version=2` 不可变回执与 `execution_status`/`candidate_status`/`evidence_status`/`acceptance_eligible` 分离（修复 D1 与旧 v1 兼容）；新增 `status --receipt`；新增可选 `register --inputs-manifest` 声明式输入指纹（修复 D2，限相对路径/有上限 glob/受控外部根/`artifact_ref`）；`bench_tt_build.py` 移除内存参数并增加主机/sccache/v2 回执校验；CI 增加 `cargo-concurrency-smoke` Job。
+- **验证状态**：
+  - `OFFLINE_PASS`：`tests/test_tt_build.py` **14/14 PASS**（28.473s）；全量 `python3 -B tools/run_all_tests.py --with-graphviz` 全部套件通过（详见本次提交验证输出）。
+  - `REAL_CARGO_PASS`（本机 8 vCPU / ext4 / `rustc+cargo 1.97.1`）：`bench_tt_build.py --jobs-matrix 2,4 --repeats 3 --reserve 1` **PASS**（`fmt/check/clippy/test` 全 PASS，2/4 路 `shared` 均观测到真实 target 锁等待，`isolated`/`worktree` 零锁等待且 `build.rs` 真实重叠 `1.535–1.600s`），证据已脱敏归档于 [cargo_r1.json](docs/evidence/cargo_r1.json)，增量矩阵见 [delta_acceptance.json](docs/evidence/delta_acceptance.json)。
+  - `BLOCKED` / `NOT_TESTED`：`sccache` 未安装（`FIX-11`）、真实业务大型 Rust workspace、内网 OpenCode 2.5.0/真模型以及 R2–R6（`COORD-01..28`）仍待后续阶段实施与实机验收。
+
 ## 2026-12-27 P0.0 与 P0.1 构建隔离
 
 - 上游 b3c6524，初始离线 34 组通过。代码候选 c187052 执行 python3 -B tools/run_all_tests.py --with-graphviz --json，36 组通过，0 失败。包含 12 项新进程测试。后续 CI 配置和报告另行打包核验。

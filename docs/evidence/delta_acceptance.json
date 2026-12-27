@@ -1,0 +1,557 @@
+{
+  "schema_version": 1,
+  "spec_version": "v1.1 / 2026-12-27",
+  "recorded_date": "2026-12-28",
+  "historical_acceptance_note": "docs/evidence/acceptance.json preserves historical b7c6a57 baseline statuses verbatim.",
+  "summary": {
+    "FIX": {
+      "PASS": 10,
+      "BLOCKED": 1,
+      "total": 11
+    },
+    "COORD": {
+      "NOT_TESTED": 28,
+      "total": 28
+    }
+  },
+  "items": [
+    {
+      "id": "FIX-01",
+      "maps_to": [
+        "AC-013"
+      ],
+      "phase": "R0/R1",
+      "status": "PASS",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": "Linux x86_64 (8 vCPU, ext4) / Python 3.14 / Node 22 / rustc+cargo 1.97.1 / git 2.53.0",
+      "command": "tests/test_tt_build.py::test_no_memory_admission_and_disk_cpu_limits",
+      "observed": "init/run/claim require no --memory-mib; host_limits() never reads /proc/meminfo or memory.max.",
+      "evidence": {}
+    },
+    {
+      "id": "FIX-02",
+      "maps_to": [
+        "AC-013"
+      ],
+      "phase": "R0/R1",
+      "status": "PASS",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": "Linux x86_64 (8 vCPU, ext4) / Python 3.14 / Node 22 / rustc+cargo 1.97.1 / git 2.53.0",
+      "command": "tests/test_tt_build.py::test_no_memory_admission_and_disk_cpu_limits",
+      "observed": "Deprecated --memory-mib (incl. 999999999) and legacy registry.json memory_mib=1 are ignored; CPU jobs & low_disk remain enforced.",
+      "evidence": {}
+    },
+    {
+      "id": "FIX-03",
+      "maps_to": [
+        "AC-009",
+        "AC-012"
+      ],
+      "phase": "R0/R1",
+      "status": "PASS",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": "Linux x86_64 (8 vCPU, ext4) / Python 3.14 / Node 22 / rustc+cargo 1.97.1 / git 2.53.0",
+      "command": "tests/test_tt_build.py::test_evidence_missing_tampered_misbound_and_legacy_v1",
+      "observed": "Deleting log preserves execution_status=PASS while setting evidence_status=MISSING, acceptance_eligible=false, status=UNKNOWN.",
+      "evidence": {}
+    },
+    {
+      "id": "FIX-04",
+      "maps_to": [
+        "AC-012",
+        "AC-027"
+      ],
+      "phase": "R0/R1",
+      "status": "PASS",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": "Linux x86_64 (8 vCPU, ext4) / Python 3.14 / Node 22 / rustc+cargo 1.97.1 / git 2.53.0",
+      "command": "tests/test_tt_build.py::test_evidence_missing_tampered_misbound_and_legacy_v1",
+      "observed": "Tampered log, symlinked log, traversal path, and cross-receipt misbound log all yield evidence_status=MISMATCH and acceptance_eligible=false; legacy v1 receipts marked acceptance_eligible=false.",
+      "evidence": {}
+    },
+    {
+      "id": "FIX-05",
+      "maps_to": [
+        "AC-012"
+      ],
+      "phase": "R0/R1",
+      "status": "PASS",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": "Linux x86_64 (8 vCPU, ext4) / Python 3.14 / Node 22 / rustc+cargo 1.97.1 / git 2.53.0",
+      "command": "tests/test_tt_build.py::test_declarative_build_inputs_manifest",
+      "observed": "Declared git-ignored generated.cfg change -> STALE; required missing -> UNKNOWN/blocked; glob member add -> STALE.",
+      "evidence": {}
+    },
+    {
+      "id": "FIX-06",
+      "maps_to": [
+        "AC-012"
+      ],
+      "phase": "R0/R1",
+      "status": "PASS",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": "Linux x86_64 (8 vCPU, ext4) / Python 3.14 / Node 22 / rustc+cargo 1.97.1 / git 2.53.0",
+      "command": "tests/test_tt_build.py::test_declarative_build_inputs_manifest",
+      "observed": "Manifest sha256, allowed_external_roots, artifact_ref digest, max_matches cap, wrong project_id, traversal, and symlink escape all verified.",
+      "evidence": {}
+    },
+    {
+      "id": "FIX-07",
+      "maps_to": [
+        "AC-009",
+        "AC-012"
+      ],
+      "phase": "R0/R1",
+      "status": "PASS",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": "Linux x86_64 (8 vCPU, ext4) / Python 3.14 / Node 22 / rustc+cargo 1.97.1 / git 2.53.0",
+      "command": "tests/test_tt_build.py::test_evidence_missing_tampered_misbound_and_legacy_v1",
+      "observed": "Two runs on same task independently queryable via --receipt <run_id>; cross-task and traversal rejected; timeout/orphan/drift preserved.",
+      "evidence": {}
+    },
+    {
+      "id": "FIX-08",
+      "maps_to": [
+        "AC-001",
+        "AC-014"
+      ],
+      "phase": "R0/R1",
+      "status": "PASS",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": "Linux x86_64 (8 vCPU, ext4) / Python 3.14 / Node 22 / rustc+cargo 1.97.1 / git 2.53.0",
+      "command": "python3 -B tests/test_tt_build.py (14/14 OK)",
+      "observed": "All original test semantics preserved (memory test migrated per v1.1) plus D1/D2/v1-compat/receipt regressions.",
+      "evidence": {}
+    },
+    {
+      "id": "FIX-09",
+      "maps_to": [
+        "AC-010"
+      ],
+      "phase": "R0/R1",
+      "status": "PASS",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": "Linux x86_64 (8 vCPU, ext4) / Python 3.14 / Node 22 / rustc+cargo 1.97.1 / git 2.53.0",
+      "command": "python3 -B tools/bench_tt_build.py --output <private> --jobs-matrix 2,4 --repeats 3 --reserve 1",
+      "observed": "Real Cargo 2-way: shared cold lock_hits=1 (wait 2.064-2.089s), isolated/worktree cold lock_hits=0 and common_build_script_s=1.574-1.600s; artifacts verified.",
+      "evidence": {
+        "docs/evidence/cargo_r1.json": "1391bcb4f9c2a6ee5d5cf38b83f85a60c1b367e3c5fc04015daf969ad0a60f59"
+      }
+    },
+    {
+      "id": "FIX-10",
+      "maps_to": [
+        "AC-011",
+        "AC-013"
+      ],
+      "phase": "R0/R1",
+      "status": "PASS",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": "Linux x86_64 (8 vCPU, ext4) / Python 3.14 / Node 22 / rustc+cargo 1.97.1 / git 2.53.0",
+      "command": "python3 -B tools/bench_tt_build.py --output <private> --jobs-matrix 2,4 --repeats 3 --reserve 1",
+      "observed": "Real Cargo 4-way: shared cold lock_hits=3 (wait 2.037-2.067s), isolated/worktree cold lock_hits=0 and common_build_script_s=1.535-1.579s; CPU reserve=1, disk check active, no memory gate.",
+      "evidence": {
+        "docs/evidence/cargo_r1.json": "1391bcb4f9c2a6ee5d5cf38b83f85a60c1b367e3c5fc04015daf969ad0a60f59"
+      }
+    },
+    {
+      "id": "FIX-11",
+      "maps_to": [
+        "AC-012",
+        "AC-032",
+        "AC-033"
+      ],
+      "phase": "R0/R1",
+      "status": "BLOCKED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": "Linux x86_64 (8 vCPU, ext4) / Python 3.14 / Node 22 / rustc+cargo 1.97.1 / git 2.53.0",
+      "command": "docs/evidence/cargo_r1.json",
+      "observed": "Cold/hot & mutations PASS on real Cargo 1.97.1; sccache is NOT_INSTALLED on this host so sccache A/B remains NOT_TESTED. Offline representative business Rust workspace still pending.",
+      "evidence": {
+        "docs/evidence/cargo_r1.json": "1391bcb4f9c2a6ee5d5cf38b83f85a60c1b367e3c5fc04015daf969ad0a60f59"
+      }
+    },
+    {
+      "id": "COORD-01",
+      "maps_to": [
+        "AC-002",
+        "AC-015"
+      ],
+      "phase": "R2-R6",
+      "status": "NOT_TESTED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": null,
+      "command": null,
+      "observed": "R2 Rust + SQLite read-only projection not yet implemented",
+      "evidence": {}
+    },
+    {
+      "id": "COORD-02",
+      "maps_to": [
+        "AC-016"
+      ],
+      "phase": "R2-R6",
+      "status": "NOT_TESTED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": null,
+      "command": null,
+      "observed": "R2 import cursor/dedup/truncation not yet implemented",
+      "evidence": {}
+    },
+    {
+      "id": "COORD-03",
+      "maps_to": [
+        "AC-017",
+        "AC-022"
+      ],
+      "phase": "R2-R6",
+      "status": "NOT_TESTED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": null,
+      "command": null,
+      "observed": "R2 read-only projection not yet implemented",
+      "evidence": {}
+    },
+    {
+      "id": "COORD-04",
+      "maps_to": [
+        "AC-021"
+      ],
+      "phase": "R2-R6",
+      "status": "NOT_TESTED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": null,
+      "command": null,
+      "observed": "R2/R3 identity & scope enforcement not yet implemented",
+      "evidence": {}
+    },
+    {
+      "id": "COORD-05",
+      "maps_to": [
+        "AC-015",
+        "AC-025"
+      ],
+      "phase": "R2-R6",
+      "status": "NOT_TESTED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": null,
+      "command": null,
+      "observed": "R2 bounded history query benchmark not yet implemented",
+      "evidence": {}
+    },
+    {
+      "id": "COORD-06",
+      "maps_to": [
+        "AC-003",
+        "AC-005"
+      ],
+      "phase": "R2-R6",
+      "status": "NOT_TESTED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": null,
+      "command": null,
+      "observed": "R3 atomic task claim CAS not yet implemented",
+      "evidence": {}
+    },
+    {
+      "id": "COORD-07",
+      "maps_to": [
+        "AC-006"
+      ],
+      "phase": "R2-R6",
+      "status": "NOT_TESTED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": null,
+      "command": null,
+      "observed": "R3 task DAG not yet implemented",
+      "evidence": {}
+    },
+    {
+      "id": "COORD-08",
+      "maps_to": [
+        "AC-007",
+        "AC-009"
+      ],
+      "phase": "R2-R6",
+      "status": "NOT_TESTED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": null,
+      "command": null,
+      "observed": "R3 advisory write_intent not yet implemented",
+      "evidence": {}
+    },
+    {
+      "id": "COORD-09",
+      "maps_to": [
+        "AC-007"
+      ],
+      "phase": "R2-R6",
+      "status": "NOT_TESTED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": null,
+      "command": null,
+      "observed": "R3 shared worktree writer conflict guard not yet implemented",
+      "evidence": {}
+    },
+    {
+      "id": "COORD-10",
+      "maps_to": [
+        "AC-007",
+        "AC-008"
+      ],
+      "phase": "R2-R6",
+      "status": "NOT_TESTED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": null,
+      "command": null,
+      "observed": "R3 overlap normalization not yet implemented",
+      "evidence": {}
+    },
+    {
+      "id": "COORD-11",
+      "maps_to": [
+        "AC-008",
+        "AC-023"
+      ],
+      "phase": "R2-R6",
+      "status": "NOT_TESTED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": null,
+      "command": null,
+      "observed": "R3 epoch fencing & TTL not yet implemented",
+      "evidence": {}
+    },
+    {
+      "id": "COORD-12",
+      "maps_to": [
+        "AC-008",
+        "AC-024"
+      ],
+      "phase": "R2-R6",
+      "status": "NOT_TESTED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": null,
+      "command": null,
+      "observed": "R3 reconciled takeover not yet implemented",
+      "evidence": {}
+    },
+    {
+      "id": "COORD-13",
+      "maps_to": [
+        "AC-007",
+        "AC-027"
+      ],
+      "phase": "R2-R6",
+      "status": "NOT_TESTED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": null,
+      "command": null,
+      "observed": "R3 contract impact & integration gate not yet implemented",
+      "evidence": {}
+    },
+    {
+      "id": "COORD-14",
+      "maps_to": [
+        "AC-009",
+        "AC-027"
+      ],
+      "phase": "R2-R6",
+      "status": "NOT_TESTED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": null,
+      "command": null,
+      "observed": "R3 target tip CAS candidate requeue not yet implemented",
+      "evidence": {}
+    },
+    {
+      "id": "COORD-15",
+      "maps_to": [
+        "AC-017"
+      ],
+      "phase": "R2-R6",
+      "status": "NOT_TESTED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": null,
+      "command": null,
+      "observed": "R3 single-writer migration & rollback not yet implemented",
+      "evidence": {}
+    },
+    {
+      "id": "COORD-16",
+      "maps_to": [
+        "AC-020",
+        "AC-021"
+      ],
+      "phase": "R2-R6",
+      "status": "NOT_TESTED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": null,
+      "command": null,
+      "observed": "R4 shared MCP server not yet implemented",
+      "evidence": {}
+    },
+    {
+      "id": "COORD-17",
+      "maps_to": [
+        "AC-018",
+        "AC-019"
+      ],
+      "phase": "R2-R6",
+      "status": "NOT_TESTED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": null,
+      "command": null,
+      "observed": "R4 mailbox & ACK not yet implemented",
+      "evidence": {}
+    },
+    {
+      "id": "COORD-18",
+      "maps_to": [
+        "AC-018",
+        "AC-022"
+      ],
+      "phase": "R2-R6",
+      "status": "NOT_TESTED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": null,
+      "command": null,
+      "observed": "R4 offline/crash message recovery not yet implemented",
+      "evidence": {}
+    },
+    {
+      "id": "COORD-19",
+      "maps_to": [
+        "AC-004",
+        "AC-034"
+      ],
+      "phase": "R2-R6",
+      "status": "NOT_TESTED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": null,
+      "command": null,
+      "observed": "R4 4-Chief live OpenCode host validation not yet executed",
+      "evidence": {}
+    },
+    {
+      "id": "COORD-20",
+      "maps_to": [
+        "AC-023",
+        "AC-024"
+      ],
+      "phase": "R2-R6",
+      "status": "NOT_TESTED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": null,
+      "command": null,
+      "observed": "R5 transport-loss reconciliation with shared runtime not yet implemented",
+      "evidence": {}
+    },
+    {
+      "id": "COORD-21",
+      "maps_to": [
+        "AC-025",
+        "AC-026"
+      ],
+      "phase": "R2-R6",
+      "status": "NOT_TESTED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": null,
+      "command": null,
+      "observed": "R5 context pack A/B not yet implemented",
+      "evidence": {}
+    },
+    {
+      "id": "COORD-22",
+      "maps_to": [
+        "AC-027"
+      ],
+      "phase": "R2-R6",
+      "status": "NOT_TESTED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": null,
+      "command": null,
+      "observed": "R5 verifier blind-candidate wiring with shared runtime not yet implemented",
+      "evidence": {}
+    },
+    {
+      "id": "COORD-23",
+      "maps_to": [
+        "AC-028"
+      ],
+      "phase": "R2-R6",
+      "status": "NOT_TESTED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": null,
+      "command": null,
+      "observed": "R5 runtime event -> Wiki candidate promotion not yet implemented",
+      "evidence": {}
+    },
+    {
+      "id": "COORD-24",
+      "maps_to": [
+        "AC-029"
+      ],
+      "phase": "R2-R6",
+      "status": "NOT_TESTED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": null,
+      "command": null,
+      "observed": "Existing Wiki scripts pass offline; R5 cross-link integration not yet implemented",
+      "evidence": {}
+    },
+    {
+      "id": "COORD-25",
+      "maps_to": [
+        "AC-026"
+      ],
+      "phase": "R2-R6",
+      "status": "NOT_TESTED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": null,
+      "command": null,
+      "observed": "R5 MAST failure catalog mapping not yet implemented",
+      "evidence": {}
+    },
+    {
+      "id": "COORD-26",
+      "maps_to": [
+        "AC-030",
+        "AC-031"
+      ],
+      "phase": "R2-R6",
+      "status": "NOT_TESTED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": null,
+      "command": null,
+      "observed": "R6 FTS/optional E5 production index not yet implemented",
+      "evidence": {}
+    },
+    {
+      "id": "COORD-27",
+      "maps_to": [
+        "AC-032",
+        "AC-033"
+      ],
+      "phase": "R2-R6",
+      "status": "NOT_TESTED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": null,
+      "command": null,
+      "observed": "R6 full offline install & lockfile audit for new Rust core pending R2",
+      "evidence": {}
+    },
+    {
+      "id": "COORD-28",
+      "maps_to": [
+        "AC-034"
+      ],
+      "phase": "R2-R6",
+      "status": "NOT_TESTED",
+      "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+      "environment": null,
+      "command": null,
+      "observed": "R6 real 4-Chief + 8-role live acceptance not yet executed",
+      "evidence": {}
+    }
+  ]
+}

@@ -1,0 +1,672 @@
+{
+  "schema_version": 1,
+  "recorded_date": "2026-12-28",
+  "baseline_commit": "b7c6a573a83344c18cec18005de387e95797a14f",
+  "raw_report_sha256": "591673f486478f94c982290d77df40702ad188e2c3e568545eb33cdde4efde77",
+  "status": "PASS",
+  "concurrency": "PASS",
+  "sccache_version": "NOT_INSTALLED",
+  "sccache": "NOT_TESTED",
+  "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+  "cargo": "cargo 1.97.1 (c980f4866 2026-06-30)",
+  "git": "git version 2.53.0",
+  "host": {
+    "platform": "linux",
+    "cpu_count": 8,
+    "cpu_affinity": 8,
+    "cgroup_cpu_max": null,
+    "jobs_matrix": [
+      2,
+      4
+    ]
+  },
+  "cpu_reserve": 1,
+  "jobs_per_worker": 1,
+  "memory_admission": "DISABLED (v1.1 spec 0.1)",
+  "checks": [
+    {
+      "command": [
+        "cargo",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "status": "PASS"
+    },
+    {
+      "command": [
+        "cargo",
+        "check",
+        "--workspace",
+        "--locked",
+        "--offline",
+        "-j",
+        "1"
+      ],
+      "sha256": "10d04f0377e6a67f2f14ceaa7f8e2dd981f52811b1034b2788bb1c4358c083d0",
+      "status": "PASS"
+    },
+    {
+      "command": [
+        "cargo",
+        "clippy",
+        "--workspace",
+        "--locked",
+        "--offline",
+        "-j",
+        "1",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "sha256": "e78e4867b29ca33134f6ffcc57bdfa205dd8c9a1fd0d4984ea5ceebf10330214",
+      "status": "PASS"
+    },
+    {
+      "command": [
+        "cargo",
+        "test",
+        "--workspace",
+        "--locked",
+        "--offline",
+        "-j",
+        "1"
+      ],
+      "sha256": "ed0058b9c19a917e1534a8a2df7792533063f05426e20fead6a9401ac98df810",
+      "status": "PASS"
+    }
+  ],
+  "wall": {
+    "shared-2-cold": {
+      "n": 3,
+      "p50_s": 2.1692304220050573,
+      "p95_s": 2.206556785997236
+    },
+    "shared-2-hot": {
+      "n": 3,
+      "p50_s": 0.07691323100152658,
+      "p95_s": 0.10953985699597979
+    },
+    "isolated-2-cold": {
+      "n": 3,
+      "p50_s": 2.495652137004072,
+      "p95_s": 2.6442890979960794
+    },
+    "isolated-2-hot": {
+      "n": 3,
+      "p50_s": 0.4531828639956075,
+      "p95_s": 0.49274870599765563
+    },
+    "worktree-2-cold": {
+      "n": 3,
+      "p50_s": 2.470465885999147,
+      "p95_s": 2.4825664550007787
+    },
+    "worktree-2-hot": {
+      "n": 3,
+      "p50_s": 0.3994917770032771,
+      "p95_s": 0.4116568570025265
+    },
+    "shared-4-cold": {
+      "n": 3,
+      "p50_s": 2.163791635000962,
+      "p95_s": 2.1660872849970474
+    },
+    "shared-4-hot": {
+      "n": 3,
+      "p50_s": 0.0897732760058716,
+      "p95_s": 0.09036722000018926
+    },
+    "isolated-4-cold": {
+      "n": 3,
+      "p50_s": 2.60468159699667,
+      "p95_s": 2.618220096002915
+    },
+    "isolated-4-hot": {
+      "n": 3,
+      "p50_s": 0.4549803970003268,
+      "p95_s": 0.4740337030016235
+    },
+    "worktree-4-cold": {
+      "n": 3,
+      "p50_s": 2.606364741004654,
+      "p95_s": 2.733516102998692
+    },
+    "worktree-4-hot": {
+      "n": 3,
+      "p50_s": 0.47043771899916464,
+      "p95_s": 0.4765845830042963
+    }
+  },
+  "samples": [
+    {
+      "mode": "shared",
+      "workers": 2,
+      "repeat": 0,
+      "cache": "cold",
+      "wall_s": 2.2066,
+      "final_disk_bytes": 18944000,
+      "build_lock_hits": 1,
+      "lock_wait_s": [
+        2.0879
+      ],
+      "max_rss_kib_diagnostic": 127260,
+      "fresh_total": 3,
+      "rebuilt_total": 3
+    },
+    {
+      "mode": "shared",
+      "workers": 2,
+      "repeat": 0,
+      "cache": "hot",
+      "wall_s": 0.0769,
+      "final_disk_bytes": 18944000,
+      "build_lock_hits": 1,
+      "lock_wait_s": [
+        0.0253
+      ],
+      "max_rss_kib_diagnostic": 59080,
+      "fresh_total": 6,
+      "rebuilt_total": 0
+    },
+    {
+      "mode": "isolated",
+      "workers": 2,
+      "repeat": 0,
+      "cache": "cold",
+      "wall_s": 2.6443,
+      "final_disk_bytes": 37879808,
+      "build_lock_hits": 0,
+      "lock_wait_s": [],
+      "max_rss_kib_diagnostic": 124844,
+      "fresh_total": 0,
+      "rebuilt_total": 6,
+      "common_build_script_s": 1.6002
+    },
+    {
+      "mode": "isolated",
+      "workers": 2,
+      "repeat": 0,
+      "cache": "hot",
+      "wall_s": 0.4927,
+      "final_disk_bytes": 37879808,
+      "build_lock_hits": 0,
+      "lock_wait_s": [],
+      "max_rss_kib_diagnostic": 59780,
+      "fresh_total": 6,
+      "rebuilt_total": 0
+    },
+    {
+      "mode": "worktree",
+      "workers": 2,
+      "repeat": 0,
+      "cache": "cold",
+      "wall_s": 2.4826,
+      "final_disk_bytes": 37879808,
+      "build_lock_hits": 0,
+      "lock_wait_s": [],
+      "max_rss_kib_diagnostic": 127700,
+      "fresh_total": 0,
+      "rebuilt_total": 6,
+      "common_build_script_s": 1.5821
+    },
+    {
+      "mode": "worktree",
+      "workers": 2,
+      "repeat": 0,
+      "cache": "hot",
+      "wall_s": 0.4117,
+      "final_disk_bytes": 37879808,
+      "build_lock_hits": 0,
+      "lock_wait_s": [],
+      "max_rss_kib_diagnostic": 59708,
+      "fresh_total": 6,
+      "rebuilt_total": 0
+    },
+    {
+      "mode": "shared",
+      "workers": 4,
+      "repeat": 0,
+      "cache": "cold",
+      "wall_s": 2.1661,
+      "final_disk_bytes": 18944000,
+      "build_lock_hits": 3,
+      "lock_wait_s": [
+        2.0641,
+        2.0643,
+        2.0633
+      ],
+      "max_rss_kib_diagnostic": 127480,
+      "fresh_total": 9,
+      "rebuilt_total": 3
+    },
+    {
+      "mode": "shared",
+      "workers": 4,
+      "repeat": 0,
+      "cache": "hot",
+      "wall_s": 0.0904,
+      "final_disk_bytes": 18944000,
+      "build_lock_hits": 2,
+      "lock_wait_s": [
+        0.0255
+      ],
+      "max_rss_kib_diagnostic": 57600,
+      "fresh_total": 12,
+      "rebuilt_total": 0
+    },
+    {
+      "mode": "isolated",
+      "workers": 4,
+      "repeat": 0,
+      "cache": "cold",
+      "wall_s": 2.6047,
+      "final_disk_bytes": 75759616,
+      "build_lock_hits": 0,
+      "lock_wait_s": [],
+      "max_rss_kib_diagnostic": 127568,
+      "fresh_total": 0,
+      "rebuilt_total": 12,
+      "common_build_script_s": 1.5602
+    },
+    {
+      "mode": "isolated",
+      "workers": 4,
+      "repeat": 0,
+      "cache": "hot",
+      "wall_s": 0.4322,
+      "final_disk_bytes": 75759616,
+      "build_lock_hits": 0,
+      "lock_wait_s": [],
+      "max_rss_kib_diagnostic": 59804,
+      "fresh_total": 12,
+      "rebuilt_total": 0
+    },
+    {
+      "mode": "worktree",
+      "workers": 4,
+      "repeat": 0,
+      "cache": "cold",
+      "wall_s": 2.6064,
+      "final_disk_bytes": 75759616,
+      "build_lock_hits": 0,
+      "lock_wait_s": [],
+      "max_rss_kib_diagnostic": 127724,
+      "fresh_total": 0,
+      "rebuilt_total": 12,
+      "common_build_script_s": 1.5506
+    },
+    {
+      "mode": "worktree",
+      "workers": 4,
+      "repeat": 0,
+      "cache": "hot",
+      "wall_s": 0.4704,
+      "final_disk_bytes": 75759616,
+      "build_lock_hits": 0,
+      "lock_wait_s": [],
+      "max_rss_kib_diagnostic": 59760,
+      "fresh_total": 12,
+      "rebuilt_total": 0
+    },
+    {
+      "mode": "shared",
+      "workers": 2,
+      "repeat": 1,
+      "cache": "cold",
+      "wall_s": 2.1692,
+      "final_disk_bytes": 18944000,
+      "build_lock_hits": 1,
+      "lock_wait_s": [
+        2.0894
+      ],
+      "max_rss_kib_diagnostic": 127344,
+      "fresh_total": 3,
+      "rebuilt_total": 3
+    },
+    {
+      "mode": "shared",
+      "workers": 2,
+      "repeat": 1,
+      "cache": "hot",
+      "wall_s": 0.0727,
+      "final_disk_bytes": 18944000,
+      "build_lock_hits": 1,
+      "lock_wait_s": [
+        0.0255
+      ],
+      "max_rss_kib_diagnostic": 57696,
+      "fresh_total": 6,
+      "rebuilt_total": 0
+    },
+    {
+      "mode": "isolated",
+      "workers": 2,
+      "repeat": 1,
+      "cache": "cold",
+      "wall_s": 2.4585,
+      "final_disk_bytes": 37879808,
+      "build_lock_hits": 0,
+      "lock_wait_s": [],
+      "max_rss_kib_diagnostic": 127744,
+      "fresh_total": 0,
+      "rebuilt_total": 6,
+      "common_build_script_s": 1.5766
+    },
+    {
+      "mode": "isolated",
+      "workers": 2,
+      "repeat": 1,
+      "cache": "hot",
+      "wall_s": 0.371,
+      "final_disk_bytes": 37879808,
+      "build_lock_hits": 0,
+      "lock_wait_s": [],
+      "max_rss_kib_diagnostic": 59748,
+      "fresh_total": 6,
+      "rebuilt_total": 0
+    },
+    {
+      "mode": "worktree",
+      "workers": 2,
+      "repeat": 1,
+      "cache": "cold",
+      "wall_s": 2.4705,
+      "final_disk_bytes": 37879808,
+      "build_lock_hits": 0,
+      "lock_wait_s": [],
+      "max_rss_kib_diagnostic": 127812,
+      "fresh_total": 0,
+      "rebuilt_total": 6,
+      "common_build_script_s": 1.5743
+    },
+    {
+      "mode": "worktree",
+      "workers": 2,
+      "repeat": 1,
+      "cache": "hot",
+      "wall_s": 0.3995,
+      "final_disk_bytes": 37879808,
+      "build_lock_hits": 0,
+      "lock_wait_s": [],
+      "max_rss_kib_diagnostic": 59884,
+      "fresh_total": 6,
+      "rebuilt_total": 0
+    },
+    {
+      "mode": "shared",
+      "workers": 4,
+      "repeat": 1,
+      "cache": "cold",
+      "wall_s": 2.1638,
+      "final_disk_bytes": 18944000,
+      "build_lock_hits": 3,
+      "lock_wait_s": [
+        2.0387,
+        2.062,
+        2.0367
+      ],
+      "max_rss_kib_diagnostic": 127520,
+      "fresh_total": 9,
+      "rebuilt_total": 3
+    },
+    {
+      "mode": "shared",
+      "workers": 4,
+      "repeat": 1,
+      "cache": "hot",
+      "wall_s": 0.0897,
+      "final_disk_bytes": 18944000,
+      "build_lock_hits": 1,
+      "lock_wait_s": [
+        0.0253
+      ],
+      "max_rss_kib_diagnostic": 59844,
+      "fresh_total": 12,
+      "rebuilt_total": 0
+    },
+    {
+      "mode": "isolated",
+      "workers": 4,
+      "repeat": 1,
+      "cache": "cold",
+      "wall_s": 2.6182,
+      "final_disk_bytes": 75759616,
+      "build_lock_hits": 0,
+      "lock_wait_s": [],
+      "max_rss_kib_diagnostic": 127736,
+      "fresh_total": 0,
+      "rebuilt_total": 12,
+      "common_build_script_s": 1.5349
+    },
+    {
+      "mode": "isolated",
+      "workers": 4,
+      "repeat": 1,
+      "cache": "hot",
+      "wall_s": 0.455,
+      "final_disk_bytes": 75759616,
+      "build_lock_hits": 0,
+      "lock_wait_s": [],
+      "max_rss_kib_diagnostic": 59744,
+      "fresh_total": 12,
+      "rebuilt_total": 0
+    },
+    {
+      "mode": "worktree",
+      "workers": 4,
+      "repeat": 1,
+      "cache": "cold",
+      "wall_s": 2.7335,
+      "final_disk_bytes": 75759616,
+      "build_lock_hits": 0,
+      "lock_wait_s": [],
+      "max_rss_kib_diagnostic": 127380,
+      "fresh_total": 0,
+      "rebuilt_total": 12,
+      "common_build_script_s": 1.5786
+    },
+    {
+      "mode": "worktree",
+      "workers": 4,
+      "repeat": 1,
+      "cache": "hot",
+      "wall_s": 0.4396,
+      "final_disk_bytes": 75759616,
+      "build_lock_hits": 0,
+      "lock_wait_s": [],
+      "max_rss_kib_diagnostic": 59792,
+      "fresh_total": 12,
+      "rebuilt_total": 0
+    },
+    {
+      "mode": "shared",
+      "workers": 2,
+      "repeat": 2,
+      "cache": "cold",
+      "wall_s": 2.136,
+      "final_disk_bytes": 18944000,
+      "build_lock_hits": 1,
+      "lock_wait_s": [
+        2.0641
+      ],
+      "max_rss_kib_diagnostic": 127672,
+      "fresh_total": 3,
+      "rebuilt_total": 3
+    },
+    {
+      "mode": "shared",
+      "workers": 2,
+      "repeat": 2,
+      "cache": "hot",
+      "wall_s": 0.1095,
+      "final_disk_bytes": 18944000,
+      "build_lock_hits": 1,
+      "lock_wait_s": [
+        0.0252
+      ],
+      "max_rss_kib_diagnostic": 57868,
+      "fresh_total": 6,
+      "rebuilt_total": 0
+    },
+    {
+      "mode": "isolated",
+      "workers": 2,
+      "repeat": 2,
+      "cache": "cold",
+      "wall_s": 2.4957,
+      "final_disk_bytes": 37879808,
+      "build_lock_hits": 0,
+      "lock_wait_s": [],
+      "max_rss_kib_diagnostic": 126068,
+      "fresh_total": 0,
+      "rebuilt_total": 6,
+      "common_build_script_s": 1.5854
+    },
+    {
+      "mode": "isolated",
+      "workers": 2,
+      "repeat": 2,
+      "cache": "hot",
+      "wall_s": 0.4532,
+      "final_disk_bytes": 37879808,
+      "build_lock_hits": 0,
+      "lock_wait_s": [],
+      "max_rss_kib_diagnostic": 59764,
+      "fresh_total": 6,
+      "rebuilt_total": 0
+    },
+    {
+      "mode": "worktree",
+      "workers": 2,
+      "repeat": 2,
+      "cache": "cold",
+      "wall_s": 2.423,
+      "final_disk_bytes": 37879808,
+      "build_lock_hits": 0,
+      "lock_wait_s": [],
+      "max_rss_kib_diagnostic": 127628,
+      "fresh_total": 0,
+      "rebuilt_total": 6,
+      "common_build_script_s": 1.5777
+    },
+    {
+      "mode": "worktree",
+      "workers": 2,
+      "repeat": 2,
+      "cache": "hot",
+      "wall_s": 0.3694,
+      "final_disk_bytes": 37879808,
+      "build_lock_hits": 0,
+      "lock_wait_s": [],
+      "max_rss_kib_diagnostic": 59836,
+      "fresh_total": 6,
+      "rebuilt_total": 0
+    },
+    {
+      "mode": "shared",
+      "workers": 4,
+      "repeat": 2,
+      "cache": "cold",
+      "wall_s": 2.1404,
+      "final_disk_bytes": 18944000,
+      "build_lock_hits": 3,
+      "lock_wait_s": [
+        2.0646,
+        2.0643,
+        2.0669
+      ],
+      "max_rss_kib_diagnostic": 127232,
+      "fresh_total": 9,
+      "rebuilt_total": 3
+    },
+    {
+      "mode": "shared",
+      "workers": 4,
+      "repeat": 2,
+      "cache": "hot",
+      "wall_s": 0.0898,
+      "final_disk_bytes": 18944000,
+      "build_lock_hits": 2,
+      "lock_wait_s": [
+        0.0252
+      ],
+      "max_rss_kib_diagnostic": 58360,
+      "fresh_total": 12,
+      "rebuilt_total": 0
+    },
+    {
+      "mode": "isolated",
+      "workers": 4,
+      "repeat": 2,
+      "cache": "cold",
+      "wall_s": 2.5405,
+      "final_disk_bytes": 75759616,
+      "build_lock_hits": 0,
+      "lock_wait_s": [],
+      "max_rss_kib_diagnostic": 127844,
+      "fresh_total": 0,
+      "rebuilt_total": 12,
+      "common_build_script_s": 1.5599
+    },
+    {
+      "mode": "isolated",
+      "workers": 4,
+      "repeat": 2,
+      "cache": "hot",
+      "wall_s": 0.474,
+      "final_disk_bytes": 75759616,
+      "build_lock_hits": 0,
+      "lock_wait_s": [],
+      "max_rss_kib_diagnostic": 59848,
+      "fresh_total": 12,
+      "rebuilt_total": 0
+    },
+    {
+      "mode": "worktree",
+      "workers": 4,
+      "repeat": 2,
+      "cache": "cold",
+      "wall_s": 2.5996,
+      "final_disk_bytes": 75759616,
+      "build_lock_hits": 0,
+      "lock_wait_s": [],
+      "max_rss_kib_diagnostic": 127636,
+      "fresh_total": 0,
+      "rebuilt_total": 12,
+      "common_build_script_s": 1.556
+    },
+    {
+      "mode": "worktree",
+      "workers": 4,
+      "repeat": 2,
+      "cache": "hot",
+      "wall_s": 0.4766,
+      "final_disk_bytes": 75759616,
+      "build_lock_hits": 0,
+      "lock_wait_s": [],
+      "max_rss_kib_diagnostic": 59672,
+      "fresh_total": 12,
+      "rebuilt_total": 0
+    }
+  ],
+  "mutations_verified": [
+    "changed",
+    "feature",
+    "original"
+  ],
+  "limitations": [
+    "nearest-rank wall p50/p95",
+    "cold = empty target, OS cache retained",
+    "fresh/rebuilt = Cargo artifacts, not sccache",
+    "disk = final allocated bytes incl. hard links, RSS = diagnostic per child wait4 KiB (not enforced)",
+    "lock_notice_to_exit_s = first poll with lock message to exit; exact time inside Cargo lock unknown",
+    "interval_ns records build.rs (intentional 1600ms sleep for concurrency observation), reused on hot runs, host wall clock",
+    "Probe build.rs sleeps 1600ms solely to observe lock vs overlap; not a production Rust workspace speedup benchmark.",
+    "Shared target finished slightly earlier in wall time for identical-source probe because waiting workers reused the first output; isolated/worktree proved true zero-lock overlap and independent OUT_DIR/artifacts.",
+    "sccache not installed on this host; sccache A/B remains NOT_TESTED."
+  ]
+}

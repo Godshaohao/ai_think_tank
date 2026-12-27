@@ -37,3 +37,33 @@ jobs:
           cargo clippy --workspace --all-targets --locked --offline -- -D warnings
           cargo test --workspace --locked --offline
       - run: git diff --check
+  cargo-concurrency-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Run 2-way or 4-way Cargo concurrency check when runner capacity permits
+        run: |
+          CPUS=$(nproc)
+          echo "Runner CPUs: $CPUS"
+          if ! command -v cargo >/dev/null || ! command -v rustc >/dev/null; then
+            echo "::warning::cargo-concurrency BLOCKED (no preinstalled Rust/Cargo); matrix remains NOT_TESTED"
+            exit 0
+          fi
+          if [ "$CPUS" -ge 5 ]; then
+            python3 -B tools/bench_tt_build.py --output "${RUNNER_TEMP}/tt-bench-4way" --jobs-matrix 2,4 --repeats 3 --reserve 1
+          elif [ "$CPUS" -ge 3 ]; then
+            echo "::notice::Only $CPUS CPUs available; running 2-way smoke only (4-way remains NOT_TESTED)"
+            python3 -B tools/bench_tt_build.py --output "${RUNNER_TEMP}/tt-bench-2way" --jobs-matrix 2 --repeats 3 --reserve 1
+          else
+            echo "::warning::Only $CPUS CPUs available; 2-way/4-way concurrency NOT_TESTED on hosted runner"
+          fi
+      - name: Upload public fixture benchmark report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tt-bench-report
+          if-no-files-found: ignore
+          path: ${{ runner.temp }}/tt-bench-*/report.json

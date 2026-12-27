@@ -68,8 +68,7 @@ class Manager(unittest.TestCase):
         self.git('add', '.')
         self.git('commit', '-qm', 'fixture')
         self.cpu = min(4, len(os.sched_getaffinity(0)))
-        self.call('init', '--cpu', str(self.cpu), '--reserve', '0', '--memory-mib', '1024',
-                  '--disk-mib', '1')
+        self.call('init', '--cpu', str(self.cpu), '--reserve', '0', '--disk-mib', '1')
         self.register('a')
         self.args = ['--', 'cargo', 'test', '-p', 'parser', '--locked']
 
@@ -97,7 +96,7 @@ class Manager(unittest.TestCase):
         return self.finish(self.spawn(*args), code)
 
     def launch(self, task='a', *opts):
-        return self.spawn('run', '--task', task, '--memory-mib', '256', *opts, *self.args)
+        return self.spawn('run', '--task', task, *opts, *self.args)
 
     def wait_running(self):
         for _ in range(60):
@@ -172,17 +171,194 @@ class Manager(unittest.TestCase):
         self.assertEqual(self.call('reclaim', '--dry-run')['slots'][row['slot']], 'REVIEW')
         self.assertTrue((self.root / 'Cargo.lock').exists())
 
-    def test_memory_and_disk(self):
+    def test_no_memory_admission_and_disk_cpu_limits(self):
+        # Deprecated --memory-mib (even absurdly huge) must be accepted and ignored
+        alt_home = self.base / 'alt-state'
+        alt_env = dict(self.env, TT_BUILD_HOME=str(alt_home))
+        proc = subprocess.run(
+            [sys.executable, '-B', str(TOOLS / 'tt'), 'build', 'init',
+             '--cpu', str(self.cpu), '--reserve', '0', '--memory-mib', '999999999', '--disk-mib', '1'],
+            cwd=self.base, env=alt_env, capture_output=True, text=True, check=True,
+        )
+        init_res = json.loads(proc.stdout)
+        self.assertEqual(init_res['status'], 'READY')
+        self.assertIn('--memory-mib', init_res.get('deprecated_ignored', []))
+        self.assertNotIn('memory_mib', json.loads((alt_home / 'registry.json').read_text()))
+
+        # Legacy registry.json with memory_mib still loads and ignores memory quota
+        reg = self.home / 'registry.json'
+        reg_data = json.loads(reg.read_text())
+        reg_data['memory_mib'] = 1  # tiny legacy quota must NOT block run
+        reg.write_text(json.dumps(reg_data))
         self.register('b')
-        (self.root / 'delay').write_text('1')
-        p = self.spawn('run', '--task', 'a', *self.args)
+        (self.root / 'delay').write_text('0.8')
+        p = self.spawn('run', '--task', 'a', '--memory-mib', '99999999', *self.args)
         self.wait_running()
-        blocked = self.finish(self.launch('b', '--timeout', '.05'), 2)
-        self.assertIn('memory_budget' if self.cpu > 1 else 'cpu_budget', blocked['wait_reasons'])
-        self.finish(p)
-        reg = self.home/'registry.json'
-        reg.write_text(json.dumps(dict(json.loads(reg.read_text()), disk_mib=10**12)))
+        if self.cpu > 1:
+            second = self.finish(self.launch('b', '--timeout', '5'))
+            self.assertEqual(second['execution_status'], 'PASS')
+            self.assertNotIn('memory_budget', second['wait_reasons'])
+        else:
+            blocked = self.finish(self.launch('b', '--timeout', '.05'), 2)
+            self.assertIn('cpu_budget', blocked['wait_reasons'])
+        first = self.finish(p)
+        self.assertEqual(first['execution_status'], 'PASS')
+        self.assertIn('--memory-mib', first.get('deprecated_ignored', []))
+
+        # Disk lower bound must still block admission
+        reg_data = json.loads(reg.read_text())
+        reg_data['disk_mib'] = 10**12
+        reg.write_text(json.dumps(reg_data))
         self.assertIn('low_disk', self.finish(self.launch('b', '--timeout', '.05'), 2)['wait_reasons'])
+
+    def test_evidence_missing_tampered_misbound_and_legacy_v1(self):
+        first = self.finish(self.launch())
+        self.assertEqual(first['schema_version'], 2)
+        self.assertEqual(first['execution_status'], 'PASS')
+        self.assertEqual(first['candidate_status'], 'MATCH')
+        self.assertEqual(first['evidence_status'], 'VERIFIED')
+        self.assertTrue(first['acceptance_eligible'])
+
+        log_path = Path(first['log'])
+        orig_log = log_path.read_text()
+
+        # D1: deleted log -> execution_status stays PASS, evidence MISSING, not eligible
+        log_path.unlink()
+        st_missing = self.call('status', '--task', 'a')
+        self.assertEqual(st_missing['execution_status'], 'PASS')
+        self.assertEqual(st_missing['evidence_status'], 'MISSING')
+        self.assertFalse(st_missing['acceptance_eligible'])
+        self.assertEqual(st_missing['status'], 'UNKNOWN')
+
+        # Tampered log -> evidence MISMATCH
+        log_path.write_text(orig_log + 'tampered\n')
+        st_tampered = self.call('status', '--task', 'a')
+        self.assertEqual(st_tampered['execution_status'], 'PASS')
+        self.assertEqual(st_tampered['evidence_status'], 'MISMATCH')
+        self.assertFalse(st_tampered['acceptance_eligible'])
+        self.assertEqual(st_tampered['status'], 'UNKNOWN')
+
+        # Restore valid log -> verified again
+        log_path.write_text(orig_log)
+        st_restored = self.call('status', '--task', 'a')
+        self.assertEqual(st_restored['evidence_status'], 'VERIFIED')
+        self.assertTrue(st_restored['acceptance_eligible'])
+
+        # Run a second time on same task; verify exact receipt lookup preserves first run
+        second = self.finish(self.launch())
+        self.assertNotEqual(first['run_id'], second['run_id'])
+        exact_first = self.call('status', '--task', 'a', '--receipt', first['run_id'])
+        self.assertEqual(exact_first['receipt_id'], first['run_id'])
+        self.assertEqual(exact_first['evidence_status'], 'VERIFIED')
+        # Wrong task / traversal rejected
+        self.register('b')
+        self.call('status', '--task', 'b', '--receipt', first['run_id'], code=2)
+        self.call('status', '--task', 'a', '--receipt', '../registry', code=2)
+
+        # Misbound log in receipt JSON -> MISMATCH
+        receipt_path = self.home / 'runs' / (first['run_id'] + '.json')
+        rdata = json.loads(receipt_path.read_text())
+        rdata['log'] = second['log']
+        receipt_path.write_text(json.dumps(rdata))
+        st_misbound = self.call('status', '--task', 'a', '--receipt', first['run_id'])
+        self.assertEqual(st_misbound['evidence_status'], 'MISMATCH')
+        self.assertFalse(st_misbound['acceptance_eligible'])
+
+        # Legacy v1 receipt (no schema_version=2) -> recorded_status PASS, not acceptance_eligible
+        receipt2_path = self.home / 'runs' / (second['run_id'] + '.json')
+        r2 = json.loads(receipt2_path.read_text())
+        r2.pop('schema_version', None)
+        r2.pop('execution_status', None)
+        r2.pop('evidence_refs', None)
+        receipt2_path.write_text(json.dumps(r2))
+        st_legacy = self.call('status', '--task', 'a')
+        self.assertEqual(st_legacy['recorded_status'], 'PASS')
+        self.assertEqual(st_legacy['execution_status'], 'PASS')
+        self.assertFalse(st_legacy['acceptance_eligible'])
+        self.assertEqual(st_legacy['status'], 'UNKNOWN')
+
+    def test_declarative_build_inputs_manifest(self):
+        # D2: git-ignored generated input tracked explicitly via operator manifest
+        exclude = self.root / '.git' / 'info' / 'exclude'
+        exclude.write_text('generated.cfg\ngenerated/\n')
+        gen_cfg = self.root / 'generated.cfg'
+        gen_cfg.write_text('v1\n')
+        gen_dir = self.root / 'generated'
+        gen_dir.mkdir()
+        (gen_dir / 'a.rs').write_text('const A: u32 = 1;\n')
+
+        manifest = self.base / 'inputs.json'
+        ext_root = self.base / 'ext'
+        ext_root.mkdir()
+        (ext_root / 'ext.dat').write_text('ext-v1\n')
+        manifest_obj = {
+            'schema_version': 1,
+            'project_id': 'demo',
+            'allowed_external_roots': [str(ext_root)],
+            'inputs': [
+                {'kind': 'file', 'path': 'generated.cfg', 'required': True},
+                {'kind': 'glob', 'path': 'generated/*.rs', 'required': True, 'max_matches': 2},
+                {'kind': 'file', 'path': 'ext.dat', 'external_root': str(ext_root), 'required': True},
+                {'kind': 'artifact_ref', 'id': 'gen-v1', 'sha256': 'a' * 64},
+            ],
+        }
+        manifest.write_text(json.dumps(manifest_obj))
+        self.register('dec', options=['--inputs-manifest', str(manifest)])
+
+        first = self.finish(self.launch('dec'))
+        self.assertEqual(first['declared_inputs_status'], 'DECLARED')
+        self.assertTrue(first['acceptance_eligible'])
+
+        # Modifying git-ignored generated.cfg MUST turn status STALE
+        gen_cfg.write_text('v2\n')
+        st_stale = self.call('status', '--task', 'dec')
+        self.assertEqual(st_stale['candidate_status'], 'STALE')
+        self.assertEqual(st_stale['status'], 'STALE')
+        self.assertFalse(st_stale['acceptance_eligible'])
+
+        # Restore -> MATCH again
+        gen_cfg.write_text('v1\n')
+        self.assertEqual(self.call('status', '--task', 'dec')['candidate_status'], 'MATCH')
+
+        # Adding a glob member MUST turn status STALE
+        (gen_dir / 'b.rs').write_text('const B: u32 = 2;\n')
+        self.assertEqual(self.call('status', '--task', 'dec')['candidate_status'], 'STALE')
+        # Exceeding max_matches=2 MUST turn status UNKNOWN / block run
+        (gen_dir / 'c.rs').write_text('const C: u32 = 3;\n')
+        self.assertEqual(self.call('status', '--task', 'dec')['candidate_status'], 'UNKNOWN')
+        self.finish(self.launch('dec'), 2)
+        (gen_dir / 'b.rs').unlink()
+        (gen_dir / 'c.rs').unlink()
+
+        # Deleting required ignored file -> UNKNOWN & run blocked
+        gen_cfg.unlink()
+        self.assertEqual(self.call('status', '--task', 'dec')['candidate_status'], 'UNKNOWN')
+        self.finish(self.launch('dec'), 2)
+        gen_cfg.write_text('v1\n')
+
+        # Changing external artifact_ref hash in manifest -> STALE when checking first receipt
+        manifest_obj['inputs'][3]['sha256'] = 'b' * 64
+        manifest.write_text(json.dumps(manifest_obj))
+        self.assertEqual(self.call('status', '--task', 'dec', '--receipt', first['run_id'])['candidate_status'], 'STALE')
+
+        # Security negatives: traversal, wrong project_id, symlink escape
+        bad_manifest = self.base / 'bad_inputs.json'
+        bad_manifest.write_text(json.dumps({
+            'schema_version': 1, 'project_id': 'other',
+            'inputs': [{'kind': 'file', 'path': '../escape', 'required': True}],
+        }))
+        self.register('badm', options=['--inputs-manifest', str(bad_manifest)], code=2)
+
+        sym_manifest = self.base / 'sym_inputs.json'
+        outside = self.base / 'secret.txt'
+        outside.write_text('nope')
+        esc_link = self.root / 'escape_link.cfg'
+        esc_link.symlink_to(outside)
+        sym_manifest.write_text(json.dumps({
+            'schema_version': 1, 'project_id': 'demo',
+            'inputs': [{'kind': 'file', 'path': 'escape_link.cfg', 'required': True}],
+        }))
+        self.register('symm', options=['--inputs-manifest', str(sym_manifest)], code=2)
 
     def test_kill_orphan_and_reconcile(self):
         (self.root / 'delay').write_text('1.4')

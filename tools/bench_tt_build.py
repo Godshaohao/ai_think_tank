@@ -102,11 +102,14 @@ def inspect_record(row, root, extra=False):
 def managed(root, env, task, extra=False):
     features = ["--features", "extra"] if extra else []
     start = time.time_ns()
-    reply = tt(root, env, "run", "--task", task, "--jobs", "1", "--memory-mib", "256",
+    reply = tt(root, env, "run", "--task", task, "--jobs", "1",
                "--timeout", "120", "--", *TEST, *features)
     row = json.loads(reply)
     row.update(invoked_ns=start, returned_ns=time.time_ns())
     inspect_record(row, root, extra)
+    require(row.get("schema_version") == 2, "expected receipt schema_version=2")
+    require(row.get("evidence_status") == "VERIFIED", "expected VERIFIED evidence")
+    require(row.get("acceptance_eligible") is True, "expected acceptance_eligible=true")
     require(not row["build_lock"] and "build_lock" not in row["reasons"], "isolated output lock")
     require(row["commit"] == command(root, env, "git", "rev-parse", "HEAD"), "candidate mismatch")
     return row
@@ -243,15 +246,36 @@ def exercise(report, out, args):
             report[tool] = command(out, env, tool, "--version")
         except ValueError as e:
             raise Blocked(str(e)) from e
-    if not sys.platform.startswith("linux") or len(os.sched_getaffinity(0)) < 4 + args.reserve:
-        raise Blocked("need Linux with four available CPUs in addition to the reserve")
+    sccache = shutil.which("sccache")
+    if sccache:
+        try:
+            report["sccache_version"] = command(out, env, sccache, "--version")
+        except ValueError:
+            report["sccache_version"] = "UNKNOWN"
+    else:
+        report["sccache_version"] = "NOT_INSTALLED"
+    jobs_list = [int(x) for x in args.jobs_matrix.split(",") if x.strip()]
+    max_workers = max(jobs_list)
+    cpu_affinity = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    cpu_max_path = Path("/sys/fs/cgroup/cpu.max")
+    cgroup_cpu_max = cpu_max_path.read_text().strip() if cpu_max_path.exists() else None
+    report["host"] = dict(
+        platform=sys.platform,
+        cpu_count=os.cpu_count(),
+        cpu_affinity=cpu_affinity,
+        cgroup_cpu_max=cgroup_cpu_max,
+        disk_free_bytes=shutil.disk_usage(out).free,
+        jobs_matrix=jobs_list,
+    )
+    if not sys.platform.startswith("linux") or cpu_affinity < max_workers + args.reserve:
+        raise Blocked(f"need Linux with {max_workers} available CPUs in addition to the reserve (have {cpu_affinity})")
     if shutil.disk_usage(out).free < 3 * 1024**3:
         raise Blocked("need at least 3 GiB free for retained evidence")
     roots = inputs(out, env)
     report["fixture"] = {str(p.relative_to(roots[0])): digest(p) for p in roots[0].rglob("*")
                          if p.is_file() and ".git" not in p.parts}
-    tt(out, env, "init", "--cpu", str(4 + args.reserve), "--reserve", str(args.reserve),
-       "--memory-mib", "2048", "--disk-mib", "64")
+    tt(out, env, "init", "--cpu", str(max_workers + args.reserve), "--reserve", str(args.reserve),
+       "--disk-mib", "64")
     report["checks"] = []
     for action in ("fmt", "check", "clippy", "test"):
         argv = ["cargo", action]
@@ -271,11 +295,11 @@ def exercise(report, out, args):
         report["checks"].append(dict(command=argv, log=str(log), sha256=digest(log), status=status))
         require(status != "FAIL", f"offline Rust check failed: {log}")
     for repeat in range(args.repeats):
-        for jobs in (2, 4):
+        for jobs in jobs_list:
             for mode in ("shared", "isolated", "worktree"):
                 batch(report, roots, env, mode, jobs, repeat, out)
     mutations(report, roots, env)
-    report["concurrency"] = "PASS"
+    report["concurrency"] = "PASS" if 4 in jobs_list else "SMOKE_PASS_NOT_4WAY"
     if any(c["status"] == "BLOCKED" for c in report["checks"]):
         raise Blocked("concurrency passed but one or more Rust checks lack components")
 
@@ -285,9 +309,14 @@ def main():
     parser.add_argument("--output", required=True, type=Path, help="new local directory")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--reserve", type=int, default=1)
+    parser.add_argument("--jobs-matrix", default="2,4",
+                        help="comma-separated worker counts (default: 2,4; use 2 for smoke only)")
     args = parser.parse_args()
     if args.repeats < 3 or args.reserve < 1:
         parser.error("require --repeats >= 3 and --reserve >= 1")
+    jobs_list = [int(x) for x in args.jobs_matrix.split(",") if x.strip()]
+    if not jobs_list or any(j not in (2, 4) for j in jobs_list):
+        parser.error("--jobs-matrix must contain 2 and/or 4")
     os.umask(0o077)
     out = args.output.parent.resolve() / args.output.name
     try:
@@ -295,13 +324,13 @@ def main():
     except OSError as exc:
         parser.error(str(exc))
     report = dict(samples=[], concurrency="NOT_TESTED", sccache="NOT_TESTED",
-                  cpu_reserve=args.reserve, memory_mib=2048, jobs_per_worker=1,
+                  cpu_reserve=args.reserve, jobs_per_worker=1,
                   limitations=["nearest-rank wall p50/p95", "cold = empty target, OS cache retained",
                                "fresh/rebuilt = Cargo artifacts, not sccache",
-                               "disk = final allocated bytes incl. hard links, RSS = per child wait4 KiB",
+                               "disk = final allocated bytes incl. hard links, RSS = diagnostic per child wait4 KiB (not enforced)",
                                "lock_notice_to_exit_s = first poll with lock message to exit; "
                                "exact time inside Cargo lock unknown",
-                               "interval_ns records build.rs, reused on hot runs, host wall clock"])
+                               "interval_ns records build.rs (intentional 1600ms sleep for concurrency observation), reused on hot runs, host wall clock"])
     try:
         exercise(report, out, args)
         report["status"] = "PASS"

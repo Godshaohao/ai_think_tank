@@ -10,7 +10,7 @@ import stat
 import tempfile
 import time
 
-from .project import digest, environment, ident, require
+from .project import digest, environment, ident, load_inputs_manifest, require
 
 CONTROL_DIRS = ('slots', 'locks', 'active', 'runs', 'latest')
 
@@ -70,30 +70,35 @@ def gate(home):
 
 
 def host_limits():
+    """Return available logical CPU count (affinity capped by cgroup cpu.max when readable).
+
+    Memory is intentionally NOT read or enforced as an admission limit (v1.1 spec 0.1).
+    """
     cpu = len(os.sched_getaffinity(0))
-    mem = int(Path('/proc/meminfo').read_text().split()[1]) // 1024
-    for key in ('cpu.max', 'memory.max'):
-        path = Path('/sys/fs/cgroup') / key
-        if path.exists():
-            raw = path.read_text().split()
-            if raw[0] != 'max':
-                if key == 'cpu.max':
-                    cpu = min(cpu, max(1, int(raw[0]) // int(raw[1])))
-                else:
-                    mem = min(mem, int(raw[0]) // 1048576)
-    return cpu, mem
+    cpu_max = Path('/sys/fs/cgroup/cpu.max')
+    if cpu_max.exists():
+        try:
+            raw = cpu_max.read_text().split()
+            if len(raw) >= 2 and raw[0] != 'max':
+                cpu = min(cpu, max(1, int(raw[0]) // int(raw[1])))
+        except (OSError, ValueError, ZeroDivisionError):
+            pass
+    return cpu
 
 
 def initialize(home, args):
-    cpu, mem = host_limits()
-    require(0 <= args.reserve < args.cpu <= cpu and 0 < args.memory_mib <= mem
-            and args.disk_mib > 0, 'invalid budget or exceeds host capacity')
+    cpu = host_limits()
+    require(0 <= args.reserve < args.cpu <= cpu and args.disk_mib > 0,
+            'invalid budget or exceeds host capacity')
     require(not (home / 'registry.json').exists(), 'already initialized')
     for entry in CONTROL_DIRS:
         private(home / entry)
     save(home / 'registry.json', dict(version=1, cpu=args.cpu, reserve=args.reserve,
-                                     memory_mib=args.memory_mib, disk_mib=args.disk_mib, tasks={}))
-    return dict(status='READY', home=str(home), jobs=args.cpu-args.reserve)
+                                     disk_mib=args.disk_mib, tasks={}))
+    result = dict(status='READY', home=str(home), jobs=args.cpu - args.reserve)
+    if getattr(args, 'memory_mib', None) is not None:
+        result['deprecated_ignored'] = ['--memory-mib']
+    return result
 
 
 def register(home, registry, args, row):
@@ -102,8 +107,13 @@ def register(home, registry, args, row):
     require(not root.is_relative_to(home) and not home.is_relative_to(root), 'keep home outside projects')
     require(not args.candidate or re.fullmatch(r'[a-f0-9]{40}|[a-f0-9]{64}', args.candidate),
             'candidate must be full commit ID')
+    project = ident(args.project)
     row['trusted_env'] = digest(environment(root))
-    row.update(project=ident(args.project), candidate=args.candidate)
+    row.update(project=project, candidate=args.candidate)
+    manifest_arg = getattr(args, 'inputs_manifest', None)
+    if manifest_arg is not None:
+        declared = load_inputs_manifest(manifest_arg, root, project)
+        row['inputs_manifest'] = declared['inputs_manifest']
     for other in registry['tasks'].values():
         require((row['project'] == other['project']) == (row['common'] == other['common']),
                 'inconsistent project identity')
@@ -129,11 +139,9 @@ def admit(home, registry, row):
         used = active(home)
         if any(r['slot'] == row['slot'] for r in used):
             return None, 'slot_busy'
-        cpu, mem = host_limits()
+        cpu = host_limits()
         if sum(r['jobs'] for r in used) + row['jobs'] > min(cpu, registry['cpu']) - registry['reserve']:
             return None, 'cpu_budget'
-        if sum(r['memory_mib'] for r in used) + row['memory_mib'] > min(mem, registry['memory_mib']):
-            return None, 'memory_budget'
         if shutil.disk_usage(home).free < registry['disk_mib'] * 1048576:
             return None, 'low_disk'
         fd = take(home / 'locks' / key)
@@ -141,7 +149,7 @@ def admit(home, registry, row):
             return None, 'slot_busy'
         try:
             save(home / 'active' / (key + '.json'), {k: row[k] for k in
-                 ('slot', 'task', 'run_id', 'jobs', 'memory_mib', 'project')})
+                 ('slot', 'task', 'run_id', 'jobs', 'project')})
         except BaseException:
             os.close(fd)
             raise
@@ -157,17 +165,34 @@ def create_slot(home, row):
     return path
 
 
-def status(home, task):
+def status(home, task, receipt_id=None):
     running = active(home)
-    latest = home / 'latest' / (task + '.json')
-    if not latest.exists():
-        return dict(task=task, status='REGISTERED')
-    run_id = load(latest)['run_id']
-    row = load(home / 'runs' / (ident(run_id) + '.json'))
-    if row['status'] == 'RUNNING' and not any(r['run_id'] == run_id for r in running):
-        row['status'] = 'UNKNOWN'
-    if row['status'] == 'QUEUED' and not Path(f"/proc/{row['pid']}").exists():
-        row['status'] = 'UNKNOWN'
+    if receipt_id is not None:
+        rid = ident(receipt_id)
+        receipt_path = home / 'runs' / (rid + '.json')
+        require(receipt_path.is_file() and not receipt_path.is_symlink(), 'unknown receipt')
+        row = load(receipt_path)
+        require(row.get('task') == task, 'receipt does not belong to requested task')
+        run_id = rid
+    else:
+        latest = home / 'latest' / (task + '.json')
+        if not latest.exists():
+            return dict(task=task, status='REGISTERED', execution_status='REGISTERED',
+                        candidate_status='UNKNOWN', evidence_status='UNKNOWN',
+                        acceptance_eligible=False)
+        run_id = ident(load(latest)['run_id'])
+        receipt_path = home / 'runs' / (run_id + '.json')
+        require(receipt_path.is_file() and not receipt_path.is_symlink(), 'missing receipt record')
+        row = load(receipt_path)
+    recorded = row.get('execution_status') or row.get('status')
+    row['recorded_status'] = recorded
+    exec_status = recorded
+    if exec_status == 'RUNNING' and not any(r['run_id'] == run_id for r in running):
+        exec_status = 'UNKNOWN'
+    if exec_status == 'QUEUED' and not Path(f"/proc/{row.get('pid')}").exists():
+        exec_status = 'UNKNOWN'
+    row['execution_status'] = exec_status
+    row['status'] = exec_status
     row['active'] = [r for r in running if r['task'] == task]
     return row
 
