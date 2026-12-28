@@ -28,11 +28,22 @@ from .store import (
     task_list,
     task_show,
 )
+from .tasks import (
+    claim_coord_task,
+    dag_status,
+    declare_write_intent,
+    list_decision_refs,
+    project_decision_ref,
+    register_coord_task,
+    transition_coord_task,
+)
 
 ERROR_STATUSES = {
     'EVENT_ID_CONFLICT',
     'CONFLICT_REWRITE',
     'RECEIPT_CONFLICT',
+    'DECISION_CONFLICT',
+    'SHARED_WORKTREE_CONFLICT',
     'MIGRATION_REQUIRED',
     'BLOCKED_DUPLICATE_PROJECT_COMMON_DIR',
     'BLOCKED',
@@ -108,6 +119,38 @@ def parse_coord_args(argv):
     ev.add_argument('--after-seq', type=int, default=0)
     ev.add_argument('--limit', type=int, default=20)
 
+    # R3 opt-in atomic coordination task / DAG / write_intent
+    ct = actions.add_parser('coord-task', allow_abbrev=False)
+    ct.add_argument('sub', choices=['register', 'claim', 'transition', 'dag', 'intent'])
+    ct.add_argument('--project', required=True)
+    ct.add_argument('--task', default=None)
+    ct.add_argument('--goal', default=None)
+    ct.add_argument('--plan-version', type=int, default=1)
+    ct.add_argument('--depends-on', action='append', default=[])
+    ct.add_argument('--write-path', action='append', default=[])
+    ct.add_argument('--worktree-id', default=None)
+    ct.add_argument('--owner-agent', default=None)
+    ct.add_argument('--owner-session', default=None)
+    ct.add_argument('--owner-epoch', type=int, default=None)
+    ct.add_argument('--next-state', default=None)
+    ct.add_argument('--verification-ref', default=None)
+    ct.add_argument('--lease-seconds', type=int, default=600)
+    ct.add_argument('--claim-receipt-id', default=None)
+
+    # G3 read-only decision_refs projection (authoritative record stays in review_records.py)
+    dr = actions.add_parser('decision-ref', allow_abbrev=False)
+    dr.add_argument('sub', choices=['project', 'list'])
+    dr.add_argument('--project', required=True)
+    dr.add_argument('--decision-id', default=None)
+    dr.add_argument('--scope-level', choices=['goal', 'project', 'task'], default='goal')
+    dr.add_argument('--scope-ref', default=None)
+    dr.add_argument('--revision', type=int, default=1)
+    dr.add_argument('--status', choices=['DRAFT', 'APPROVED', 'SUPERSEDED', 'REVOKED'], default='APPROVED')
+    dr.add_argument('--approval-ref', default=None)
+    dr.add_argument('--supersedes', default=None)
+    dr.add_argument('--content-sha256', default=None)
+    dr.add_argument('--authority-path', default=None)
+
     return parser.parse_args(argv)
 
 
@@ -165,6 +208,59 @@ def run_coord_cli(argv):
             else:
                 result = task_list(home, args.project, state=args.state, source_id=args.source_id,
                                    include_stale=not args.active_only, limit=args.limit, offset=args.offset)
+        elif args.action == 'coord-task':
+            if args.sub == 'dag':
+                result = dag_status(home, args.project)
+            elif args.sub == 'register':
+                if not args.task:
+                    raise ValueError('coord-task register requires --task')
+                result = register_coord_task(
+                    home, args.project, args.task, goal_id=args.goal,
+                    plan_version=args.plan_version, depends_on=args.depends_on,
+                    write_paths=args.write_path, worktree_id=args.worktree_id,
+                )
+            elif args.sub == 'claim':
+                if not args.task or not args.owner_agent or not args.owner_session:
+                    raise ValueError('coord-task claim requires --task, --owner-agent, --owner-session')
+                result = claim_coord_task(
+                    home, args.project, args.task,
+                    owner_agent=args.owner_agent, owner_session=args.owner_session,
+                    worktree_id=args.worktree_id,
+                    write_paths=args.write_path if args.write_path else None,
+                    lease_seconds=args.lease_seconds,
+                    claim_receipt_id=args.claim_receipt_id,
+                )
+            elif args.sub == 'intent':
+                if not args.task or not args.worktree_id or not args.owner_agent or not args.owner_session:
+                    raise ValueError('coord-task intent requires --task, --worktree-id, --owner-agent, --owner-session')
+                result = declare_write_intent(
+                    home, args.project, args.task,
+                    worktree_id=args.worktree_id, owner_agent=args.owner_agent,
+                    owner_session=args.owner_session, paths=args.write_path,
+                )
+            else:
+                if not args.task or not args.next_state or args.owner_epoch is None or not args.owner_session:
+                    raise ValueError('coord-task transition requires --task, --next-state, --owner-epoch, --owner-session')
+                result = transition_coord_task(
+                    home, args.project, args.task, args.next_state,
+                    owner_epoch=args.owner_epoch, owner_session=args.owner_session,
+                    verification_ref=args.verification_ref,
+                )
+        elif args.action == 'decision-ref':
+            if args.sub == 'list':
+                result = list_decision_refs(home, args.project, scope_ref=args.scope_ref)
+            else:
+                for req_name in ('decision_id', 'scope_ref', 'content_sha256', 'authority_path'):
+                    if not getattr(args, req_name):
+                        raise ValueError(f'decision-ref project requires --{req_name.replace("_", "-")}')
+                result = project_decision_ref(
+                    home, args.project,
+                    decision_id=args.decision_id, scope_level=args.scope_level,
+                    scope_ref=args.scope_ref, revision=args.revision,
+                    status=args.status, approval_ref=args.approval_ref,
+                    supersedes=args.supersedes, content_sha256=args.content_sha256,
+                    authority_path=args.authority_path,
+                )
         else:
             result = events_query(home, args.project, after_seq=args.after_seq,
                                   task_id=args.task, goal_id=args.goal,
