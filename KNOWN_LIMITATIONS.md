@@ -1,5 +1,11 @@
 # 验证与运行限制
 
+## 2026-12-28 v1.3 Batch A0/A1/B/C 增补后的当前限制
+
+- **已离线修复并验证（`codex/chief-collab-p0`）**：Batch A0（`P0R-01` 跨 Chief `callID` 隔离、跨进程竞争与杀进程窗口）、Batch A1（`R2.1` schema v2、`sources` 强绑定、4 进程多 Worktree 并发导入、真实 `dispatch.mjs` 字段契约、Cargo v2 回执推进/冲突、同 inode 改写检测、`30,010` 条事件双进程并发导入、显式 v1→v2 迁移及故障回滚）、Batch B（opt-in `coord-task` 原子认领/DAG/`SHARED_WORKTREE_CONFLICT`、`decision_refs` 只读投影、G3 决策权限文档对齐）、Batch C（G1 确定性评审调度 `review`，默认 `mode=observe`）。
+- **尚未实施或未实测**：R4 SQLite Mailbox/MCP（G2 专家主动观察与异议路由、G4 跨 Chief 用户纠偏在线同步）、R5 Context Pack/Wiki 自动闭环、R6 真实 4 Chief/8+ 角色评估、真实 OpenCode 2.5.0/2.6.x 多 Chief 宿主联调、`review` 真实宿主 `enforce` 派发桥，以及 `sccache` A/B 对比。
+- **权威未切换**：`coord-task` 与 `decision_refs` 为 opt-in/只读投影，不自动替换既有 `task-guard.mjs`、`Goal V2` 或 `review_records.py`；`review` 默认 `observe`（仅记录 `NOT_DISPATCHED`）。`rusqlite` 离线依赖仍未就绪，协调库暂用 Python 标准库 `sqlite3`。
+
 ## 2026-12-28 v1.1 R0/R1 增补后的当前限制
 
 - 本机已通过真实 `rustc/cargo 1.97.1` 完成 `tools/build_probe` 的 **2 路与 4 路**（各 3 次冷/热、shared/isolated/worktree）真实并发实验（详见 [cargo_r1.json](docs/evidence/cargo_r1.json)）。但仍未在公司真实大型 Rust workspace 上验证；probe `build.rs` 含 1600ms 人为睡眠仅用于观测锁与并发区间，不可当作业务加速倍数保证。

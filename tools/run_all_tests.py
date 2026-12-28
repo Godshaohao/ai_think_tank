@@ -38,6 +38,8 @@ def offline_suites(with_graphviz=False, with_opencode_e2e=False):
     yield 'chief-compat', [*PYTHON, 'tools/check_chief_compat.py', '.opencode/agents/chief.md']
     yield 'build-manager-processes', [*PYTHON, 'tests/test_tt_build.py']
     yield 'coord-projection-sqlite', [*PYTHON, 'tests/test_tt_coord.py']
+    yield 'coord-r3-governance', [*PYTHON, 'tests/test_tt_coord_r3.py']
+    yield 'coord-review-scheduler', [*PYTHON, 'tests/test_tt_coord_review.py']
     yield 'runtime-guard-python', [*PYTHON, 'tests/test_runtime_guard.py']
     for name in ('test_controller', 'test_v2_adapter', 'test_review_records'):
         yield name, [*PYTHON, '-m', 'unittest', 'discover', '-s', 'tests', '-p', f'{name}.py']

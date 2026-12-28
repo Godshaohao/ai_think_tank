@@ -1,177 +1,160 @@
 {
-  "schema_version": 1,
-  "spec_version": "v1.2 / 2026-12-28",
+  "schema_version": 2,
+  "spec_version": "v1.3 / 2026-12-28",
   "branch": "codex/chief-collab-p0",
-  "base_commit": "96000f388554d1acb092aff70c117279784eca27",
-  "p0_followup_commit": "d8fe2e8",
-  "r2_implementation": "tools/tt_coord/ (Python stdlib sqlite3 WAL, canonical schema user_version=1; rusqlite not cached offline)",
+  "base_commit": "7c6660fdcbb3b9dffb5b51acccff3aa4fc503a14",
+  "batch_commits": {
+    "A0_P0R01": "3506c3b",
+    "A1_R2_1": "ddcde24",
+    "B_R3_G3": "d4c7f2f",
+    "C_G1": "b7685dc"
+  },
+  "r2_1_implementation": "tools/tt_coord/ (Python stdlib sqlite3 WAL, canonical schema user_version=2, explicit v1->v2 migration; rusqlite not cached offline)",
   "environment": "Linux x86_64 (8 vCPU, ext4) / Python 3.14 (SQLite 3.46.1 WAL) / Node 22 / git 2.53.0",
   "items": [
     {
-      "id": "P0C-01",
+      "id": "P0R-01",
+      "stage": "A0",
       "level": "OFFLINE_PASS",
       "status": "PASS",
-      "maps_to": [
-        "COORD-19"
-      ],
-      "evidence_cmd": "tests/test-runtime-ownership-v2.mjs",
-      "observed": "Dynamic dispatch inherits trusted parent goal_id; restarted Chief on same Goal blocked with TASK_OWNER_REQUIRED."
+      "maps_to": ["COORD-06", "P0C-04", "P0C-05"],
+      "evidence_cmd": "node tests/test-runtime-ownership-v2.mjs",
+      "observed": "Canonical tuple inflightKey scoped by (hostInstanceId, parentSessionId, targetAgent, requestedTaskId, explicitDispatchId, callKey) with sha256-scoped derived dispatchId. Verified reverse-order/duplicate/missing/mismatch after, colon-containing IDs, 2-process same-Task race (1 winner), and kill-window blocking."
     },
     {
-      "id": "P0C-02",
+      "id": "P0R-02",
+      "stage": "A1",
       "level": "OFFLINE_PASS",
       "status": "PASS",
-      "maps_to": [
-        "COORD-04"
-      ],
-      "evidence_cmd": "tests/test-runtime-ownership-v2.mjs",
-      "observed": "Conflicting or forged input.goal_id rejected with GOAL_BINDING_MISMATCH and zero orphan task/dispatch."
+      "maps_to": ["COORD-01", "MAIL-08"],
+      "evidence_cmd": "python3 -B tests/test_tt_coord.py::TestCoordProjectionV2::test_p0r02_four_process_multi_worktree_same_names_no_overwrite",
+      "observed": "4 barrier-synchronized OS processes import 2 linked worktrees (identical T1/s1/e1/default aliases) into distinct source_ids with zero overwrite; task show marks ambiguous_sources=true and preserves dispatch_attempts."
     },
     {
-      "id": "P0C-03",
+      "id": "P0R-03",
+      "stage": "A1",
       "level": "OFFLINE_PASS",
       "status": "PASS",
-      "maps_to": [
-        "COORD-06",
-        "COORD-19"
-      ],
-      "evidence_cmd": "tests/test-runtime-ownership-v2.mjs",
-      "observed": "Dual in-flight dynamic dispatches (T_INFLIGHT_1/2, no pre-declare, no callID) both pass execute.before and bind cleanly in reverse order."
+      "maps_to": ["COORD-04"],
+      "evidence_cmd": "python3 -B tests/test_tt_coord.py::TestCoordProjectionV2::test_p0r03_cross_project_source_binding_and_symlink_parent_guard",
+      "observed": "Rejects importing project A's file into project B (SOURCE_PROJECT_MISMATCH), unregistered paths (SOURCE_NOT_REGISTERED), and symlinked parent directories; permits explicitly registered external build_receipt_root."
     },
     {
-      "id": "P0C-04",
+      "id": "P0R-04",
+      "stage": "A1",
       "level": "OFFLINE_PASS",
       "status": "PASS",
-      "maps_to": [
-        "COORD-06"
-      ],
-      "evidence_cmd": "tests/test-runtime-ownership-v2.mjs",
-      "observed": "Duplicate active task_id -> DUPLICATE_DISPATCH_BLOCKED; untagged 2 pending -> DISPATCH_IDENTITY_AMBIGUOUS; cross-Chief task_id -> TASK_IDENTITY_MISMATCH."
+      "maps_to": ["COORD-02"],
+      "evidence_cmd": "python3 -B tests/test_tt_coord.py::TestCoordProjectionV2::test_p0r04_real_runtime_dispatch_producer_and_alias_conflicts",
+      "observed": "Real Node dispatch.mjs events.jsonl + dispatch-state.json imported end-to-end; camelCase normalized (taskId/goalId/dispatchId/parentSessionId/childSessionId), derived event IDs used, conflicting task_id/taskId aliases nulled and counted."
     },
     {
-      "id": "P0C-05",
+      "id": "P0R-05",
+      "stage": "A1",
       "level": "OFFLINE_PASS",
       "status": "PASS",
-      "maps_to": [
-        "COORD-20"
-      ],
-      "evidence_cmd": "tests/test-runtime-ownership-v2.mjs; tests/test-resilience-v2.mjs",
-      "observed": "Duplicate execute.after is a harmless no-op; lost receipt keeps task blocked from duplicate dispatch."
+      "maps_to": ["COORD-02"],
+      "evidence_cmd": "python3 -B tests/test_tt_coord.py::TestCoordProjectionV2::test_p0r05_build_receipt_progression_rollback_conflict_and_v2_bool",
+      "observed": "QUEUED->RUNNING->PASS updates revision cleanly; identical replay UNCHANGED without bumping observed_at; late RUNNING ignored; terminal different content -> RECEIPT_CONFLICT preserving PASS; non-bool or forged acceptance_eligible rejected; v1 never eligible."
     },
     {
-      "id": "P0C-06",
+      "id": "P0R-06",
+      "stage": "A1",
       "level": "OFFLINE_PASS",
       "status": "PASS",
-      "maps_to": [
-        "COORD-09",
-        "COORD-19"
-      ],
-      "evidence_cmd": "tests/test-runtime-ownership-v2.mjs; KNOWN_LIMITATIONS.md",
-      "observed": "Unrelated Goal Chief D admitted in same physical worktree is explicitly documented as R3 SHARED_WORKTREE_CONFLICT scope (no global Chief lock restored)."
+      "maps_to": ["COORD-01"],
+      "evidence_cmd": "python3 -B tests/test_tt_coord.py::TestCoordProjectionV2::test_p0r06_project_dedup_and_worktree_anti_rebind",
+      "observed": "Repeat register-project without --project-id returns same project_id (ALREADY_REGISTERED); duplicate explicit project_id for same repo and rebinding explicit worktree_id are rejected."
     },
     {
-      "id": "P0C-07",
+      "id": "P0R-07",
+      "stage": "A1",
       "level": "OFFLINE_PASS",
       "status": "PASS",
-      "maps_to": [
-        "COORD-27"
-      ],
-      "evidence_cmd": "python3 -B tools/run_all_tests.py --with-graphviz",
-      "observed": "Decision Expert nested delegation synced in chief.md §5.4 and RUNTIME_V2_INTEGRATION.md; 37/37 suites + manifest pass."
+      "maps_to": ["COORD-02"],
+      "evidence_cmd": "python3 -B tests/test_tt_coord.py::TestCoordProjectionV2::test_p0r07_snapshot_generation_not_observed_and_corrupt_preserves_prior",
+      "observed": "Vanished tasks in full snapshot marked NOT_OBSERVED (never DONE/FAILED); corrupt snapshot marks cursor DEGRADED and preserves prior ACTIVE generation."
     },
     {
-      "id": "COORD-01",
+      "id": "P0R-08",
+      "stage": "A1",
       "level": "OFFLINE_PASS",
       "status": "PASS",
-      "maps_to": [
-        "AC-002",
-        "AC-015"
-      ],
-      "evidence_cmd": "tests/test_tt_coord.py::test_identity_worktrees_cross_project_isolation_and_4_process_reads",
-      "observed": "4 independent CLI processes query shared local SQLite WAL DB; linked worktrees share project_id; cross-repo same task isolated; backup preserves project_id."
+      "maps_to": ["COORD-02", "MAIL-09"],
+      "evidence_cmd": "python3 -B tests/test_tt_coord.py::TestCoordProjectionV2::test_p0r08_events_partial_tail_rotation_same_inode_rewrite_and_bad_utf8",
+      "observed": "Partial tail resumes cleanly; same-inode same-length inplace rewrite detected via out-of-transaction streaming prefix SHA-256 -> CONFLICT_REWRITE (sticky conflict_flag=1); rotated new-inode conflicting event_id -> EVENT_ID_CONFLICT."
     },
     {
-      "id": "COORD-02",
+      "id": "P0R-09",
+      "stage": "A1",
       "level": "OFFLINE_PASS",
       "status": "PASS",
-      "maps_to": [
-        "AC-016"
-      ],
-      "evidence_cmd": "tests/test_tt_coord.py::test_events_dedup_conflict_partial_tail_rotation_and_bad_utf8",
-      "observed": "Idempotent re-import, EVENT_ID_CONFLICT without overwrite, partial trailing line cursor pause/resume, rotation/truncation warning, bad UTF-8 counted."
+      "maps_to": ["COORD-05"],
+      "evidence_cmd": "python3 -B tests/test_tt_coord.py::TestCoordProjectionV2::test_p0r09_30010_events_concurrent_import_and_index_plan",
+      "observed": "30,010 events imported by 2 concurrent processes using bounded batches (500 lines), cursor revision CAS, and deadline-based BUSY backoff; all 30,010 rows converged with zero exhaustion and idx_events_proj_task plan confirmed."
     },
     {
-      "id": "COORD-03",
+      "id": "P0R-10",
+      "stage": "A1",
       "level": "OFFLINE_PASS",
       "status": "PASS",
-      "maps_to": [
-        "AC-017",
-        "AC-022"
-      ],
-      "evidence_cmd": "tests/test_tt_coord.py",
-      "observed": "Legacy source files verified byte-for-byte unchanged; claim_enabled=false; uninitialized TT_COORD_HOME fails cleanly without affecting tt build."
+      "maps_to": ["COORD-01"],
+      "evidence_cmd": "python3 -B tests/test_tt_coord.py::TestCoordProjectionV2::test_p0r10_v1_to_v2_migration_ambiguity_crash_rollback_and_idempotency",
+      "observed": "init refuses silent v1 rewrite (MIGRATION_REQUIRED); injected crash rolls back leaving v1 intact; migrate backs up v1 via Backup API, flags multi-worktree default source_names AMBIGUOUS_REIMPORT_REQUIRED, preserves events/receipts, is idempotent, and rejects unknown user_version=99."
     },
     {
-      "id": "COORD-04",
+      "id": "GOV-01..04",
+      "stage": "B",
       "level": "OFFLINE_PASS",
       "status": "PASS",
-      "maps_to": [
-        "AC-021"
-      ],
-      "evidence_cmd": "tests/test_tt_coord.py::test_security_symlinks_and_uninitialized_isolation",
-      "observed": "Symlink source/DB rejected, traversal project_id rejected, no arbitrary SQL exposed, cross-project isolation verified."
+      "maps_to": ["COORD-06", "COORD-09"],
+      "evidence_cmd": "python3 -B tests/test_tt_coord_r3.py",
+      "observed": "4-process atomic claim CAS (1 winner, 3 ALREADY_CLAIMED), receipt_id idempotency, SHARED_WORKTREE_CONFLICT on overlapping same-worktree paths (disjoint & separate worktrees allowed), lease expiry -> RECONCILE_REQUIRED (no auto-takeover), DAG cycle/unlock/verification_ref, read-only decision_refs projection, and G3 doc alignment."
     },
     {
-      "id": "COORD-05",
+      "id": "REV-01..05",
+      "stage": "C",
       "level": "OFFLINE_PASS",
       "status": "PASS",
-      "maps_to": [
-        "AC-015",
-        "AC-025"
-      ],
-      "evidence_cmd": "tests/test_tt_coord.py::test_bounded_pagination_and_index_plan_on_10k_events",
-      "observed": "10,000 events paginated cleanly with limit<=100 and EXPLAIN QUERY PLAN confirms idx_events_proj_task index usage."
+      "maps_to": ["G1"],
+      "evidence_cmd": "python3 -B tests/test_tt_coord_review.py",
+      "observed": "Fake-clock PERIODIC due/skip-unchanged/clock-jump-ignored, critical triggers bypass cooldown, MANUAL not skipped, 4-process tick dedup (1 CREATED, 3 DEDUPED), distinct scopes parallel, enforce requires --bridge-verified, reconcile prevents re-dispatch of RESULT_UNKNOWN. Live host bridge dispatch remains NOT_TESTED."
     },
     {
-      "id": "MAIL-08",
+      "id": "P0C-01..07",
+      "stage": "P0-FOLLOWUP",
       "level": "OFFLINE_PASS",
       "status": "PASS",
-      "maps_to": [
-        "COORD-01"
-      ],
-      "evidence_cmd": "tests/test_tt_coord.py",
-      "observed": "Stable project_id across linked worktrees, separate repo isolation, and SQLite backup identity preservation verified."
+      "maps_to": ["COORD-04", "COORD-06", "COORD-09", "COORD-19", "COORD-20", "COORD-27"],
+      "evidence_cmd": "node tests/test-runtime-ownership-v2.mjs; node tests/test-resilience-v2.mjs",
+      "observed": "Retained and strengthened by P0R-01 cross-process race and kill-window checks."
     },
     {
-      "id": "MAIL-09",
+      "id": "COORD-01..05",
+      "stage": "R2/R2.1",
       "level": "OFFLINE_PASS",
       "status": "PASS",
-      "maps_to": [
-        "COORD-02",
-        "COORD-05"
-      ],
-      "evidence_cmd": "tests/test_tt_coord.py",
-      "observed": "Cursor/event import atomicity, conflict/truncation/partial-tail safety, and 10k pagination verified."
+      "maps_to": ["AC-015", "AC-016", "AC-017", "AC-021", "AC-022", "AC-025"],
+      "evidence_cmd": "python3 -B tests/test_tt_coord.py",
+      "observed": "Re-verified on schema v2 with trusted source registry, 4-process imports, and 30,010-event concurrency."
     },
     {
       "id": "MAIL-01..07",
+      "stage": "R2-F",
       "level": "SKIPPED_NOT_IMPLEMENTED",
       "status": "NOT_TESTED",
-      "maps_to": [
-        "R2-F"
-      ],
+      "maps_to": ["R2-F"],
       "evidence_cmd": null,
       "observed": "Skipped optional file mailbox pilot per docs/ADR_COORDINATION.md to avoid dual-write drift; direct SQLite Mailbox planned for R4."
     },
     {
-      "id": "MAIL-10..24",
+      "id": "EXP-01..05 / HUM-01..04 / MEM-01..02 / EVAL-01..02 / MAIL-10..24",
+      "stage": "D-F",
       "level": "NOT_TESTED",
       "status": "NOT_TESTED",
-      "maps_to": [
-        "COORD-06..28"
-      ],
+      "maps_to": ["COORD-06..28", "R4", "R5", "R6"],
       "evidence_cmd": null,
-      "observed": "R3 atomic claim/DAG/conflict guard, R4 SQLite Mailbox/MCP, R5 context/Wiki, R6 scale/4-Chief live model not yet implemented or executed."
+      "observed": "Deferred beyond v1.3 Batch A0/A1/B/C: R4 SQLite Mailbox/MCP, G2 proactive expert objection routing, G4 live human correction propagation, R5 Context Pack/Wiki loop, R6 live 4-Chief/8-role evaluation, and OpenCode 2.5.0/2.6.x live multi-Chief host tests."
     }
   ]
 }
