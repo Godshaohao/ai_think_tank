@@ -1,6 +1,6 @@
 import {readFileSync,mkdirSync,lstatSync,writeFileSync,realpathSync} from 'node:fs';
 import {join,resolve,relative,isAbsolute,dirname,basename} from 'node:path';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {assess,policy as generationPolicy} from './generation.mjs';
 import {classify,policy as contextPolicy,usage} from './context.mjs';
 import {decide,normalizeRetryPolicy} from './retry.mjs';
@@ -92,6 +92,7 @@ export async function setupRuntime(ctx,{
  defaultModelProfile=process.env.THINKTANK_MODEL_PROFILE??null,
  transportEnv=process.env,
  transportOverrides={},
+ hostInstanceId=ctx.app?.instanceID??ctx.instanceID??process.env.THINKTANK_HOST_INSTANCE_ID??randomUUID(),
 }={}){
  const isProxyActive=Boolean(proxyActive);
  const transportCfg=loadAdapterConfig(transportEnv,{
@@ -151,6 +152,13 @@ export async function setupRuntime(ctx,{
  }):null;
  const registrations=[],abort=new AbortController(),seen=new Set(),failures=new Map();
  const requestAttempts=new Map(),requestStartedAt=new Map(),sessionModels=new Map();
+ const hostId=String(hostInstanceId);
+ const makeInflightKey=(hId,parentId,agent,taskReq,explicitDisp,callKey)=>
+  JSON.stringify([String(hId??''),String(parentId??''),String(agent??''),taskReq??'',explicitDisp??'',callKey??'']);
+ const makeScopedDispatchId=(hId,parentId,taskId,callKey)=>
+  callKey
+   ?`disp_${createHash('sha256').update(JSON.stringify([String(hId??''),String(parentId??''),String(taskId??''),String(callKey)])).digest('hex').slice(0,16)}`
+   :`disp_${randomUUID().slice(0,12)}`;
  const inflightDispatches=new Map(),terminalEvents=new Map();
  const completedSessions=new Set(),failedSessions=new Set();
  const recordModel=(sid,ev)=>{
@@ -278,12 +286,15 @@ export async function setupRuntime(ctx,{
   if(dispatches&&['subagent','task'].includes(e.tool)){
    const parentSessionId=e.sessionID;
    const targetAgent=e.input?.agent??e.input?.subagent_type??e.input?.role;
-   const rawKey=e.callID??e.callId??e.toolCallID??e.toolCallId??e.id??e.input?.dispatch_id??null;
+   const explicitDispatchId=typeof e.input?.dispatch_id==='string'&&e.input.dispatch_id?e.input.dispatch_id:null;
+   const callKey=e.callID??e.callId??e.toolCallID??e.toolCallId??e.id??null;
+   const callHostId=e.hostInstanceID??e.instanceID??hostId;
    const reject=code=>{
-    emit({kind:'dispatch_reconcile',code,session:parentSessionId??null});
+    emit({kind:'dispatch_reconcile',code,session:parentSessionId??null,hostInstanceId:callHostId});
     if(mode==='enforce')throw Error(`ThinkTank ${code}: reconcile delegation ownership before dispatch`);
    };
    if(!parentSessionId||!targetAgent){reject('DISPATCH_IDENTITY_UNAVAILABLE');return;}
+   if(String(callHostId)!==hostId){reject('DISPATCH_HOST_MISMATCH');return;}
    // A trusted Goal predeclares its task. A host tool need not accept extra Task ID fields.
    const ownerState=ownership.status();
    const parentRec=Object.hasOwn(ownerState.sessions,parentSessionId)?ownerState.sessions[parentSessionId]:null;
@@ -297,7 +308,7 @@ export async function setupRuntime(ctx,{
     const existingTask=owned.find(t=>t.task_id===requested)??null;
     if(existingTask){
      if(existingTask.delegated_by!==parentSessionId||existingTask.owner_role!==targetAgent){
-      const dupDispatch=e.input?.dispatch_id?dispatches.get(e.input.dispatch_id):null;
+      const dupDispatch=explicitDispatchId?dispatches.get(explicitDispatchId):null;
       if(dupDispatch&&dupDispatch.task_id===requested&&(dupDispatch.state!=='DISPATCH_FAILED'||dupDispatch.child_session_id)){
        reject('DUPLICATE_DISPATCH_BLOCKED');return;
       }
@@ -324,9 +335,13 @@ export async function setupRuntime(ctx,{
    if(inputGoal&&inputGoal!==resolvedGoal){
     reject('GOAL_BINDING_MISMATCH');return;
    }
-   const dispatchId=prepared?.owner_dispatch??e.input?.dispatch_id??rawKey??`disp_${randomUUID().slice(0,8)}`;
-   const inflightKey=rawKey??`${parentSessionId}:${targetAgent}:${requested??'latest'}`;
-   const taskId=prepared?.task_id??requested??`${targetAgent}_${dispatchId}`;
+   const taskId=prepared?.task_id??requested??`${targetAgent}_${makeScopedDispatchId(hostId,parentSessionId,'untagged',callKey)}`;
+   const dispatchId=prepared?.owner_dispatch??explicitDispatchId??makeScopedDispatchId(hostId,parentSessionId,taskId,callKey);
+   const inflightKey=makeInflightKey(hostId,parentSessionId,targetAgent,requested??null,explicitDispatchId,callKey);
+   if(inflightDispatches.has(inflightKey)){
+    reject('DUPLICATE_DISPATCH_BLOCKED');
+    return;
+   }
    const existing=dispatches.get(dispatchId);
    if(existing&&(existing.state!=='DISPATCH_FAILED'||existing.child_session_id)){
     reject('DUPLICATE_DISPATCH_BLOCKED');
@@ -346,8 +361,18 @@ export async function setupRuntime(ctx,{
      planVersion:1,dispatchId,goalId:resolvedGoal});
     if(!existing)dispatches.plan({dispatchId,goalId:resolvedGoal,
      taskId,parentSessionId,agent:targetAgent});
-    dispatches.transition(dispatchId,'DISPATCHING');
-    inflightDispatches.set(inflightKey,dispatchId);
+    const started=dispatches.transition(dispatchId,'DISPATCHING');
+    inflightDispatches.set(inflightKey,{
+     dispatchId,
+     hostInstanceId:hostId,
+     parentSessionId,
+     targetAgent,
+     taskId,
+     requestedTaskId:requested??null,
+     explicitDispatchId,
+     callKey,
+     attempt:started.attempts,
+    });
    }catch{
     reject('DISPATCH_OWNERSHIP_UNAVAILABLE');
    }
@@ -355,31 +380,46 @@ export async function setupRuntime(ctx,{
  });
  await hook(ctx.tool,'execute.after',e=>{
   if(dispatches&&['subagent','task'].includes(e.tool)){
+   const parentSessionId=e.sessionID??null;
    const targetAgent=e.input?.agent??e.input?.subagent_type??e.input?.role??'';
-   const requested=e.input?.task_id;
-   const rawKey=e.callID??e.callId??e.toolCallID??e.toolCallId??e.id??e.input?.dispatch_id??null;
-   const inflightKey=rawKey??`${e.sessionID??''}:${targetAgent}:${requested??'latest'}`;
-   const dispatchId=inflightDispatches.get(inflightKey)??(rawKey?inflightDispatches.get(rawKey):null);
-   if(dispatchId){
-    inflightDispatches.delete(inflightKey);
-    const childId=e.result?.metadata?.sessionID??e.result?.metadata?.sessionId??e.result?.sessionID??null;
-    const record=dispatches.get(dispatchId);
-    try{
-     if(e.status==='completed'&&childId&&record.parent_session_id===e.sessionID){
-      ownership.bindOwner(record.task_id,{parentSession:record.parent_session_id,session:childId,
-       role:record.agent,dispatchId});
-      if(!['RUNNING','COMPLETED'].includes(record.state)){
-       dispatches.transition(dispatchId,'DISPATCHED',{childSessionId:childId});
-      }
-      if(completedSessions.has(childId)){
-       dispatches.transition(dispatchId,'COMPLETED',{childSessionId:childId,reason:'child_already_succeeded'});
-      }else if(failedSessions.has(childId)&&!recovery?.available){
-       dispatches.transition(dispatchId,'DISPATCH_FAILED',{childSessionId:childId,reason:'child_already_failed'});
-      }
-     }else dispatches.transition(dispatchId,'DISPATCH_UNKNOWN',{reason:'missing_confirmed_child'});
-    }catch{
-     try{dispatches.transition(dispatchId,'DISPATCH_UNKNOWN',{reason:'ownership_receipt_invalid'});}catch{}
-     emit({kind:'dispatch_reconcile',code:'DISPATCH_OWNERSHIP_UNAVAILABLE',dispatchId});
+   const requested=e.input?.task_id??null;
+   const explicitDispatchId=typeof e.input?.dispatch_id==='string'&&e.input.dispatch_id?e.input.dispatch_id:null;
+   const callKey=e.callID??e.callId??e.toolCallID??e.toolCallId??e.id??null;
+   const afterHostId=String(e.hostInstanceID??e.instanceID??hostId);
+   const inflightKey=makeInflightKey(afterHostId,parentSessionId,targetAgent,requested,explicitDispatchId,callKey);
+   const entry=inflightDispatches.get(inflightKey)??null;
+   if(entry){
+    const identityOk=entry.hostInstanceId===hostId
+     &&afterHostId===hostId
+     &&entry.parentSessionId===parentSessionId
+     &&entry.targetAgent===targetAgent
+     &&(entry.callKey??null)===(callKey??null);
+    if(!identityOk){
+     emit({kind:'dispatch_reconcile',code:'DISPATCH_IDENTITY_MISMATCH',session:parentSessionId,dispatchId:entry.dispatchId,hostInstanceId:afterHostId});
+    }else{
+     inflightDispatches.delete(inflightKey);
+     const childId=e.result?.metadata?.sessionID??e.result?.metadata?.sessionId??e.result?.sessionID??null;
+     const record=dispatches.get(entry.dispatchId);
+     try{
+      if(!record||record.parent_session_id!==parentSessionId||record.agent!==targetAgent||record.task_id!==entry.taskId){
+       if(record)dispatches.transition(entry.dispatchId,'DISPATCH_UNKNOWN',{reason:'receipt_identity_mismatch'});
+       emit({kind:'dispatch_reconcile',code:'DISPATCH_IDENTITY_MISMATCH',session:parentSessionId,dispatchId:entry.dispatchId,hostInstanceId:hostId});
+      }else if(e.status==='completed'&&childId){
+       ownership.bindOwner(record.task_id,{parentSession:record.parent_session_id,session:childId,
+        role:record.agent,dispatchId:entry.dispatchId});
+       if(!['RUNNING','COMPLETED'].includes(record.state)){
+        dispatches.transition(entry.dispatchId,'DISPATCHED',{childSessionId:childId});
+       }
+       if(completedSessions.has(childId)){
+        dispatches.transition(entry.dispatchId,'COMPLETED',{childSessionId:childId,reason:'child_already_succeeded'});
+       }else if(failedSessions.has(childId)&&!recovery?.available){
+        dispatches.transition(entry.dispatchId,'DISPATCH_FAILED',{childSessionId:childId,reason:'child_already_failed'});
+       }
+      }else dispatches.transition(entry.dispatchId,'DISPATCH_UNKNOWN',{reason:'missing_confirmed_child'});
+     }catch{
+      try{dispatches.transition(entry.dispatchId,'DISPATCH_UNKNOWN',{reason:'ownership_receipt_invalid'});}catch{}
+      emit({kind:'dispatch_reconcile',code:'DISPATCH_OWNERSHIP_UNAVAILABLE',dispatchId:entry.dispatchId,hostInstanceId:hostId});
+     }
     }
    }
   }

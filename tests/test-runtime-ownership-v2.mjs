@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
-import {mkdtempSync, rmSync} from 'node:fs';
+import {spawn} from 'node:child_process';
+import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {setupRuntime} from '../.opencode/plugins/thinktank-runtime/runtime.mjs';
 import {ledger} from '../.opencode/plugins/thinktank-runtime/task-guard.mjs';
 import {dispatchLedger} from '../.opencode/plugins/thinktank-runtime/dispatch.mjs';
+
+const runtimeModulePath = fileURLToPath(new URL('../.opencode/plugins/thinktank-runtime/runtime.mjs', import.meta.url));
 
 const root = mkdtempSync(join(tmpdir(), 'tt-owner-hook-'));
 const handlers = new Map();
@@ -167,7 +171,102 @@ try {
   await before({sessionID: 'chief_D', agent: 'chief', tool: 'edit',
     input: {path: 'src/shared.rs', newString: 'note: parallel writes require isolated worktree before R3'}});
 
-  console.log('PASS: V2 hooks preserve task ownership, goal inheritance, dual in-flight reverse receipts, and multi-Chief isolation');
+  // --- v1.3 P0R-01: cross-Chief callID collision, structured key, mismatch, duplicate/missing after, multi-process race ---
+  tasks.bind('chief_X', 'coord_X', {agent: 'chief', goalId: 'GX'});
+  tasks.bind('chief_Y', 'coord_Y', {agent: 'chief', goalId: 'GY'});
+  tasks.declareOwner('TX', {parentSession: 'chief_X', role: 'builder', planVersion: 1, dispatchId: 'DX', goalId: 'GX'});
+  tasks.declareOwner('TY', {parentSession: 'chief_Y', role: 'builder', planVersion: 1, dispatchId: 'DY', goalId: 'GY'});
+  const ex = {tool: 'subagent', sessionID: 'chief_X', callID: 'same-call', agent: 'chief',
+    input: {agent: 'builder', task_id: 'TX'}};
+  const ey = {tool: 'subagent', sessionID: 'chief_Y', callID: 'same-call', agent: 'chief',
+    input: {agent: 'builder', task_id: 'TY'}};
+  await before(ex);
+  await before(ey);
+  // Reverse order execute.after MUST bind each receipt to its exact parent/task/dispatch
+  await handlers.get('execute.after')({...ey, status: 'completed', result: {metadata: {sessionID: 'BY'}}});
+  // Mismatched hostInstanceID / agent role MUST NOT bind TX
+  await handlers.get('execute.after')({...ex, hostInstanceID: 'other-host', status: 'completed', result: {metadata: {sessionID: 'WRONG_HOST'}}});
+  await handlers.get('execute.after')({...ex, input: {agent: 'verifier', task_id: 'TX'}, status: 'completed', result: {metadata: {sessionID: 'WRONG_ROLE'}}});
+  assert.equal(tasks.status('TX').owner_session, null);
+  assert.equal(dispatches.get('DX').state, 'DISPATCHING');
+  await handlers.get('execute.after')({...ex, status: 'completed', result: {metadata: {sessionID: 'BX'}}});
+  // Duplicate after is idempotent no-op
+  await handlers.get('execute.after')({...ex, status: 'completed', result: {metadata: {sessionID: 'BX_DUP'}}});
+  assert.equal(tasks.status('TX').owner_session, 'BX');
+  assert.equal(dispatches.get('DX').state, 'DISPATCHED');
+  assert.equal(tasks.status('TY').owner_session, 'BY');
+  assert.equal(dispatches.get('DY').state, 'DISPATCHED');
+
+  // Dynamic (non-pre-declared) dispatches sharing identical callID across two Chiefs AND colon-bearing session IDs
+  tasks.bind('chief:a:b', 'coord_colon1', {agent: 'chief', goalId: 'G_COLON1'});
+  tasks.bind('chief:a', 'coord_colon2', {agent: 'chief', goalId: 'G_COLON2'});
+  const dxDyn = {tool: 'subagent', sessionID: 'chief:a:b', callID: 'shared-dyn-call', agent: 'chief',
+    input: {agent: 'builder', task_id: 'TX_DYN'}};
+  const dyDyn = {tool: 'subagent', sessionID: 'chief:a', callID: 'shared-dyn-call', agent: 'chief',
+    input: {agent: 'builder', task_id: 'TY_DYN'}};
+  await before(dxDyn);
+  await before(dyDyn);
+  await handlers.get('execute.after')({...dyDyn, status: 'completed', result: {metadata: {sessionID: 'BY_DYN'}}});
+  await handlers.get('execute.after')({...dxDyn, status: 'completed', result: {metadata: {sessionID: 'BX_DYN'}}});
+  assert.equal(tasks.status('TX_DYN').owner_session, 'BX_DYN');
+  assert.equal(tasks.status('TY_DYN').owner_session, 'BY_DYN');
+  const dxd = dispatches.list().find(r => r.task_id === 'TX_DYN');
+  const dyd = dispatches.list().find(r => r.task_id === 'TY_DYN');
+  assert.notEqual(dxd.dispatch_id, dyd.dispatch_id);
+  assert.equal(dxd.state, 'DISPATCHED');
+  assert.equal(dyd.state, 'DISPATCHED');
+
+  // Cross-process same-Task race & kill-window (no execute.after) test
+  tasks.bind('chief_PROC', 'coord_PROC', {agent: 'chief', goalId: 'G_PROC'});
+  tasks.declareOwner('T_RACE', {parentSession: 'chief_PROC', role: 'builder', planVersion: 1, dispatchId: 'D_RACE', goalId: 'G_PROC'});
+  const goFile = join(root, 'race.go');
+  const workerScript = `
+    import {existsSync} from 'node:fs';
+    import {setupRuntime} from ${JSON.stringify(runtimeModulePath)};
+    const root = process.argv[1];
+    const goFile = process.argv[2];
+    const hostId = process.argv[3];
+    const callID = process.argv[4];
+    const handlers = new Map();
+    const hook = async (n, cb) => { handlers.set(n, cb); return {dispose: async () => {}}; };
+    const ctx = {app: {version: '2.5.0'}, location: {directory: root}, tool: {hook}, session: {hook}, event: {async *subscribe(){}}};
+    const stop = await setupRuntime(ctx, {mode: 'enforce', taskMode: 'enforce', strictOrchestration: true, hostInstanceId: hostId, report: () => {}});
+    while (!existsSync(goFile)) { await new Promise(r => setTimeout(r, 2)); }
+    let outcome = 'OK';
+    try {
+      await handlers.get('execute.before')({tool: 'subagent', sessionID: 'chief_PROC', callID, agent: 'chief', input: {agent: 'builder', task_id: 'T_RACE'}});
+    } catch (e) {
+      outcome = 'ERR:' + e.message;
+    } finally {
+      await stop?.();
+    }
+    console.log(outcome);
+  `;
+  const spawnWorker = (hostId, callID) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', workerScript, root, goFile, hostId, callID], {stdio: ['ignore', 'pipe', 'pipe']});
+    let out = '', err = '';
+    child.stdout.on('data', d => { out += d; });
+    child.stderr.on('data', d => { err += d; });
+    child.on('error', reject);
+    child.on('close', code => {
+      if (code !== 0) reject(new Error(`worker exited ${code}: ${err}`));
+      else resolve(out.trim());
+    });
+  });
+  const w1 = spawnWorker('host-1', 'race-call-1');
+  const w2 = spawnWorker('host-2', 'race-call-2');
+  await new Promise(r => setTimeout(r, 120));
+  writeFileSync(goFile, 'go\n');
+  const raceResults = await Promise.all([w1, w2]);
+  const wins = raceResults.filter(r => r === 'OK');
+  assert.equal(wins.length, 1, `expected exactly 1 winner, got ${JSON.stringify(raceResults)}`);
+  assert.equal(dispatches.get('D_RACE').state, 'DISPATCHING');
+  // Kill-window: after winner exited without execute.after, a restarted process MUST stay blocked.
+  const w3 = await spawnWorker('host-3', 'race-call-3');
+  assert.match(w3, /DUPLICATE_DISPATCH_BLOCKED/);
+  assert.equal(dispatches.get('D_RACE').attempts, 1);
+
+  console.log('PASS: V2 hooks preserve task ownership, goal inheritance, dual in-flight reverse receipts, P0R-01 callID isolation, cross-process race/kill-window, and multi-Chief isolation');
 } finally {
   await cleanup?.();
   rmSync(root, {recursive: true, force: true});
