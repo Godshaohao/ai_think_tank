@@ -11,6 +11,20 @@ from .importer import (
     import_events_jsonl,
     import_task_guard,
 )
+from .mailbox import (
+    MESSAGE_KINDS,
+    OBJECTION_DISPOSITIONS,
+    OBJECTION_SEVERITIES,
+    ack_message,
+    inbox,
+    list_objections,
+    raise_objection,
+    respond_objection,
+    send_message,
+    sync_decision_from_review_record,
+    thread_messages,
+)
+from .mcp_server import serve_stdio
 from .migrate import migrate_v1_to_v2
 from .review_scheduler import (
     TRIGGER_TYPES,
@@ -29,6 +43,7 @@ from .store import (
     events_query,
     init_db,
     project_status,
+    register_agent,
     register_project,
     register_source,
     register_worktree,
@@ -103,8 +118,12 @@ def parse_coord_args(argv):
     ps.add_argument('--project', required=True)
 
     ag = actions.add_parser('agent', allow_abbrev=False)
-    ag.add_argument('sub', choices=['list'])
+    ag.add_argument('sub', choices=['list', 'register'])
     ag.add_argument('--project', required=True)
+    ag.add_argument('--instance-id', default=None)
+    ag.add_argument('--role', default=None)
+    ag.add_argument('--alias', default=None)
+    ag.add_argument('--host-instance-id', default=None)
     ag.add_argument('--limit', type=int, default=20)
 
     tk = actions.add_parser('task', allow_abbrev=False)
@@ -147,7 +166,7 @@ def parse_coord_args(argv):
 
     # G3 read-only decision_refs projection (authoritative record stays in review_records.py)
     dr = actions.add_parser('decision-ref', allow_abbrev=False)
-    dr.add_argument('sub', choices=['project', 'list'])
+    dr.add_argument('sub', choices=['project', 'list', 'sync'])
     dr.add_argument('--project', required=True)
     dr.add_argument('--decision-id', default=None)
     dr.add_argument('--scope-level', choices=['goal', 'project', 'task'], default='goal')
@@ -158,10 +177,12 @@ def parse_coord_args(argv):
     dr.add_argument('--supersedes', default=None)
     dr.add_argument('--content-sha256', default=None)
     dr.add_argument('--authority-path', default=None)
+    dr.add_argument('--approval-file', default=None)
+    dr.add_argument('--notify-chief', action='append', default=[])
 
     # G1 deterministic review scheduler (default mode: observe; reuses Goal V2 review_gate semantics)
     rv = actions.add_parser('review', allow_abbrev=False)
-    rv.add_argument('sub', choices=['due', 'status', 'tick', 'list', 'show', 'reconcile'])
+    rv.add_argument('sub', choices=['due', 'status', 'tick', 'list', 'show', 'reconcile', 'issues'])
     rv.add_argument('--project', default=None)
     rv.add_argument('--scope', default=None)
     rv.add_argument('--review-id', default=None)
@@ -175,8 +196,53 @@ def parse_coord_args(argv):
     rv.add_argument('--bridge-verified', action='store_true')
     rv.add_argument('--claimed-by', default='scheduler')
     rv.add_argument('--host-state', choices=['COMPLETED', 'RESULT_UNKNOWN', 'SUPERSEDED', 'DEFERRED'], default=None)
+    rv.add_argument('--open', dest='open_only', action='store_true')
     rv.add_argument('--status', default=None)
     rv.add_argument('--limit', type=int, default=20)
+
+    # R4 SQLite Mailbox (single authority; no file Mailbox dual-write)
+    ml = actions.add_parser('mail', allow_abbrev=False)
+    ml.add_argument('sub', choices=['send', 'inbox', 'ack', 'thread'])
+    ml.add_argument('--project', required=True)
+    ml.add_argument('--sender', default=None)
+    ml.add_argument('--sender-role', default='chief')
+    ml.add_argument('--to', action='append', default=[])
+    ml.add_argument('--kind', choices=list(MESSAGE_KINDS), default=None)
+    ml.add_argument('--subject', default=None)
+    ml.add_argument('--body', default=None)
+    ml.add_argument('--message-id', default=None)
+    ml.add_argument('--thread-id', default=None)
+    ml.add_argument('--recipient', default=None)
+    ml.add_argument('--pending-only', action='store_true')
+    ml.add_argument('--after-seq', type=int, default=0)
+    ml.add_argument('--note', default=None)
+    ml.add_argument('--limit', type=int, default=20)
+
+    # G2 structured objections (user-visible; DEFERRED stays visible under --open)
+    ob = actions.add_parser('objection', allow_abbrev=False)
+    ob.add_argument('sub', choices=['raise', 'respond', 'list'])
+    ob.add_argument('--project', required=True)
+    ob.add_argument('--objection-id', default=None)
+    ob.add_argument('--review-id', default=None)
+    ob.add_argument('--candidate-ref', default=None)
+    ob.add_argument('--role', default=None)
+    ob.add_argument('--session', default=None)
+    ob.add_argument('--severity', choices=list(OBJECTION_SEVERITIES), default=None)
+    ob.add_argument('--claim', default=None)
+    ob.add_argument('--evidence-ref', action='append', default=[])
+    ob.add_argument('--impact-ref', action='append', default=[])
+    ob.add_argument('--minimal-check', default=None)
+    ob.add_argument('--notify', action='append', default=[])
+    ob.add_argument('--disposition', choices=list(OBJECTION_DISPOSITIONS), default=None)
+    ob.add_argument('--reason', default=None)
+    ob.add_argument('--open', dest='open_only', action='store_true')
+    ob.add_argument('--limit', type=int, default=20)
+
+    # R4 stdio MCP server (bound at startup to project + actor; no caller override)
+    mc = actions.add_parser('mcp', allow_abbrev=False)
+    mc.add_argument('--project', required=True)
+    mc.add_argument('--actor', required=True)
+    mc.add_argument('--role', required=True)
 
     return parser.parse_args(argv)
 
@@ -221,7 +287,15 @@ def run_coord_cli(argv):
         elif args.action == 'project':
             result = project_status(home, args.project)
         elif args.action == 'agent':
-            result = agent_list(home, args.project, limit=args.limit)
+            if args.sub == 'register':
+                if not args.instance_id or not args.role:
+                    raise ValueError('agent register requires --instance-id and --role')
+                result = register_agent(
+                    home, args.project, args.instance_id, args.role,
+                    alias=args.alias, host_instance_id=args.host_instance_id,
+                )
+            else:
+                result = agent_list(home, args.project, limit=args.limit)
         elif args.action == 'task':
             if args.sub == 'show':
                 if not args.task:
@@ -276,6 +350,13 @@ def run_coord_cli(argv):
         elif args.action == 'decision-ref':
             if args.sub == 'list':
                 result = list_decision_refs(home, args.project, scope_ref=args.scope_ref)
+            elif args.sub == 'sync':
+                if not args.approval_file:
+                    raise ValueError('decision-ref sync requires --approval-file')
+                result = sync_decision_from_review_record(
+                    home, args.project, args.approval_file,
+                    notify_chiefs=args.notify_chief, scope_level=args.scope_level,
+                )
             else:
                 for req_name in ('decision_id', 'scope_ref', 'content_sha256', 'authority_path'):
                     if not getattr(args, req_name):
@@ -293,6 +374,10 @@ def run_coord_cli(argv):
                 if not args.review_id:
                     raise ValueError('review show requires --review-id')
                 result = review_show(home, args.review_id)
+            elif args.sub == 'issues':
+                if not args.project:
+                    raise ValueError('review issues requires --project')
+                result = list_objections(home, args.project, open_only=args.open_only, limit=args.limit)
             elif args.sub == 'reconcile':
                 if not args.review_id or not args.host_state:
                     raise ValueError('review reconcile requires --review-id and --host-state')
@@ -316,13 +401,73 @@ def run_coord_cli(argv):
                     claimed_by=args.claimed_by, config={'mode': args.mode},
                     bridge_verified=args.bridge_verified,
                 )
+        elif args.action == 'mail':
+            if args.sub == 'send':
+                if not args.sender or not args.to or not args.kind or not args.subject or args.body is None:
+                    raise ValueError('mail send requires --sender, --to, --kind, --subject, --body')
+                try:
+                    body_val = json.loads(args.body)
+                except ValueError:
+                    body_val = args.body
+                result = send_message(
+                    home, args.project,
+                    sender_instance=args.sender, sender_role=args.sender_role,
+                    recipients=args.to, kind=args.kind, subject=args.subject, body=body_val,
+                    thread_id=args.thread_id, message_id=args.message_id,
+                )
+            elif args.sub == 'inbox':
+                if not args.recipient:
+                    raise ValueError('mail inbox requires --recipient')
+                result = inbox(
+                    home, args.project, args.recipient,
+                    pending_only=args.pending_only, after_seq=args.after_seq,
+                    kind=args.kind, limit=args.limit,
+                )
+            elif args.sub == 'ack':
+                if not args.message_id or not args.recipient:
+                    raise ValueError('mail ack requires --message-id and --recipient')
+                result = ack_message(home, args.project, args.message_id, args.recipient, note=args.note)
+            else:
+                if not args.thread_id:
+                    raise ValueError('mail thread requires --thread-id')
+                result = thread_messages(home, args.project, args.thread_id, limit=args.limit)
+        elif args.action == 'objection':
+            if args.sub == 'raise':
+                if not args.role or not args.session or not args.severity or not args.claim or not args.minimal_check:
+                    raise ValueError('objection raise requires --role, --session, --severity, --claim, --minimal-check')
+                result = raise_objection(
+                    home, args.project,
+                    raised_by_role=args.role, raised_by_session=args.session,
+                    severity=args.severity, claim=args.claim,
+                    evidence_refs=args.evidence_ref, impact_refs=args.impact_ref,
+                    minimal_check=args.minimal_check, review_id=args.review_id,
+                    candidate_ref=args.candidate_ref, objection_id=args.objection_id,
+                    notify_recipients=args.notify,
+                )
+            elif args.sub == 'respond':
+                if not args.objection_id or not args.disposition or not args.role or not args.session or not args.reason:
+                    raise ValueError('objection respond requires --objection-id, --disposition, --role, --session, --reason')
+                result = respond_objection(
+                    home, args.project, args.objection_id,
+                    disposition=args.disposition, responder_role=args.role,
+                    responder_session=args.session, reason=args.reason,
+                    evidence_refs=args.evidence_ref,
+                )
+            else:
+                result = list_objections(
+                    home, args.project, open_only=args.open_only,
+                    severity=args.severity, limit=args.limit,
+                )
+        elif args.action == 'mcp':
+            serve_stdio(home, args.project, args.actor, args.role)
+            return 0
         else:
             result = events_query(home, args.project, after_seq=args.after_seq,
                                   task_id=args.task, goal_id=args.goal,
                                   dispatch_id=args.dispatch, source_id=args.source_id,
                                   limit=args.limit)
         code = 0 if result.get('status') not in ERROR_STATUSES else 2
-    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as exc:
+    except (PermissionError, OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as exc:
         result = dict(status='BLOCKED', error=str(exc), authority='projection_only', claim_enabled=False)
         code = 2
     result.setdefault('schema_version', SCHEMA_VERSION)

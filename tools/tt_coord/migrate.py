@@ -61,7 +61,9 @@ def migrate_v1_to_v2(home, *, backup_dir=None, _fault_after_copy=False):
         cur_ver = con.execute('PRAGMA user_version').fetchone()[0]
         if cur_ver == SCHEMA_VERSION:
             return dict(status='ALREADY_MIGRATED', schema_version=SCHEMA_VERSION, db=str(p))
-        require(cur_ver == 1, f'unsupported source schema user_version={cur_ver}; only v1 -> v2 is supported')
+        if cur_ver == 2:
+            return _migrate_v2_to_v3(con, p, backup_dir=backup_dir)
+        require(cur_ver == 1, f'unsupported source schema user_version={cur_ver}; only v1/v2 -> v{SCHEMA_VERSION} is supported')
 
         backup_path = _backup_db(p, backup_dir=backup_dir)
         started_at = utc_now()
@@ -305,3 +307,38 @@ def migrate_v1_to_v2(home, *, backup_dir=None, _fault_after_copy=False):
             con.execute('PRAGMA foreign_keys = ON')
     finally:
         con.close()
+
+
+def _migrate_v2_to_v3(con, p, *, backup_dir=None):
+    """Additive backup-first forward migration from schema v2 -> v3 (R4/R5/R6 tables)."""
+    backup_path = _backup_db(p, backup_dir=backup_dir)
+    started_at = utc_now()
+    schema_sql = SCHEMA_PATH.read_text(encoding='utf-8')
+    cleaned_sql = '\n'.join(ln for ln in schema_sql.splitlines() if not ln.strip().startswith('--'))
+    con.execute('BEGIN IMMEDIATE')
+    try:
+        for stmt in cleaned_sql.split(';'):
+            s = stmt.strip()
+            if not s or s.upper().startswith('PRAGMA '):
+                continue
+            con.execute(s)
+        fk_errs = con.execute('PRAGMA foreign_key_check').fetchall()
+        require(not fk_errs, f'foreign_key_check failed after v2->v3 migration: {fk_errs}')
+        finished_at = utc_now()
+        con.execute(
+            'INSERT INTO migration_log(from_version, to_version, status, backup_path, detail_json, started_at, finished_at) '
+            'VALUES (2, ?, ?, ?, ?, ?, ?)',
+            (SCHEMA_VERSION, 'OK', str(backup_path), json.dumps({'additive': True}), started_at, finished_at),
+        )
+        con.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
+        con.execute('COMMIT')
+        return dict(
+            status='MIGRATED',
+            from_version=2,
+            schema_version=SCHEMA_VERSION,
+            backup_path=str(backup_path),
+        )
+    except BaseException:
+        if con.in_transaction:
+            con.execute('ROLLBACK')
+        raise

@@ -1,7 +1,7 @@
--- Canonical SQLite schema for AI Think Tank Coordination Runtime (R2.1: Schema v2).
--- Shared contract for current Python stdlib implementation and future Rust (rusqlite) port.
+-- Canonical SQLite schema for AI Think Tank Coordination Runtime (R2.1–R6: Schema v3).
+-- Shared contract for current Python stdlib implementation and future Rust (rusqlite/sqlx-sqlite) port.
 -- Local filesystem ONLY (WAL mode). Do NOT place on NFS or network filesystems.
--- PRAGMA user_version = 2
+-- PRAGMA user_version = 3
 
 PRAGMA foreign_keys = ON;
 
@@ -315,3 +315,90 @@ CREATE INDEX IF NOT EXISTS idx_build_refs_proj_task ON build_receipt_refs(projec
 CREATE INDEX IF NOT EXISTS idx_coord_tasks_state ON coord_tasks(project_id, state);
 CREATE INDEX IF NOT EXISTS idx_write_intents_wt ON write_intents(project_id, worktree_id, status);
 CREATE INDEX IF NOT EXISTS idx_review_req_proj_status ON review_requests(project_id, status, updated_at);
+
+-- R4 (G2/G4): SQLite Mailbox, Objections, Decision Sync Outbox (no file Mailbox dual-write)
+CREATE TABLE IF NOT EXISTS mailbox_messages (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id TEXT NOT NULL UNIQUE,
+    project_id TEXT NOT NULL,
+    thread_id TEXT,
+    kind TEXT NOT NULL,
+    sender_instance TEXT NOT NULL,
+    sender_role TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    body_json TEXT NOT NULL,
+    authority_origin TEXT NOT NULL DEFAULT 'agent',
+    ref_decision_id TEXT,
+    ref_review_id TEXT,
+    content_sha256 TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE RESTRICT
+);
+
+CREATE TABLE IF NOT EXISTS mailbox_recipients (
+    project_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    recipient_instance TEXT NOT NULL,
+    delivery_status TEXT NOT NULL DEFAULT 'PENDING',
+    acked_at TEXT,
+    ack_note TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, message_id, recipient_instance),
+    FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE RESTRICT,
+    FOREIGN KEY (message_id) REFERENCES mailbox_messages(message_id) ON DELETE RESTRICT
+);
+
+CREATE TABLE IF NOT EXISTS objections (
+    objection_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    review_id TEXT,
+    candidate_ref TEXT,
+    raised_by_role TEXT NOT NULL,
+    raised_by_session TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    claim TEXT NOT NULL,
+    evidence_refs_json TEXT NOT NULL,
+    impact_refs_json TEXT NOT NULL,
+    minimal_check TEXT NOT NULL,
+    requested_disposition TEXT NOT NULL DEFAULT 'REVIEW',
+    status TEXT NOT NULL DEFAULT 'OPEN',
+    responder_role TEXT,
+    responder_session TEXT,
+    response_reason TEXT,
+    response_evidence_refs_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE RESTRICT
+);
+
+-- R5 (G5): Bounded Context Pack snapshots (references authoritative state; never replaces it)
+CREATE TABLE IF NOT EXISTS context_packs (
+    pack_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    goal_id TEXT,
+    task_id TEXT,
+    scope_ref TEXT,
+    content_sha256 TEXT NOT NULL,
+    pack_json TEXT NOT NULL,
+    byte_size INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE RESTRICT
+);
+
+-- R6 (G6): Recorded evaluation runs (offline/fixture/host/live strictly separated)
+CREATE TABLE IF NOT EXISTS eval_runs (
+    eval_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    level TEXT NOT NULL,
+    label TEXT NOT NULL,
+    metrics_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE RESTRICT
+);
+
+CREATE INDEX IF NOT EXISTS idx_mailbox_msg_proj_seq ON mailbox_messages(project_id, seq);
+CREATE INDEX IF NOT EXISTS idx_mailbox_msg_thread ON mailbox_messages(project_id, thread_id, seq);
+CREATE INDEX IF NOT EXISTS idx_mailbox_rcpt_inbox ON mailbox_recipients(project_id, recipient_instance, delivery_status);
+CREATE INDEX IF NOT EXISTS idx_objections_proj_status ON objections(project_id, status, severity);
+CREATE INDEX IF NOT EXISTS idx_context_packs_proj_task ON context_packs(project_id, task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_eval_runs_proj ON eval_runs(project_id, created_at);

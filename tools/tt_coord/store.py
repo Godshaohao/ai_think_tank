@@ -20,7 +20,7 @@ import uuid
 from tt_build.project import digest, ident, require
 from tt_build.state import local, private
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 SCHEMA_PATH = Path(__file__).resolve().parent / 'schema.sql'
 DB_FILENAME = 'coord.sqlite'
 DEFAULT_BUSY_TIMEOUT_MS = 5000
@@ -119,14 +119,14 @@ def init_db(home):
             schema_sql = SCHEMA_PATH.read_text(encoding='utf-8')
             con.executescript(schema_sql)
             con.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
-        elif cur_ver == 1:
+        elif cur_ver in (1, 2):
             return dict(
                 status='MIGRATION_REQUIRED',
                 home=str(home),
                 db=str(p),
-                current_schema_version=1,
+                current_schema_version=cur_ver,
                 target_schema_version=SCHEMA_VERSION,
-                error='schema v1 detected; run `tt coord migrate` after stopping importers (never silently rewritten)',
+                error=f'schema v{cur_ver} detected; run `tt coord migrate` after stopping importers (never silently rewritten)',
             )
         else:
             require(cur_ver == SCHEMA_VERSION, f'unsupported coord schema user_version={cur_ver}')
@@ -148,8 +148,40 @@ def init_db(home):
 def _require_schema_v2(con):
     ver = con.execute('PRAGMA user_version').fetchone()[0]
     require(ver == SCHEMA_VERSION,
-            f'incompatible coord schema user_version={ver} (expected {SCHEMA_VERSION}); run `tt coord migrate` if v1')
+            f'incompatible coord schema user_version={ver} (expected {SCHEMA_VERSION}); run `tt coord migrate` if older')
     return ver
+
+
+def register_agent(home, project_id, agent_instance_id, role, *, alias=None, host_instance_id=None, status='ACTIVE'):
+    """Register an agent instance (distinct from role) within a project for Mailbox/MCP routing."""
+    pid = stable_id(project_id, 'project_id')
+    aid = stable_id(agent_instance_id, 'agent_instance_id')
+    role_s = stable_id(role, 'role')
+    alias_s = stable_id(alias, 'alias') if alias else None
+    host_s = stable_id(host_instance_id, 'host_instance_id') if host_instance_id else None
+    now = utc_now()
+    con = connect(home, readonly=False)
+    try:
+        def op(c):
+            _require_schema_v2(c)
+            require(c.execute('SELECT 1 FROM projects WHERE project_id=?', (pid,)).fetchone() is not None,
+                    'unknown project_id')
+            c.execute(
+                'INSERT INTO agents(project_id, agent_instance_id, alias, role, host_instance_id, '
+                'status, last_seen, source_id, source) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?) '
+                'ON CONFLICT(project_id, agent_instance_id) DO UPDATE SET '
+                'alias=COALESCE(excluded.alias, agents.alias), role=excluded.role, '
+                'host_instance_id=COALESCE(excluded.host_instance_id, agents.host_instance_id), '
+                'status=excluded.status, last_seen=excluded.last_seen',
+                (pid, aid, alias_s, role_s, host_s, status, now, 'operator_registered'),
+            )
+            row = dict(c.execute(
+                'SELECT * FROM agents WHERE project_id=? AND agent_instance_id=?', (pid, aid)
+            ).fetchone())
+            return dict(status='REGISTERED', agent=row, schema_version=SCHEMA_VERSION)
+        return write_tx(con, op)
+    finally:
+        con.close()
 
 
 def git_worktree_info(root):
@@ -487,7 +519,9 @@ def doctor(home):
             for t in ('projects', 'worktrees', 'sources', 'agents', 'sessions',
                       'task_projection', 'dispatch_attempts', 'event_projection',
                       'import_cursors', 'build_receipt_refs', 'coord_tasks',
-                      'write_intents', 'decision_refs', 'review_requests')
+                      'write_intents', 'decision_refs', 'review_requests',
+                      'mailbox_messages', 'mailbox_recipients', 'objections',
+                      'context_packs', 'eval_runs')
         }
         stale_cursors = [
             dict(r) for r in con.execute(

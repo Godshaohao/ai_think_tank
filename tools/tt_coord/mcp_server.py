@@ -1,0 +1,316 @@
+"""Zero-dependency stdio JSON-RPC 2.0 MCP server for AI Think Tank Coordination Runtime (R4).
+
+Security boundary:
+  - Bound at startup to a fixed (TT_COORD_HOME, project_id, actor_instance, actor_role).
+  - Models CANNOT override project_id, actor identity, or emit DECISION_UPDATE/trusted_human approvals.
+  - Exposes ONLY bounded domain calls reusing the exact same SQLite APIs as `tools/tt coord`.
+  - NO arbitrary SQL, NO arbitrary filesystem paths, NO shell execution.
+"""
+import json
+import sys
+
+from .mailbox import ack_message, inbox, list_objections, raise_objection, respond_objection, send_message
+from .review_scheduler import review_list, review_tick
+from .store import events_query, task_list, task_show
+from .tasks import dag_status, list_decision_refs
+
+PROTOCOL_VERSION = '2024-11-05'
+
+
+def _tool_defs():
+    return [
+        {
+            'name': 'coord_inbox',
+            'description': 'Read targeted coordination mailbox messages for the bound agent instance.',
+            'inputSchema': {
+                'type': 'object',
+                'properties': {
+                    'pending_only': {'type': 'boolean'},
+                    'after_seq': {'type': 'integer', 'minimum': 0},
+                    'kind': {'type': 'string'},
+                    'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100},
+                },
+            },
+        },
+        {
+            'name': 'coord_send',
+            'description': 'Send an immutable targeted message (OBSERVATION/PROPOSAL/OBJECTION/REVIEW_REQUEST/ESCALATION/TASK_REQUEST/RESPONSE/INFO).',
+            'inputSchema': {
+                'type': 'object',
+                'required': ['recipients', 'kind', 'subject', 'body'],
+                'properties': {
+                    'recipients': {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1},
+                    'kind': {'type': 'string'},
+                    'subject': {'type': 'string'},
+                    'body': {'type': ['object', 'string']},
+                    'thread_id': {'type': 'string'},
+                    'message_id': {'type': 'string'},
+                },
+            },
+        },
+        {
+            'name': 'coord_ack',
+            'description': 'Acknowledge receipt of a mailbox message for the bound agent instance.',
+            'inputSchema': {
+                'type': 'object',
+                'required': ['message_id'],
+                'properties': {
+                    'message_id': {'type': 'string'},
+                    'note': {'type': 'string'},
+                },
+            },
+        },
+        {
+            'name': 'coord_objection_raise',
+            'description': 'Raise a structured G2 objection visible to users (cannot be hidden by Chief).',
+            'inputSchema': {
+                'type': 'object',
+                'required': ['severity', 'claim', 'evidence_refs', 'minimal_check'],
+                'properties': {
+                    'severity': {'type': 'string', 'enum': ['INFO', 'MINOR', 'MATERIAL', 'BLOCKING']},
+                    'claim': {'type': 'string'},
+                    'evidence_refs': {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1},
+                    'impact_refs': {'type': 'array', 'items': {'type': 'string'}},
+                    'minimal_check': {'type': 'string'},
+                    'review_id': {'type': 'string'},
+                    'candidate_ref': {'type': 'string'},
+                    'notify_recipients': {'type': 'array', 'items': {'type': 'string'}},
+                },
+            },
+        },
+        {
+            'name': 'coord_objection_list',
+            'description': 'List objections for the bound project (user-visible; DEFERRED stays visible under open_only).',
+            'inputSchema': {
+                'type': 'object',
+                'properties': {
+                    'open_only': {'type': 'boolean'},
+                    'severity': {'type': 'string'},
+                    'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100},
+                },
+            },
+        },
+        {
+            'name': 'coord_objection_respond',
+            'description': 'Record a reasoned disposition for an objection (preserves original claim).',
+            'inputSchema': {
+                'type': 'object',
+                'required': ['objection_id', 'disposition', 'reason'],
+                'properties': {
+                    'objection_id': {'type': 'string'},
+                    'disposition': {'type': 'string', 'enum': ['ACKNOWLEDGED', 'ACCEPTED', 'PARTIAL', 'REJECTED', 'DEFERRED']},
+                    'reason': {'type': 'string'},
+                    'evidence_refs': {'type': 'array', 'items': {'type': 'string'}},
+                },
+            },
+        },
+        {
+            'name': 'coord_task_list',
+            'description': 'List read-only task projections for the bound project.',
+            'inputSchema': {
+                'type': 'object',
+                'properties': {
+                    'state': {'type': 'string'},
+                    'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100},
+                },
+            },
+        },
+        {
+            'name': 'coord_task_show',
+            'description': 'Show a task projection and build receipts for the bound project.',
+            'inputSchema': {
+                'type': 'object',
+                'required': ['task_id'],
+                'properties': {'task_id': {'type': 'string'}},
+            },
+        },
+        {
+            'name': 'coord_events_query',
+            'description': 'Paginate runtime event projections for the bound project.',
+            'inputSchema': {
+                'type': 'object',
+                'properties': {
+                    'task_id': {'type': 'string'},
+                    'goal_id': {'type': 'string'},
+                    'after_seq': {'type': 'integer', 'minimum': 0},
+                    'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100},
+                },
+            },
+        },
+        {
+            'name': 'coord_decisions',
+            'description': 'Read projected authoritative decision references for the bound project.',
+            'inputSchema': {
+                'type': 'object',
+                'properties': {'scope_ref': {'type': 'string'}},
+            },
+        },
+        {
+            'name': 'coord_review_list',
+            'description': 'List deterministic review scheduler requests for the bound project.',
+            'inputSchema': {
+                'type': 'object',
+                'properties': {
+                    'scope_key': {'type': 'string'},
+                    'status': {'type': 'string'},
+                    'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100},
+                },
+            },
+        },
+        {
+            'name': 'coord_review_request',
+            'description': 'Request a deterministic review in observe mode (does not self-approve or spawn arbitrary agents).',
+            'inputSchema': {
+                'type': 'object',
+                'required': ['scope_key'],
+                'properties': {
+                    'scope_key': {'type': 'string'},
+                    'trigger_type': {'type': 'string'},
+                    'evidence_digest': {'type': 'string'},
+                    'issue_id': {'type': 'string'},
+                },
+            },
+        },
+        {
+            'name': 'coord_dag_status',
+            'description': 'Inspect R3 opt-in coord_tasks DAG state.',
+            'inputSchema': {'type': 'object', 'properties': {}},
+        },
+        {
+            'name': 'coord_context_pack',
+            'description': 'Build a bounded Context Pack snapshot for the bound project.',
+            'inputSchema': {
+                'type': 'object',
+                'properties': {
+                    'task_id': {'type': 'string'},
+                    'goal_id': {'type': 'string'},
+                    'scope_ref': {'type': 'string'},
+                },
+            },
+        },
+    ]
+
+
+def dispatch_tool(home, project_id, actor_instance, actor_role, name, args):
+    a = args or {}
+    # Strictly ignore any caller-supplied project_id/sender/actor override!
+    if name == 'coord_inbox':
+        return inbox(home, project_id, actor_instance,
+                     pending_only=bool(a.get('pending_only', False)),
+                     after_seq=int(a.get('after_seq', 0)),
+                     kind=a.get('kind'), limit=int(a.get('limit', 20)))
+    if name == 'coord_send':
+        return send_message(home, project_id,
+                            sender_instance=actor_instance, sender_role=actor_role,
+                            recipients=a['recipients'], kind=a['kind'],
+                            subject=a['subject'], body=a['body'],
+                            thread_id=a.get('thread_id'), message_id=a.get('message_id'))
+    if name == 'coord_ack':
+        return ack_message(home, project_id, a['message_id'], actor_instance, note=a.get('note'))
+    if name == 'coord_objection_raise':
+        return raise_objection(home, project_id,
+                               raised_by_role=actor_role, raised_by_session=actor_instance,
+                               severity=a['severity'], claim=a['claim'],
+                               evidence_refs=a['evidence_refs'],
+                               impact_refs=a.get('impact_refs') or (),
+                               minimal_check=a['minimal_check'],
+                               review_id=a.get('review_id'),
+                               candidate_ref=a.get('candidate_ref'),
+                               notify_recipients=a.get('notify_recipients') or ())
+    if name == 'coord_objection_list':
+        return list_objections(home, project_id,
+                               open_only=bool(a.get('open_only', False)),
+                               severity=a.get('severity'), limit=int(a.get('limit', 20)))
+    if name == 'coord_objection_respond':
+        return respond_objection(home, project_id, a['objection_id'],
+                                 disposition=a['disposition'],
+                                 responder_role=actor_role, responder_session=actor_instance,
+                                 reason=a['reason'], evidence_refs=a.get('evidence_refs') or ())
+    if name == 'coord_task_list':
+        return task_list(home, project_id, state=a.get('state'), limit=int(a.get('limit', 20)))
+    if name == 'coord_task_show':
+        return task_show(home, project_id, a['task_id'])
+    if name == 'coord_events_query':
+        return events_query(home, project_id,
+                            task_id=a.get('task_id'), goal_id=a.get('goal_id'),
+                            after_seq=int(a.get('after_seq', 0)), limit=int(a.get('limit', 20)))
+    if name == 'coord_decisions':
+        return list_decision_refs(home, project_id, scope_ref=a.get('scope_ref'))
+    if name == 'coord_review_list':
+        return review_list(home, project_id, scope_key=a.get('scope_key'),
+                           status=a.get('status'), limit=int(a.get('limit', 20)))
+    if name == 'coord_review_request':
+        # MCP review requests ALWAYS run in observe mode (never self-escalate to enforce).
+        return review_tick(home, project_id, a['scope_key'],
+                           trigger_type=a.get('trigger_type') or 'MANUAL',
+                           evidence_digest=a.get('evidence_digest'),
+                           issue_id=a.get('issue_id'),
+                           claimed_by=actor_instance,
+                           config={'mode': 'observe'}, bridge_verified=False)
+    if name == 'coord_dag_status':
+        return dag_status(home, project_id)
+    if name == 'coord_context_pack':
+        from .context_pack import build_context_pack
+        return build_context_pack(home, project_id,
+                                  task_id=a.get('task_id'), goal_id=a.get('goal_id'),
+                                  scope_ref=a.get('scope_ref'))
+    raise ValueError(f'unknown MCP tool: {name}')
+
+
+def serve_stdio(home, project_id, actor_instance, actor_role):
+    """Run newline-delimited JSON-RPC 2.0 MCP server over stdin/stdout."""
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        req_id = None
+        try:
+            req = json.loads(line)
+            req_id = req.get('id')
+            method = req.get('method')
+            params = req.get('params') or {}
+            if method == 'initialize':
+                resp = {
+                    'jsonrpc': '2.0', 'id': req_id,
+                    'result': {
+                        'protocolVersion': PROTOCOL_VERSION,
+                        'capabilities': {'tools': {}},
+                        'serverInfo': {'name': 'tt-coord-mcp', 'version': '0.1.0'},
+                    },
+                }
+            elif method == 'notifications/initialized':
+                continue
+            elif method == 'tools/list':
+                resp = {'jsonrpc': '2.0', 'id': req_id, 'result': {'tools': _tool_defs()}}
+            elif method == 'tools/call':
+                name = params.get('name')
+                arguments = params.get('arguments') or {}
+                try:
+                    out = dispatch_tool(home, project_id, actor_instance, actor_role, name, arguments)
+                    resp = {
+                        'jsonrpc': '2.0', 'id': req_id,
+                        'result': {
+                            'content': [{'type': 'text', 'text': json.dumps(out, ensure_ascii=False)}],
+                            'isError': False,
+                        },
+                    }
+                except (PermissionError, ValueError, KeyError, TypeError) as exc:
+                    resp = {
+                        'jsonrpc': '2.0', 'id': req_id,
+                        'result': {
+                            'content': [{'type': 'text', 'text': json.dumps({'status': 'ERROR', 'error': str(exc)}, ensure_ascii=False)}],
+                            'isError': True,
+                        },
+                    }
+            else:
+                resp = {
+                    'jsonrpc': '2.0', 'id': req_id,
+                    'error': {'code': -32601, 'message': f'Method not found: {method}'},
+                }
+        except Exception as exc:  # noqa: BLE001
+            resp = {
+                'jsonrpc': '2.0', 'id': req_id,
+                'error': {'code': -32603, 'message': str(exc)},
+            }
+        sys.stdout.write(json.dumps(resp, ensure_ascii=False) + '\n')
+        sys.stdout.flush()
