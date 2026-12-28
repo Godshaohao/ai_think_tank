@@ -90,7 +90,84 @@ try {
   assert.equal(tasks.status('T_CHIEF_B').owner_session, 'builder_B2');
   assert.equal(tasks.status('implementation').owner_session, 'builder_A');
 
-  console.log('PASS: V2 hooks preserve task ownership, isolate multi-Chief sessions, allow task-scoped parallel dispatch');
+  // --- v1.2 P0-FOLLOWUP regressions (P0C-01..P0C-06) ---
+  // P0C-01: Dynamic dispatch without input.goal_id MUST inherit trusted parent Goal G_INHERIT,
+  // blocking a restarted Chief on the same Goal from bypassing delegation.
+  tasks.bind('chief_C', 'coord_C', {agent: 'chief', goalId: 'G_INHERIT'});
+  tasks.bind('chief_C_restart', 'coord_C_restart', {agent: 'chief', goalId: 'G_INHERIT'});
+  // P0C-02: Conflicting explicit input.goal_id rejected with zero orphan task/dispatch.
+  const beforeCount = dispatches.list().length;
+  await assert.rejects(
+    before({tool: 'subagent', sessionID: 'chief_C', agent: 'chief',
+      input: {agent: 'builder', task_id: 'T_BAD_GOAL', goal_id: 'G_OTHER'}}),
+    /GOAL_BINDING_MISMATCH/,
+  );
+  assert.equal(dispatches.list().length, beforeCount);
+  assert.equal(tasks.status('T_BAD_GOAL'), null);
+
+  // P0C-02b: Unbound Chief cannot forge an arbitrary Goal via input.goal_id.
+  tasks.bind('chief_unbound', 'coord_unbound', {agent: 'chief'});
+  await assert.rejects(
+    before({tool: 'subagent', sessionID: 'chief_unbound', agent: 'chief',
+      input: {agent: 'builder', task_id: 'T_FORGED', goal_id: 'G_FORGED'}}),
+    /GOAL_BINDING_MISMATCH/,
+  );
+  assert.equal(tasks.status('T_FORGED'), null);
+
+  // P0C-03: Dual in-flight dynamic dispatches (T1 & T2, NOT pre-declared, NO callID) both pass
+  // execute.before BEFORE either execute.after returns, then bind cleanly in REVERSE order.
+  const inflight1 = {tool: 'subagent', sessionID: 'chief_C', agent: 'chief',
+    input: {agent: 'builder', task_id: 'T_INFLIGHT_1'}};
+  const inflight2 = {tool: 'subagent', sessionID: 'chief_C', agent: 'chief',
+    input: {agent: 'builder', task_id: 'T_INFLIGHT_2'}};
+  await before(inflight1);
+  await before(inflight2); // Must NOT throw DISPATCH_IDENTITY_AMBIGUOUS!
+  assert.equal(tasks.status('T_INFLIGHT_1').goal_id, 'G_INHERIT');
+  assert.equal(tasks.status('T_INFLIGHT_2').goal_id, 'G_INHERIT');
+  // P0C-01 enforcement: restarted Chief on same Goal G_INHERIT is BLOCKED writing src.py!
+  await assert.rejects(
+    before({sessionID: 'chief_C_restart', agent: 'chief', tool: 'write',
+      input: {path: 'src.py', content: 'bypass'}}),
+    /TASK_OWNER_REQUIRED/,
+  );
+  // P0C-04: Duplicate in-flight task_id blocked; untagged dispatch with 2 pending tasks -> AMBIGUOUS;
+  // reusing another Chief's task_id -> TASK_IDENTITY_MISMATCH.
+  await assert.rejects(before({...inflight1}), /DUPLICATE_DISPATCH_BLOCKED/);
+  await assert.rejects(
+    before({tool: 'subagent', sessionID: 'chief_C', agent: 'chief', input: {agent: 'builder'}}),
+    /DISPATCH_IDENTITY_AMBIGUOUS/,
+  );
+  await assert.rejects(
+    before({tool: 'subagent', sessionID: 'chief_B', agent: 'chief',
+      input: {agent: 'builder', task_id: 'T_INFLIGHT_1'}}),
+    /TASK_IDENTITY_MISMATCH/,
+  );
+  // Reverse-order execute.after receipts bind to exact matching tasks without cross-binding.
+  await handlers.get('execute.after')({
+    ...inflight2, status: 'completed', result: {metadata: {sessionID: 'builder_C2'}},
+  });
+  await handlers.get('execute.after')({
+    ...inflight1, status: 'completed', result: {metadata: {sessionID: 'builder_C1'}},
+  });
+  // P0C-05: Duplicate execute.after is a harmless no-op.
+  await handlers.get('execute.after')({
+    ...inflight1, status: 'completed', result: {metadata: {sessionID: 'builder_WRONG'}},
+  });
+  assert.equal(tasks.status('T_INFLIGHT_1').owner_session, 'builder_C1');
+  assert.equal(tasks.status('T_INFLIGHT_2').owner_session, 'builder_C2');
+  const d1 = dispatches.list().find(r => r.task_id === 'T_INFLIGHT_1');
+  const d2 = dispatches.list().find(r => r.task_id === 'T_INFLIGHT_2');
+  assert.equal(d1.goal_id, 'G_INHERIT');
+  assert.equal(d2.goal_id, 'G_INHERIT');
+
+  // P0C-06: Documented current boundary — an unrelated Goal Chief D (no delegated tasks of its own)
+  // is currently admitted in the same physical worktree until R3 SHARED_WORKTREE_CONFLICT is implemented
+  // (do NOT restore global Chief lock).
+  tasks.bind('chief_D', 'coord_D', {agent: 'chief', goalId: 'G_UNRELATED'});
+  await before({sessionID: 'chief_D', agent: 'chief', tool: 'edit',
+    input: {path: 'src/shared.rs', newString: 'note: parallel writes require isolated worktree before R3'}});
+
+  console.log('PASS: V2 hooks preserve task ownership, goal inheritance, dual in-flight reverse receipts, and multi-Chief isolation');
 } finally {
   await cleanup?.();
   rmSync(root, {recursive: true, force: true});

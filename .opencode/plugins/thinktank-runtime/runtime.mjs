@@ -285,12 +285,45 @@ export async function setupRuntime(ctx,{
    };
    if(!parentSessionId||!targetAgent){reject('DISPATCH_IDENTITY_UNAVAILABLE');return;}
    // A trusted Goal predeclares its task. A host tool need not accept extra Task ID fields.
-   const owned=Object.values(ownership.status().tasks);
+   const ownerState=ownership.status();
+   const parentRec=Object.hasOwn(ownerState.sessions,parentSessionId)?ownerState.sessions[parentSessionId]:null;
+   const parentGoal=parentRec?.goal_id??null;
+   const owned=Object.values(ownerState.tasks);
    const pending=owned.filter(t=>t.delegated_by===parentSessionId&&t.owner_role===targetAgent&&!t.owner_session);
    const requested=e.input?.task_id;
-   if(pending.length>1&&!requested){reject('DISPATCH_IDENTITY_AMBIGUOUS');return;}
-   const prepared=requested?pending.find(t=>t.task_id===requested):pending[0];
-   if(pending.length&&!prepared){reject('DISPATCH_IDENTITY_AMBIGUOUS');return;}
+   const inputGoal=typeof e.input?.goal_id==='string'&&e.input.goal_id?e.input.goal_id:null;
+   let prepared=null;
+   if(requested){
+    const existingTask=owned.find(t=>t.task_id===requested)??null;
+    if(existingTask){
+     if(existingTask.delegated_by!==parentSessionId||existingTask.owner_role!==targetAgent){
+      const dupDispatch=e.input?.dispatch_id?dispatches.get(e.input.dispatch_id):null;
+      if(dupDispatch&&dupDispatch.task_id===requested&&(dupDispatch.state!=='DISPATCH_FAILED'||dupDispatch.child_session_id)){
+       reject('DUPLICATE_DISPATCH_BLOCKED');return;
+      }
+      reject('TASK_IDENTITY_MISMATCH');return;
+     }
+     if(parentGoal&&existingTask.goal_id&&parentGoal!==existingTask.goal_id){
+      reject('GOAL_BINDING_MISMATCH');return;
+     }
+     if(existingTask.owner_session){
+      reject('DUPLICATE_DISPATCH_BLOCKED');return;
+     }
+     prepared=existingTask;
+    }
+   }else{
+    if(pending.length>1){reject('DISPATCH_IDENTITY_AMBIGUOUS');return;}
+    prepared=pending[0]??null;
+   }
+   const preparedGoal=prepared?.goal_id??null;
+   if(parentGoal&&preparedGoal&&parentGoal!==preparedGoal){
+    reject('GOAL_BINDING_MISMATCH');return;
+   }
+   // Inherit the trusted Goal from prepared task or parent session; never let model input invent/override it.
+   const resolvedGoal=preparedGoal??parentGoal??null;
+   if(inputGoal&&inputGoal!==resolvedGoal){
+    reject('GOAL_BINDING_MISMATCH');return;
+   }
    const dispatchId=prepared?.owner_dispatch??e.input?.dispatch_id??rawKey??`disp_${randomUUID().slice(0,8)}`;
    const inflightKey=rawKey??`${parentSessionId}:${targetAgent}:${requested??'latest'}`;
    const taskId=prepared?.task_id??requested??`${targetAgent}_${dispatchId}`;
@@ -310,8 +343,8 @@ export async function setupRuntime(ctx,{
    if(related){reject('DUPLICATE_DISPATCH_BLOCKED');return;}
    try{
     if(!prepared)ownership.declareOwner(taskId,{parentSession:parentSessionId,role:targetAgent,
-     planVersion:1,dispatchId,goalId:e.input?.goal_id??null});
-    if(!existing)dispatches.plan({dispatchId,goalId:prepared?.goal_id??e.input?.goal_id??null,
+     planVersion:1,dispatchId,goalId:resolvedGoal});
+    if(!existing)dispatches.plan({dispatchId,goalId:resolvedGoal,
      taskId,parentSessionId,agent:targetAgent});
     dispatches.transition(dispatchId,'DISPATCHING');
     inflightDispatches.set(inflightKey,dispatchId);

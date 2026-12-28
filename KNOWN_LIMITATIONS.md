@@ -4,6 +4,7 @@
 
 - 本机已通过真实 `rustc/cargo 1.97.1` 完成 `tools/build_probe` 的 **2 路与 4 路**（各 3 次冷/热、shared/isolated/worktree）真实并发实验（详见 [cargo_r1.json](docs/evidence/cargo_r1.json)）。但仍未在公司真实大型 Rust workspace 上验证；probe `build.rs` 含 1600ms 人为睡眠仅用于观测锁与并发区间，不可当作业务加速倍数保证。
 - 本机未安装 `sccache`，`sccache` A/B 对比保持 `NOT_TESTED`；未测试 OpenCode 2.5.0/2.6.x 真模型与多 Chief 实时协作；P0.2–P2（Rust + SQLite 共享状态、任务 DAG、原子认领、MCP、Mailbox、E5）仍为 `NOT_TESTED`。
+- **不同 Goal 写入同一物理 Worktree 的并发冲突（待 R3 治理）**：P0 取消了跨 Chief 的全局角色禁写，因此不同 `goal_id` 的 Chief 与其他任务 Builder 在准入层均可能被允许编辑同一物理工作区的相同文件。R3 落地受管 `SHARED_WORKTREE_CONFLICT` 与范围校验前，并行写入必须使用独立 `git worktree`；不得为此恢复全局 Chief 写入限制。
 - **内存不再管控**：按 v1.1 规范第 0.1 条，已删除强制内存准入与内存预算等待；`max_rss_kib` 与 `memory_pressure` 仅作非强制诊断。
 - **声明式输入边界**：仅登记了 `--inputs-manifest` 的任务才会检测 git-ignored 生成物、有上限 glob 成员增删与外部 `artifact_ref` 摘要；未登记清单的任务保持 `declared_inputs_status: "UNDECLARED"`，不承诺覆盖未跟踪忽略文件或外部构建副作用。预检、运行、结束之间仍非原子源码快照。
 
