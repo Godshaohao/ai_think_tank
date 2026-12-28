@@ -11,6 +11,7 @@ from .importer import (
     import_events_jsonl,
     import_task_guard,
 )
+from .context_pack import DEFAULT_MAX_PACK_BYTES, build_context_pack, verify_context_pack
 from .mailbox import (
     MESSAGE_KINDS,
     OBJECTION_DISPOSITIONS,
@@ -244,6 +245,18 @@ def parse_coord_args(argv):
     mc.add_argument('--actor', required=True)
     mc.add_argument('--role', required=True)
 
+    # R5 (G5) bounded Context Pack & Wiki reference linkage
+    cp = actions.add_parser('context-pack', allow_abbrev=False)
+    cp.add_argument('sub', choices=['build', 'verify'])
+    cp.add_argument('--project', required=True)
+    cp.add_argument('--pack-id', default=None)
+    cp.add_argument('--task', default=None)
+    cp.add_argument('--goal', default=None)
+    cp.add_argument('--scope-ref', default=None)
+    cp.add_argument('--recipient', default=None)
+    cp.add_argument('--wiki-ref', action='append', default=[])
+    cp.add_argument('--max-bytes', type=int, default=DEFAULT_MAX_PACK_BYTES)
+
     return parser.parse_args(argv)
 
 
@@ -461,6 +474,17 @@ def run_coord_cli(argv):
         elif args.action == 'mcp':
             serve_stdio(home, args.project, args.actor, args.role)
             return 0
+        elif args.action == 'context-pack':
+            if args.sub == 'build':
+                result = build_context_pack(
+                    home, args.project,
+                    task_id=args.task, goal_id=args.goal, scope_ref=args.scope_ref,
+                    recipient=args.recipient, wiki_refs=args.wiki_ref, max_bytes=args.max_bytes,
+                )
+            else:
+                if not args.pack_id:
+                    raise ValueError('context-pack verify requires --pack-id')
+                result = verify_context_pack(home, args.project, args.pack_id, recipient=args.recipient)
         else:
             result = events_query(home, args.project, after_seq=args.after_seq,
                                   task_id=args.task, goal_id=args.goal,

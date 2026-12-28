@@ -1,0 +1,233 @@
+"""R5 (G5) Bounded Context Pack & LLM Wiki reference linkage.
+
+Keeps the four memory layers distinct:
+  1. Host Session (raw traces / usage)
+  2. SQLite hot coordination state (tasks, objections, decision_refs, mailbox)
+  3. Bounded Context Pack (references authoritative state; never grants authority)
+  4. LLM Wiki (reviewed long-term knowledge; unapproved notes are never promoted)
+"""
+import json
+import os
+from pathlib import Path
+import uuid
+
+from tt_build.project import require
+from .store import (
+    SCHEMA_VERSION,
+    _require_schema_v2,
+    connect,
+    open_regular_nofollow,
+    sha256_bytes,
+    stable_id,
+    utc_now,
+    write_tx,
+)
+
+DEFAULT_MAX_PACK_BYTES = 16 * 1024
+
+
+def _verify_wiki_ref(ref_path):
+    """Validate a read-only Wiki/ADR reference pointer (never reads unapproved chat blobs)."""
+    p = Path(ref_path)
+    require(p.is_absolute() and '..' not in p.parts, f'wiki_ref must be canonical absolute: {ref_path}')
+    fd, st = open_regular_nofollow(p)
+    try:
+        chunks = []
+        while True:
+            c = os.read(fd, 65536)
+            if not c:
+                break
+            chunks.append(c)
+        raw = b''.join(chunks)
+    finally:
+        os.close(fd)
+    return dict(
+        path=str(p),
+        sha256=sha256_bytes(raw),
+        bytes=st.st_size,
+        authority='wiki_reference',
+    )
+
+
+def _compute_pack_body(c, pid, *, task_id=None, goal_id=None, scope_ref=None,
+                       recipient=None, wiki_refs=(), max_bytes=DEFAULT_MAX_PACK_BYTES):
+    require(c.execute('SELECT 1 FROM projects WHERE project_id=?', (pid,)).fetchone() is not None,
+            'unknown project_id')
+
+    # Source health flags (never hide degraded state!)
+    degraded_sources = [
+        dict(r) for r in c.execute(
+            "SELECT source_id, source_name, status, conflict_flag, error_count "
+            "FROM import_cursors WHERE project_id=? AND (status!='OK' OR conflict_flag!=0 OR error_count>0)",
+            (pid,),
+        ).fetchall()
+    ]
+
+    # Active/target coord task (R3 opt-in) and projections (R2.1)
+    coord_task = None
+    if task_id:
+        row = c.execute(
+            'SELECT * FROM coord_tasks WHERE project_id=? AND task_id=?', (pid, task_id)
+        ).fetchone()
+        if row:
+            coord_task = {
+                'task_id': row['task_id'],
+                'goal_id': row['goal_id'],
+                'plan_version': row['plan_version'],
+                'state': row['state'],
+                'owner_agent': row['owner_agent'],
+                'owner_session': row['owner_session'],
+                'owner_epoch': row['owner_epoch'],
+                'attempt_no': row['attempt_no'],
+                'worktree_id': row['worktree_id'],
+                'depends_on': json.loads(row['depends_on_json']),
+            }
+
+    # Latest APPROVED decision_refs (by scope_ref if provided)
+    if scope_ref:
+        dec_rows = c.execute(
+            "SELECT decision_id, scope_level, scope_ref, revision, status, approval_ref, "
+            "supersedes, content_sha256, authority_path FROM decision_refs "
+            "WHERE project_id=? AND status='APPROVED' AND (scope_ref=? OR scope_level='project') "
+            "ORDER BY revision DESC LIMIT 10",
+            (pid, str(scope_ref)),
+        ).fetchall()
+    else:
+        dec_rows = c.execute(
+            "SELECT decision_id, scope_level, scope_ref, revision, status, approval_ref, "
+            "supersedes, content_sha256, authority_path FROM decision_refs "
+            "WHERE project_id=? AND status='APPROVED' ORDER BY revision DESC LIMIT 10",
+            (pid,),
+        ).fetchall()
+    decisions = [dict(r) for r in dec_rows]
+
+    # Open/Deferred material & blocking objections (NEVER drop these during compaction!)
+    obj_rows = c.execute(
+        "SELECT objection_id, severity, status, claim, review_id, raised_by_role "
+        "FROM objections WHERE project_id=? AND status IN ('OPEN', 'ACKNOWLEDGED', 'DEFERRED') "
+        "ORDER BY CASE severity WHEN 'BLOCKING' THEN 0 WHEN 'MATERIAL' THEN 1 ELSE 2 END, created_at DESC LIMIT 10",
+        (pid,),
+    ).fetchall()
+    open_objections = [dict(r) for r in obj_rows]
+
+    # Unread critical Mailbox summaries (bounded)
+    unread_critical = []
+    if recipient:
+        rcpt = stable_id(recipient, 'recipient')
+        m_rows = c.execute(
+            "SELECT m.message_id, m.kind, m.subject, m.ref_decision_id, m.authority_origin, m.created_at "
+            "FROM mailbox_recipients r JOIN mailbox_messages m ON m.message_id = r.message_id "
+            "WHERE r.project_id=? AND r.recipient_instance=? AND r.delivery_status='PENDING' "
+            "AND m.kind IN ('DECISION_UPDATE', 'HUMAN_CORRECTION', 'OBJECTION', 'ESCALATION') "
+            "ORDER BY m.seq DESC LIMIT 10",
+            (pid, rcpt),
+        ).fetchall()
+        unread_critical = [dict(r) for r in m_rows]
+
+    # Verified v2 build receipt refs for target task
+    build_refs = []
+    if task_id:
+        b_rows = c.execute(
+            'SELECT receipt_id, execution_status, candidate_status, evidence_status, '
+            'acceptance_eligible, receipt_schema_version, conflict_status, receipt_sha256 '
+            'FROM build_receipt_refs WHERE project_id=? AND task_id=? ORDER BY updated_at DESC LIMIT 5',
+            (pid, task_id),
+        ).fetchall()
+        build_refs = [dict(r) for r in b_rows]
+
+    verified_wiki = [_verify_wiki_ref(w) for w in wiki_refs]
+
+    pack = {
+        'schema_version': SCHEMA_VERSION,
+        'project_id': pid,
+        'goal_id': goal_id or (coord_task['goal_id'] if coord_task else None),
+        'task_id': task_id,
+        'scope_ref': scope_ref,
+        'authority': 'context_snapshot_only',
+        'source_health': 'DEGRADED' if degraded_sources else 'OK',
+        'degraded_sources': degraded_sources,
+        'coord_task': coord_task,
+        'approved_decisions': decisions,
+        'open_objections': open_objections,
+        'unread_critical_messages': unread_critical,
+        'build_receipts': build_refs,
+        'wiki_refs': verified_wiki,
+    }
+    encoded = json.dumps(pack, ensure_ascii=False, sort_keys=True)
+    byte_size = len(encoded.encode('utf-8'))
+    require(byte_size <= int(max_bytes), f'context pack exceeds max_bytes ({byte_size} > {max_bytes})')
+    return pack, encoded, sha256_bytes(encoded.encode('utf-8')), byte_size
+
+
+def build_context_pack(home, project_id, *, task_id=None, goal_id=None, scope_ref=None,
+                       recipient=None, wiki_refs=(), max_bytes=DEFAULT_MAX_PACK_BYTES):
+    pid = stable_id(project_id, 'project_id')
+    tid = stable_id(task_id, 'task_id') if task_id else None
+    gid = stable_id(goal_id, 'goal_id') if goal_id else None
+    now = utc_now()
+    pack_id = f'ctx-{uuid.uuid4().hex[:12]}'
+
+    con = connect(home, readonly=False)
+    try:
+        def op(c):
+            _require_schema_v2(c)
+            pack, encoded, csha, bsize = _compute_pack_body(
+                c, pid, task_id=tid, goal_id=gid, scope_ref=scope_ref,
+                recipient=recipient, wiki_refs=wiki_refs, max_bytes=max_bytes,
+            )
+            c.execute(
+                'INSERT INTO context_packs(pack_id, project_id, goal_id, task_id, scope_ref, '
+                'content_sha256, pack_json, byte_size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (pack_id, pid, pack['goal_id'], tid, scope_ref, csha, encoded, bsize, now),
+            )
+            return dict(
+                status='BUILT',
+                pack_id=pack_id,
+                content_sha256=csha,
+                byte_size=bsize,
+                pack=pack,
+                schema_version=SCHEMA_VERSION,
+            )
+        return write_tx(con, op)
+    finally:
+        con.close()
+
+
+def verify_context_pack(home, project_id, pack_id, *, recipient=None):
+    """Check whether a saved Context Pack still matches live authoritative SQLite state (drift detection)."""
+    pid = stable_id(project_id, 'project_id')
+    pkid = stable_id(pack_id, 'pack_id')
+    con = connect(home, readonly=True)
+    try:
+        _require_schema_v2(con)
+        row = con.execute(
+            'SELECT * FROM context_packs WHERE project_id=? AND pack_id=?', (pid, pkid)
+        ).fetchone()
+        require(row is not None, f'unknown context pack: {pkid}')
+        saved = json.loads(row['pack_json'])
+        wiki_paths = [w['path'] for w in saved.get('wiki_refs') or []]
+        live, _, live_sha, _ = _compute_pack_body(
+            con, pid,
+            task_id=saved.get('task_id'),
+            goal_id=saved.get('goal_id'),
+            scope_ref=saved.get('scope_ref'),
+            recipient=recipient,
+            wiki_refs=wiki_paths,
+        )
+        drifted = live_sha != row['content_sha256']
+        drift_reasons = []
+        if drifted:
+            for k in ('coord_task', 'approved_decisions', 'open_objections', 'unread_critical_messages', 'build_receipts', 'wiki_refs', 'source_health'):
+                if saved.get(k) != live.get(k):
+                    drift_reasons.append(k)
+        return dict(
+            status='STALE' if drifted else 'FRESH',
+            pack_id=pkid,
+            drifted=drifted,
+            drift_reasons=drift_reasons,
+            saved_sha256=row['content_sha256'],
+            live_sha256=live_sha,
+            schema_version=SCHEMA_VERSION,
+        )
+    finally:
+        con.close()
