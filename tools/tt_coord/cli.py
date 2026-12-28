@@ -1,10 +1,9 @@
-"""Thin CLI handler for `tools/tt coord ...` (R2 read-only projection & stable identity)."""
+"""Thin CLI handler for `tools/tt coord ...` (R2.1 schema v2 + opt-in R3/G1)."""
 import argparse
 import json
 import os
 import sqlite3
 import subprocess
-import sys
 
 from .importer import (
     import_build_receipt,
@@ -12,7 +11,10 @@ from .importer import (
     import_events_jsonl,
     import_task_guard,
 )
+from .migrate import migrate_v1_to_v2
 from .store import (
+    SCHEMA_VERSION,
+    VALID_SOURCE_KINDS,
     agent_list,
     coord_home,
     doctor,
@@ -20,10 +22,21 @@ from .store import (
     init_db,
     project_status,
     register_project,
+    register_source,
     register_worktree,
+    source_list,
     task_list,
     task_show,
 )
+
+ERROR_STATUSES = {
+    'EVENT_ID_CONFLICT',
+    'CONFLICT_REWRITE',
+    'RECEIPT_CONFLICT',
+    'MIGRATION_REQUIRED',
+    'BLOCKED_DUPLICATE_PROJECT_COMMON_DIR',
+    'BLOCKED',
+}
 
 
 def parse_coord_args(argv):
@@ -32,6 +45,9 @@ def parse_coord_args(argv):
 
     actions.add_parser('init', allow_abbrev=False)
     actions.add_parser('doctor', allow_abbrev=False)
+
+    mig = actions.add_parser('migrate', allow_abbrev=False)
+    mig.add_argument('--backup-dir', default=None)
 
     rp = actions.add_parser('register-project', allow_abbrev=False)
     rp.add_argument('--root', required=True)
@@ -43,10 +59,24 @@ def parse_coord_args(argv):
     rw.add_argument('--root', required=True)
     rw.add_argument('--worktree-id', default=None)
 
+    rs = actions.add_parser('register-source', allow_abbrev=False)
+    rs.add_argument('--project', required=True)
+    rs.add_argument('--kind', choices=list(VALID_SOURCE_KINDS), required=True)
+    rs.add_argument('--path', required=True)
+    rs.add_argument('--worktree-id', default=None)
+    rs.add_argument('--source-id', default=None)
+    rs.add_argument('--alias', default=None)
+    rs.add_argument('--host-instance-id', default=None)
+
+    sl = actions.add_parser('source', allow_abbrev=False)
+    sl.add_argument('sub', choices=['list'])
+    sl.add_argument('--project', required=True)
+
     imp = actions.add_parser('import', allow_abbrev=False)
     imp.add_argument('--project', required=True)
     imp.add_argument('--kind', choices=['events', 'task-guard', 'dispatch', 'build-receipt'], required=True)
-    imp.add_argument('--source', required=True)
+    imp.add_argument('--source', default=None)
+    imp.add_argument('--source-id', default=None)
     imp.add_argument('--source-name', default=None)
 
     ps = actions.add_parser('project', allow_abbrev=False)
@@ -62,7 +92,9 @@ def parse_coord_args(argv):
     tk.add_argument('sub', choices=['list', 'show', 'ready'])
     tk.add_argument('--project', required=True)
     tk.add_argument('--task', default=None)
+    tk.add_argument('--source-id', default=None)
     tk.add_argument('--state', default=None)
+    tk.add_argument('--active-only', action='store_true')
     tk.add_argument('--limit', type=int, default=20)
     tk.add_argument('--offset', type=int, default=0)
 
@@ -70,6 +102,9 @@ def parse_coord_args(argv):
     ev.add_argument('sub', choices=['query'])
     ev.add_argument('--project', required=True)
     ev.add_argument('--task', default=None)
+    ev.add_argument('--goal', default=None)
+    ev.add_argument('--dispatch', default=None)
+    ev.add_argument('--source-id', default=None)
     ev.add_argument('--after-seq', type=int, default=0)
     ev.add_argument('--limit', type=int, default=20)
 
@@ -85,22 +120,34 @@ def run_coord_cli(argv):
             result = init_db(home)
         elif args.action == 'doctor':
             result = doctor(home)
+        elif args.action == 'migrate':
+            result = migrate_v1_to_v2(home, backup_dir=args.backup_dir)
         elif args.action == 'register-project':
             result = register_project(home, args.root, project_id=args.project_id, alias=args.alias)
         elif args.action == 'register-worktree':
             result = register_worktree(home, args.project, args.root, worktree_id=args.worktree_id)
+        elif args.action == 'register-source':
+            result = register_source(
+                home, args.project, args.path, args.kind,
+                worktree_id=args.worktree_id, source_id=args.source_id,
+                alias=args.alias, host_instance_id=args.host_instance_id,
+            )
+        elif args.action == 'source':
+            result = source_list(home, args.project)
         elif args.action == 'import':
             if args.kind == 'events':
                 result = import_events_jsonl(home, args.project, args.source,
-                                             source_name=args.source_name or 'runtime_events')
+                                             source_id=args.source_id, source_name=args.source_name)
             elif args.kind == 'task-guard':
                 result = import_task_guard(home, args.project, args.source,
-                                           source_name=args.source_name or 'task_guard')
+                                           source_id=args.source_id, source_name=args.source_name)
             elif args.kind == 'dispatch':
                 result = import_dispatch_ledger(home, args.project, args.source,
-                                                source_name=args.source_name or 'dispatch_state')
+                                                source_id=args.source_id, source_name=args.source_name)
             else:
-                result = import_build_receipt(home, args.project, args.source)
+                if not args.source:
+                    raise ValueError('build-receipt import requires --source <receipt.json>')
+                result = import_build_receipt(home, args.project, args.source, source_id=args.source_id)
         elif args.action == 'project':
             result = project_status(home, args.project)
         elif args.action == 'agent':
@@ -109,20 +156,24 @@ def run_coord_cli(argv):
             if args.sub == 'show':
                 if not args.task:
                     raise ValueError('task show requires --task')
-                result = task_show(home, args.project, args.task)
+                result = task_show(home, args.project, args.task, source_id=args.source_id)
             elif args.sub == 'ready':
-                # R2 is read-only projection; never grants claim authority.
-                result = task_list(home, args.project, state='READY', limit=args.limit, offset=args.offset)
-                result['note'] = 'R2 projection only; formal READY/claim requires R3 authority migration.'
+                # R2.1 projection-only ready view; formal claim is opt-in via R3 coord-task command.
+                result = task_list(home, args.project, state='READY', source_id=args.source_id,
+                                   include_stale=not args.active_only, limit=args.limit, offset=args.offset)
+                result['note'] = 'R2.1 projection only; formal READY/claim requires R3 authority migration.'
             else:
-                result = task_list(home, args.project, state=args.state, limit=args.limit, offset=args.offset)
+                result = task_list(home, args.project, state=args.state, source_id=args.source_id,
+                                   include_stale=not args.active_only, limit=args.limit, offset=args.offset)
         else:
             result = events_query(home, args.project, after_seq=args.after_seq,
-                                  task_id=args.task, limit=args.limit)
-        code = 0 if result.get('status') not in ('EVENT_ID_CONFLICT', 'BLOCKED') else 2
+                                  task_id=args.task, goal_id=args.goal,
+                                  dispatch_id=args.dispatch, source_id=args.source_id,
+                                  limit=args.limit)
+        code = 0 if result.get('status') not in ERROR_STATUSES else 2
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as exc:
         result = dict(status='BLOCKED', error=str(exc), authority='projection_only', claim_enabled=False)
         code = 2
-    result.setdefault('schema_version', 1)
+    result.setdefault('schema_version', SCHEMA_VERSION)
     print(json.dumps(result, ensure_ascii=False))
     return code

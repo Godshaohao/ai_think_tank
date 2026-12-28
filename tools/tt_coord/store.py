@@ -1,15 +1,18 @@
-"""Local SQLite WAL coordination store (R2 read-only projection & stable identity).
+"""Local SQLite WAL coordination store (R2.1 schema v2: trusted sources, stable identity, projections).
 
-Uses Python stdlib sqlite3 with the canonical schema in schema.sql (user_version=1).
+Uses Python stdlib sqlite3 with the canonical schema in schema.sql (user_version=2).
 Local filesystems ONLY; refuses NFS/network mounts and symlinks.
 """
 import datetime
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import re
 import sqlite3
+import stat
 import subprocess
 import time
 import uuid
@@ -17,12 +20,14 @@ import uuid
 from tt_build.project import digest, ident, require
 from tt_build.state import local, private
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SCHEMA_PATH = Path(__file__).resolve().parent / 'schema.sql'
 DB_FILENAME = 'coord.sqlite'
-DEFAULT_BUSY_TIMEOUT_MS = 2000
+DEFAULT_BUSY_TIMEOUT_MS = 5000
+DEFAULT_TX_DEADLINE_MS = 10000
 MAX_PAGE_LIMIT = 100
 DEFAULT_PAGE_LIMIT = 20
+VALID_SOURCE_KINDS = ('events', 'task_guard', 'dispatch_state', 'build_receipt_root', 'review_records')
 
 
 def utc_now():
@@ -65,14 +70,21 @@ def connect(home, *, readonly=False, busy_timeout_ms=DEFAULT_BUSY_TIMEOUT_MS):
     return con
 
 
-def write_tx(con, fn, *, retries=5):
-    """Run fn(con) inside a short BEGIN IMMEDIATE transaction with bounded BUSY retry."""
-    for attempt in range(retries + 1):
+def write_tx(con, fn, *, deadline_ms=DEFAULT_TX_DEADLINE_MS, stats=None):
+    """Run fn(con) inside a short BEGIN IMMEDIATE transaction with deadline-based BUSY backoff."""
+    start = time.monotonic()
+    deadline = start + (deadline_ms / 1000.0)
+    backoff = 0.01
+    attempt = 0
+    while True:
         try:
             con.execute('BEGIN IMMEDIATE')
             try:
                 result = fn(con)
                 con.execute('COMMIT')
+                if stats is not None:
+                    stats['busy_retries'] = stats.get('busy_retries', 0) + attempt
+                    stats['tx_ms'] = stats.get('tx_ms', 0.0) + ((time.monotonic() - start) * 1000.0)
                 return result
             except BaseException:
                 if con.in_transaction:
@@ -81,9 +93,16 @@ def write_tx(con, fn, *, retries=5):
         except sqlite3.OperationalError as exc:
             msg = str(exc).lower()
             is_busy = getattr(exc, 'sqlite_errorcode', None) in (5, 6) or 'locked' in msg or 'busy' in msg
-            if is_busy and attempt < retries:
-                time.sleep(0.02 * (attempt + 1))
+            now = time.monotonic()
+            if is_busy and now < deadline:
+                attempt += 1
+                remaining = max(0.001, deadline - now)
+                sleep_s = min(remaining, backoff + random.uniform(0.0, backoff * 0.5))
+                time.sleep(sleep_s)
+                backoff = min(0.2, backoff * 1.8)
                 continue
+            if stats is not None:
+                stats['busy_retries'] = stats.get('busy_retries', 0) + attempt
             raise
 
 
@@ -100,6 +119,15 @@ def init_db(home):
             schema_sql = SCHEMA_PATH.read_text(encoding='utf-8')
             con.executescript(schema_sql)
             con.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
+        elif cur_ver == 1:
+            return dict(
+                status='MIGRATION_REQUIRED',
+                home=str(home),
+                db=str(p),
+                current_schema_version=1,
+                target_schema_version=SCHEMA_VERSION,
+                error='schema v1 detected; run `tt coord migrate` after stopping importers (never silently rewritten)',
+            )
         else:
             require(cur_ver == SCHEMA_VERSION, f'unsupported coord schema user_version={cur_ver}')
         if p.exists():
@@ -111,9 +139,17 @@ def init_db(home):
             journal_mode=mode,
             schema_version=SCHEMA_VERSION,
             authority='projection_only',
+            claim_enabled=False,
         )
     finally:
         con.close()
+
+
+def _require_schema_v2(con):
+    ver = con.execute('PRAGMA user_version').fetchone()[0]
+    require(ver == SCHEMA_VERSION,
+            f'incompatible coord schema user_version={ver} (expected {SCHEMA_VERSION}); run `tt coord migrate` if v1')
+    return ver
 
 
 def git_worktree_info(root):
@@ -155,27 +191,58 @@ def git_worktree_info(root):
 
 
 def register_project(home, root, *, project_id=None, alias=None):
+    """Register a Git project idempotently (P0R-06: repeat registration reuses logical project_id)."""
     info = git_worktree_info(root)
-    pid = stable_id(project_id, 'project_id') if project_id else f'proj-{uuid.uuid4()}'
+    requested_pid = stable_id(project_id, 'project_id') if project_id else None
     if alias is not None:
         alias = ident(alias)
     now = utc_now()
     con = connect(home, readonly=False)
     try:
         def op(c):
-            existing = c.execute('SELECT * FROM projects WHERE project_id=?', (pid,)).fetchone()
-            if existing:
-                require(existing['common_dir_key'] == info['common_dir_key'],
-                        'project_id already bound to a different repository')
-                row = dict(existing)
+            _require_schema_v2(c)
+            by_common = c.execute(
+                'SELECT * FROM projects WHERE common_dir_key=?', (info['common_dir_key'],)
+            ).fetchone()
+            if requested_pid:
+                by_id = c.execute('SELECT * FROM projects WHERE project_id=?', (requested_pid,)).fetchone()
+                if by_id:
+                    require(by_id['common_dir_key'] == info['common_dir_key'],
+                            'project_id already bound to a different repository')
+                    row = dict(by_id)
+                    status = 'ALREADY_REGISTERED'
+                elif by_common:
+                    raise ValueError(
+                        f"repository already registered under project_id={by_common['project_id']}; "
+                        f"cannot create duplicate project_id={requested_pid}"
+                    )
+                else:
+                    c.execute(
+                        'INSERT INTO projects(project_id, alias, common_dir_key, canonical_root, created_at) '
+                        'VALUES (?, ?, ?, ?, ?)',
+                        (requested_pid, alias, info['common_dir_key'], info['canonical_root'], now),
+                    )
+                    row = dict(c.execute('SELECT * FROM projects WHERE project_id=?', (requested_pid,)).fetchone())
+                    status = 'REGISTERED'
+            elif by_common:
+                row = dict(by_common)
+                status = 'ALREADY_REGISTERED'
             else:
+                new_pid = f'proj-{uuid.uuid4()}'
                 c.execute(
                     'INSERT INTO projects(project_id, alias, common_dir_key, canonical_root, created_at) '
                     'VALUES (?, ?, ?, ?, ?)',
-                    (pid, alias, info['common_dir_key'], info['canonical_root'], now),
+                    (new_pid, alias, info['common_dir_key'], info['canonical_root'], now),
                 )
-                row = dict(c.execute('SELECT * FROM projects WHERE project_id=?', (pid,)).fetchone())
-            wt_id = f"wt-{info['git_dir_key'][:12]}"
+                row = dict(c.execute('SELECT * FROM projects WHERE project_id=?', (new_pid,)).fetchone())
+                status = 'REGISTERED'
+
+            pid = row['project_id']
+            existing_wt = c.execute(
+                'SELECT * FROM worktrees WHERE project_id=? AND git_dir_key=?',
+                (pid, info['git_dir_key']),
+            ).fetchone()
+            wt_id = existing_wt['worktree_id'] if existing_wt else f"wt-{info['git_dir_key'][:12]}"
             c.execute(
                 'INSERT INTO worktrees(project_id, worktree_id, canonical_root, branch, head_commit, '
                 'git_dir_key, status, observed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) '
@@ -184,37 +251,212 @@ def register_project(home, root, *, project_id=None, alias=None):
                 (pid, wt_id, info['canonical_root'], info['branch'], info['head_commit'],
                  info['git_dir_key'], 'ACTIVE', now),
             )
-            return dict(status='REGISTERED', project=row, worktree_id=wt_id)
+            return dict(status=status, project=row, worktree_id=wt_id)
         return write_tx(con, op)
     finally:
         con.close()
 
 
 def register_worktree(home, project_id, root, *, worktree_id=None):
+    """Register a linked worktree without allowing explicit worktree_id rebinding (P0R-06)."""
     pid = stable_id(project_id, 'project_id')
     info = git_worktree_info(root)
-    wt_id = stable_id(worktree_id, 'worktree_id') if worktree_id else f"wt-{info['git_dir_key'][:12]}"
+    explicit_wt = stable_id(worktree_id, 'worktree_id') if worktree_id else None
     now = utc_now()
     con = connect(home, readonly=False)
     try:
         def op(c):
+            _require_schema_v2(c)
             proj = c.execute('SELECT * FROM projects WHERE project_id=?', (pid,)).fetchone()
             require(proj is not None, 'unknown project_id')
             require(proj['common_dir_key'] == info['common_dir_key'],
                     'worktree does not share git-common-dir with project')
+            by_git = c.execute(
+                'SELECT * FROM worktrees WHERE project_id=? AND git_dir_key=?',
+                (pid, info['git_dir_key']),
+            ).fetchone()
+            if explicit_wt:
+                by_id = c.execute(
+                    'SELECT * FROM worktrees WHERE project_id=? AND worktree_id=?',
+                    (pid, explicit_wt),
+                ).fetchone()
+                if by_id:
+                    require(by_id['git_dir_key'] == info['git_dir_key']
+                            and by_id['canonical_root'] == info['canonical_root'],
+                            'worktree_id already bound to a different worktree')
+                if by_git and by_git['worktree_id'] != explicit_wt:
+                    raise ValueError(
+                        f"worktree already registered under worktree_id={by_git['worktree_id']}; "
+                        f"refusing to alias/rebind to {explicit_wt}"
+                    )
+                wt_id = explicit_wt
+            elif by_git:
+                wt_id = by_git['worktree_id']
+            else:
+                wt_id = f"wt-{info['git_dir_key'][:12]}"
+
             c.execute(
                 'INSERT INTO worktrees(project_id, worktree_id, canonical_root, branch, head_commit, '
                 'git_dir_key, status, observed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) '
                 'ON CONFLICT(project_id, worktree_id) DO UPDATE SET '
-                'canonical_root=excluded.canonical_root, branch=excluded.branch, '
-                'head_commit=excluded.head_commit, observed_at=excluded.observed_at',
+                'branch=excluded.branch, head_commit=excluded.head_commit, observed_at=excluded.observed_at',
                 (pid, wt_id, info['canonical_root'], info['branch'], info['head_commit'],
                  info['git_dir_key'], 'ACTIVE', now),
             )
             return dict(status='REGISTERED', project_id=pid, worktree_id=wt_id,
-                        canonical_root=info['canonical_root'], branch=info['branch'],
-                        head_commit=info['head_commit'])
+                        canonical_root=info['canonical_root'], git_dir_key=info['git_dir_key'],
+                        branch=info['branch'], head_commit=info['head_commit'])
         return write_tx(con, op)
+    finally:
+        con.close()
+
+
+def assert_no_symlink_components(base_root, target_path):
+    """Verify no symlink exists at or between base_root and target_path."""
+    base = Path(base_root)
+    target = Path(target_path)
+    require(base.is_absolute() and target.is_absolute(), 'paths must be absolute')
+    try:
+        rel = target.relative_to(base)
+    except ValueError:
+        raise ValueError(f'source path {target} escapes bound root {base}')
+    cur = base
+    require(not cur.is_symlink(), f'bound root must not be a symlink: {cur}')
+    for part in rel.parts:
+        cur = cur / part
+        st = os.lstat(cur)
+        require(not stat.S_ISLNK(st.st_mode), f'symlink component refused: {cur}')
+    return target
+
+
+def open_regular_nofollow(path):
+    """Open an existing regular non-symlink file safely using O_NOFOLLOW and return (fd, fstat)."""
+    p = Path(path)
+    require(p.is_absolute(), f'expected absolute path: {p}')
+    # Also ensure immediate parent components are not symlinks when checking resolved path.
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(str(p), flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f'symlink refused: {p}') from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f'expected regular file: {p}')
+        return fd, st
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def register_source(home, project_id, path, source_kind, *, worktree_id=None, source_id=None,
+                    alias=None, host_instance_id=None, registered_by='operator'):
+    """Register a trusted source bound to project_id (and worktree_id for workspace sources) (P0R-02/03)."""
+    pid = stable_id(project_id, 'project_id')
+    require(source_kind in VALID_SOURCE_KINDS, f'invalid source_kind: {source_kind}')
+    raw_p = Path(path)
+    require(raw_p.is_absolute(), 'source path must be absolute')
+    # Reject explicit symlink leaf or parent traversal
+    require('..' not in raw_p.parts, 'source path must not contain ..')
+    if source_id is not None:
+        source_id = stable_id(source_id, 'source_id')
+    if alias is not None:
+        alias = stable_id(alias, 'alias')
+    if host_instance_id is not None:
+        host_instance_id = stable_id(host_instance_id, 'host_instance_id')
+    now = utc_now()
+
+    con = connect(home, readonly=False)
+    try:
+        def op(c):
+            _require_schema_v2(c)
+            proj = c.execute('SELECT * FROM projects WHERE project_id=?', (pid,)).fetchone()
+            require(proj is not None, 'unknown project_id')
+
+            if source_kind in ('build_receipt_root', 'review_records'):
+                # Explicitly bound external root directory (must be real dir, no symlink).
+                require(not raw_p.is_symlink(), f'symlink refused: {raw_p}')
+                canon = raw_p.resolve(strict=True)
+                require(str(canon) == str(raw_p), f'require canonical path (got {raw_p}, resolved {canon})')
+                st = os.lstat(canon)
+                require(stat.S_ISDIR(st.st_mode), f'expected directory for {source_kind}: {canon}')
+                # Prevent claiming another project's root
+                other_wt = c.execute(
+                    'SELECT project_id FROM worktrees WHERE project_id!=? AND canonical_root=?',
+                    (pid, str(canon)),
+                ).fetchone()
+                require(other_wt is None, 'external root matches another registered project worktree')
+                bound_wt_id = None
+                dev, ino = st.st_dev, st.st_ino
+            else:
+                require(worktree_id is not None, f'source_kind={source_kind} requires --worktree-id binding')
+                bound_wt_id = stable_id(worktree_id, 'worktree_id')
+                wt = c.execute(
+                    'SELECT * FROM worktrees WHERE project_id=? AND worktree_id=?',
+                    (pid, bound_wt_id),
+                ).fetchone()
+                require(wt is not None, 'unknown worktree_id for project')
+                assert_no_symlink_components(wt['canonical_root'], raw_p)
+                canon = raw_p.resolve(strict=True)
+                assert_no_symlink_components(wt['canonical_root'], canon)
+                require(str(canon) == str(raw_p), f'require canonical path (got {raw_p}, resolved {canon})')
+                fd, st = open_regular_nofollow(canon)
+                os.close(fd)
+                dev, ino = st.st_dev, st.st_ino
+
+            # Ensure this canonical path is NOT already registered to a DIFFERENT project!
+            conflict = c.execute(
+                'SELECT project_id, source_id FROM sources WHERE project_id!=? AND canonical_path=?',
+                (pid, str(canon)),
+            ).fetchone()
+            if conflict is not None:
+                raise ValueError(f"source path already bound to another project ({conflict['project_id']})")
+
+            existing = c.execute(
+                'SELECT * FROM sources WHERE project_id=? AND source_kind=? AND canonical_path=?',
+                (pid, source_kind, str(canon)),
+            ).fetchone()
+            if existing:
+                if source_id and existing['source_id'] != source_id:
+                    raise ValueError(f"source already registered as {existing['source_id']}")
+                if bound_wt_id and existing['worktree_id'] and existing['worktree_id'] != bound_wt_id:
+                    raise ValueError('source already bound to a different worktree_id')
+                c.execute(
+                    'UPDATE sources SET alias=COALESCE(?, alias), host_instance_id=COALESCE(?, host_instance_id), '
+                    'source_dev=?, source_inode=?, updated_at=? WHERE source_id=?',
+                    (alias, host_instance_id, dev, ino, now, existing['source_id']),
+                )
+                row = dict(c.execute('SELECT * FROM sources WHERE source_id=?', (existing['source_id'],)).fetchone())
+                return dict(status='ALREADY_REGISTERED', source=row)
+
+            sid = source_id or f"src-{digest([pid, bound_wt_id or 'project', source_kind, str(canon)])[:16]}"
+            by_sid = c.execute('SELECT * FROM sources WHERE source_id=?', (sid,)).fetchone()
+            require(by_sid is None, f'source_id already bound to another source: {sid}')
+            c.execute(
+                'INSERT INTO sources(source_id, project_id, worktree_id, source_kind, alias, canonical_path, '
+                'source_dev, source_inode, generation, host_instance_id, registered_by, status, notes, created_at, updated_at) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, NULL, ?, ?)',
+                (sid, pid, bound_wt_id, source_kind, alias or source_kind, str(canon),
+                 dev, ino, host_instance_id, registered_by, 'ACTIVE', now, now),
+            )
+            row = dict(c.execute('SELECT * FROM sources WHERE source_id=?', (sid,)).fetchone())
+            return dict(status='REGISTERED', source=row)
+        return write_tx(con, op)
+    finally:
+        con.close()
+
+
+def source_list(home, project_id):
+    pid = stable_id(project_id, 'project_id')
+    con = connect(home, readonly=True)
+    try:
+        _require_schema_v2(con)
+        rows = [dict(r) for r in con.execute(
+            'SELECT * FROM sources WHERE project_id=? ORDER BY source_kind, source_id', (pid,)
+        ).fetchall()]
+        return dict(status='OK', project_id=pid, sources=rows, schema_version=SCHEMA_VERSION)
     finally:
         con.close()
 
@@ -227,19 +469,55 @@ def doctor(home):
         journal = con.execute('PRAGMA journal_mode').fetchone()[0]
         fk = con.execute('PRAGMA foreign_keys').fetchone()[0]
         integrity = con.execute('PRAGMA integrity_check').fetchone()[0]
+        if schema_ver != SCHEMA_VERSION:
+            return dict(
+                status='MIGRATION_REQUIRED' if schema_ver == 1 else 'DEGRADED',
+                home=str(home),
+                db=str(p),
+                schema_version=schema_ver,
+                expected_schema_version=SCHEMA_VERSION,
+                journal_mode=journal,
+                foreign_keys=bool(fk),
+                integrity_check=integrity,
+                authority='projection_only',
+                claim_enabled=False,
+            )
         counts = {
             t: con.execute(f'SELECT COUNT(*) FROM {t}').fetchone()[0]
-            for t in ('projects', 'worktrees', 'agents', 'sessions',
-                      'task_projection', 'event_projection', 'import_cursors', 'build_receipt_refs')
+            for t in ('projects', 'worktrees', 'sources', 'agents', 'sessions',
+                      'task_projection', 'dispatch_attempts', 'event_projection',
+                      'import_cursors', 'build_receipt_refs', 'coord_tasks',
+                      'write_intents', 'decision_refs', 'review_requests')
         }
         stale_cursors = [
             dict(r) for r in con.execute(
-                "SELECT project_id, source_name, status, error_count, partial_tail_bytes, updated_at "
-                "FROM import_cursors WHERE status != 'OK' OR error_count > 0 OR partial_tail_bytes > 0"
+                "SELECT project_id, source_id, source_name, status, conflict_flag, error_count, "
+                "partial_tail_bytes, updated_at FROM import_cursors "
+                "WHERE status != 'OK' OR conflict_flag != 0 OR error_count > 0 OR partial_tail_bytes > 0"
             ).fetchall()
         ]
+        ambiguous_sources = [
+            dict(r) for r in con.execute(
+                "SELECT source_id, project_id, source_kind, alias, status FROM sources "
+                "WHERE status != 'ACTIVE'"
+            ).fetchall()
+        ]
+        conflicted_receipts = [
+            dict(r) for r in con.execute(
+                "SELECT project_id, source_id, receipt_id, task_id, conflict_status, conflict_detail "
+                "FROM build_receipt_refs WHERE conflict_status IS NOT NULL"
+            ).fetchall()
+        ]
+        healthy = (
+            integrity == 'ok'
+            and not stale_cursors
+            and not ambiguous_sources
+            and not conflicted_receipts
+        )
         return dict(
-            status='OK' if integrity == 'ok' and schema_ver == SCHEMA_VERSION else 'DEGRADED',
+            status='OK' if healthy else 'DEGRADED',
+            db_health='OK' if integrity == 'ok' else 'CORRUPT',
+            source_health='OK' if (not stale_cursors and not ambiguous_sources and not conflicted_receipts) else 'DEGRADED',
             home=str(home),
             db=str(p),
             schema_version=schema_ver,
@@ -248,6 +526,8 @@ def doctor(home):
             integrity_check=integrity,
             counts=counts,
             stale_or_degraded_cursors=stale_cursors,
+            non_active_sources=ambiguous_sources,
+            conflicted_receipts=conflicted_receipts,
             authority='projection_only',
             claim_enabled=False,
         )
@@ -265,28 +545,41 @@ def project_status(home, project_id):
     pid = stable_id(project_id, 'project_id')
     con = connect(home, readonly=True)
     try:
+        _require_schema_v2(con)
         proj = con.execute('SELECT * FROM projects WHERE project_id=?', (pid,)).fetchone()
         require(proj is not None, 'unknown project_id')
         wts = [dict(r) for r in con.execute(
             'SELECT * FROM worktrees WHERE project_id=? ORDER BY worktree_id', (pid,)
         ).fetchall()]
+        srcs = [dict(r) for r in con.execute(
+            'SELECT * FROM sources WHERE project_id=? ORDER BY source_kind, source_id', (pid,)
+        ).fetchall()]
         cursors = [dict(r) for r in con.execute(
-            'SELECT * FROM import_cursors WHERE project_id=? ORDER BY source_name', (pid,)
+            'SELECT * FROM import_cursors WHERE project_id=? ORDER BY source_id', (pid,)
         ).fetchall()]
         task_counts = {
             r['state']: r['cnt'] for r in con.execute(
-                'SELECT state, COUNT(*) AS cnt FROM task_projection WHERE project_id=? GROUP BY state', (pid,)
+                "SELECT state, COUNT(*) AS cnt FROM task_projection "
+                "WHERE project_id=? AND row_state='ACTIVE' GROUP BY state", (pid,)
+            ).fetchall()
+        }
+        stale_counts = {
+            r['row_state']: r['cnt'] for r in con.execute(
+                'SELECT row_state, COUNT(*) AS cnt FROM task_projection WHERE project_id=? GROUP BY row_state', (pid,)
             ).fetchall()
         }
         return dict(
             status='OK',
             project=dict(proj),
             worktrees=wts,
+            sources=srcs,
             task_counts=task_counts,
+            task_row_states=stale_counts,
             cursors=cursors,
             projection=True,
             authority='legacy_read_only',
             claim_enabled=False,
+            schema_version=SCHEMA_VERSION,
         )
     finally:
         con.close()
@@ -297,93 +590,129 @@ def agent_list(home, project_id, *, limit=DEFAULT_PAGE_LIMIT):
     lim = _clamp_limit(limit)
     con = connect(home, readonly=True)
     try:
+        _require_schema_v2(con)
         rows = [dict(r) for r in con.execute(
             'SELECT * FROM agents WHERE project_id=? ORDER BY agent_instance_id LIMIT ?',
             (pid, lim),
         ).fetchall()]
         sessions = [dict(r) for r in con.execute(
-            'SELECT * FROM sessions WHERE project_id=? ORDER BY observed_at DESC, session_id LIMIT ?',
+            'SELECT * FROM sessions WHERE project_id=? ORDER BY observed_at DESC, source_id, session_id LIMIT ?',
             (pid, lim),
         ).fetchall()]
         return dict(status='OK', project_id=pid, agents=rows, sessions=sessions,
-                    projection=True, claim_enabled=False)
+                    projection=True, claim_enabled=False, schema_version=SCHEMA_VERSION)
     finally:
         con.close()
 
 
-def task_list(home, project_id, *, state=None, limit=DEFAULT_PAGE_LIMIT, offset=0):
+def task_list(home, project_id, *, state=None, source_id=None, include_stale=True, limit=DEFAULT_PAGE_LIMIT, offset=0):
     pid = stable_id(project_id, 'project_id')
     lim = _clamp_limit(limit)
     off = max(0, int(offset))
     con = connect(home, readonly=True)
     try:
+        _require_schema_v2(con)
+        clauses = ['project_id=?']
+        params = [pid]
         if state:
-            rows = [dict(r) for r in con.execute(
-                'SELECT * FROM task_projection WHERE project_id=? AND state=? '
-                'ORDER BY task_id, source_name LIMIT ? OFFSET ?',
-                (pid, state, lim, off),
-            ).fetchall()]
-        else:
-            rows = [dict(r) for r in con.execute(
-                'SELECT * FROM task_projection WHERE project_id=? '
-                'ORDER BY task_id, source_name LIMIT ? OFFSET ?',
-                (pid, lim, off),
-            ).fetchall()]
+            clauses.append('state=?')
+            params.append(state)
+        if source_id:
+            clauses.append('source_id=?')
+            params.append(stable_id(source_id, 'source_id'))
+        if not include_stale:
+            clauses.append("row_state='ACTIVE'")
+        where = ' AND '.join(clauses)
+        rows = [dict(r) for r in con.execute(
+            f'SELECT * FROM task_projection WHERE {where} ORDER BY task_id, source_id LIMIT ? OFFSET ?',
+            (*params, lim, off),
+        ).fetchall()]
         return dict(status='OK', project_id=pid, tasks=rows, limit=lim, offset=off,
-                    projection=True, authority='legacy_read_only', claim_enabled=False)
+                    projection=True, authority='legacy_read_only', claim_enabled=False,
+                    schema_version=SCHEMA_VERSION)
     finally:
         con.close()
 
 
-def task_show(home, project_id, task_id):
+def task_show(home, project_id, task_id, *, source_id=None):
     pid = stable_id(project_id, 'project_id')
     tid = stable_id(task_id, 'task_id')
     con = connect(home, readonly=True)
     try:
-        rows = [dict(r) for r in con.execute(
-            'SELECT * FROM task_projection WHERE project_id=? AND task_id=? ORDER BY source_name',
-            (pid, tid),
-        ).fetchall()]
+        _require_schema_v2(con)
+        if source_id:
+            sid = stable_id(source_id, 'source_id')
+            rows = [dict(r) for r in con.execute(
+                'SELECT * FROM task_projection WHERE project_id=? AND task_id=? AND source_id=?',
+                (pid, tid, sid),
+            ).fetchall()]
+            attempts = [dict(r) for r in con.execute(
+                'SELECT * FROM dispatch_attempts WHERE project_id=? AND task_id=? AND source_id=? '
+                'ORDER BY dispatch_id, attempt_no LIMIT 50',
+                (pid, tid, sid),
+            ).fetchall()]
+        else:
+            rows = [dict(r) for r in con.execute(
+                'SELECT * FROM task_projection WHERE project_id=? AND task_id=? ORDER BY source_id',
+                (pid, tid),
+            ).fetchall()]
+            attempts = [dict(r) for r in con.execute(
+                'SELECT * FROM dispatch_attempts WHERE project_id=? AND task_id=? '
+                'ORDER BY source_id, dispatch_id, attempt_no LIMIT 50',
+                (pid, tid),
+            ).fetchall()]
         builds = [dict(r) for r in con.execute(
-            'SELECT * FROM build_receipt_refs WHERE project_id=? AND task_id=? ORDER BY observed_at DESC LIMIT 20',
+            'SELECT * FROM build_receipt_refs WHERE project_id=? AND task_id=? ORDER BY updated_at DESC LIMIT 20',
             (pid, tid),
         ).fetchall()]
+        ambiguous = len(rows) > 1 and source_id is None
         return dict(
-            status='OK' if rows or builds else 'NOT_FOUND',
+            status='OK' if rows or builds or attempts else 'NOT_FOUND',
             project_id=pid,
             task_id=tid,
+            ambiguous_sources=ambiguous,
             projections=rows,
+            dispatch_attempts=attempts,
             build_receipts=builds,
             projection=True,
             authority='legacy_read_only',
             claim_enabled=False,
+            schema_version=SCHEMA_VERSION,
         )
     finally:
         con.close()
 
 
-def events_query(home, project_id, *, after_seq=0, task_id=None, limit=DEFAULT_PAGE_LIMIT):
+def events_query(home, project_id, *, after_seq=0, task_id=None, goal_id=None,
+                 dispatch_id=None, source_id=None, limit=DEFAULT_PAGE_LIMIT):
     pid = stable_id(project_id, 'project_id')
     lim = _clamp_limit(limit)
     after = max(0, int(after_seq))
     con = connect(home, readonly=True)
     try:
+        _require_schema_v2(con)
+        clauses = ['project_id=?', 'seq>?']
+        params = [pid, after]
         if task_id:
-            tid = stable_id(task_id, 'task_id')
-            rows = [dict(r) for r in con.execute(
-                'SELECT * FROM event_projection WHERE project_id=? AND task_id=? AND seq>? '
-                'ORDER BY seq LIMIT ?',
-                (pid, tid, after, lim),
-            ).fetchall()]
-        else:
-            rows = [dict(r) for r in con.execute(
-                'SELECT * FROM event_projection WHERE project_id=? AND seq>? '
-                'ORDER BY seq LIMIT ?',
-                (pid, after, lim),
-            ).fetchall()]
+            clauses.append('task_id=?')
+            params.append(stable_id(task_id, 'task_id'))
+        if goal_id:
+            clauses.append('goal_id=?')
+            params.append(stable_id(goal_id, 'goal_id'))
+        if dispatch_id:
+            clauses.append('dispatch_id=?')
+            params.append(stable_id(dispatch_id, 'dispatch_id'))
+        if source_id:
+            clauses.append('source_id=?')
+            params.append(stable_id(source_id, 'source_id'))
+        where = ' AND '.join(clauses)
+        rows = [dict(r) for r in con.execute(
+            f'SELECT * FROM event_projection WHERE {where} ORDER BY seq LIMIT ?',
+            (*params, lim),
+        ).fetchall()]
         next_cursor = rows[-1]['seq'] if rows else after
         return dict(status='OK', project_id=pid, events=rows, next_cursor=next_cursor,
-                    limit=lim, projection=True)
+                    limit=lim, projection=True, schema_version=SCHEMA_VERSION)
     finally:
         con.close()
 
