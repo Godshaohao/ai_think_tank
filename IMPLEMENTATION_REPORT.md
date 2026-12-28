@@ -15,18 +15,24 @@
 
 ### 参考源码对照表（REF-01..16）
 
-| ID | 状态 | 用途 / 理由 |
-|---|---|---|
-| REF-01 (git worktree) | 实际复用 | R0/R1 独立 worktree 隔离与 `git-common-dir` 身份核对；不宣称 OS 沙箱 |
-| REF-02 (Cargo build cache/metadata) | 实际复用 | `CARGO_TARGET_DIR`/`CARGO_BUILD_BUILD_DIR` 与 `cargo metadata` 校验；不删活动锁 |
-| REF-03 (sccache Rust.md) | 暂缓 | 未预装 `sccache`，列为 R1 `FIX-11` 待测可选项 |
-| REF-04..REF-09 (Beads / Agent Mail / Gas Town / Magentic-One / MAST) | 机制参考 | 指导 R2–R5 设计（不引入 Dolt、不双写 archive/DB、不强制单 Orchestrator） |
-| REF-10 (rusqlite / SQLite WAL) | 暂缓 | 待 R2 启用独立只读投影时锁定版本 |
-| REF-11 (rmcp) | 暂缓 | 待 R4 MCP 服务阶段核对与 OpenCode 版本兼容 |
-| REF-12..REF-13 (LangGraph / Letta / OpenAI Agents SDK) | 机制参考 | R5 context pack 与跨 Session 交接设计，不引入新云依赖 |
-| REF-14 (现有 LLM Wiki) | 实际复用 | 保持既有脚本与审核权威，未新建第二套 Wiki |
-| REF-15 (sqlite-vec) | 暂缓 | R6 可选派生语义索引 |
-| REF-16 (OpenCode upstream) | 暂缓 | R4/R5 需在内网实机版本验证 |
+| ID | 项目 / 来源 | 状态 | 版本 / 许可 / MSRV | 用途与不照搬边界 |
+|---|---|---|---|---|
+| REF-01 | `git/git`（worktree） | 实际复用 | 本机 `git 2.53.0`（GPL-2.0） | R0/R1 独立 worktree 隔离与 `git-common-dir` 身份核对；不宣称 OS 沙箱 |
+| REF-02 | `rust-lang/cargo`（build cache / metadata） | 实际复用 | 本机 `cargo 1.97.1` / `rustc 1.97.1`（MIT/Apache-2.0） | `CARGO_TARGET_DIR`/`CARGO_BUILD_BUILD_DIR` 与 `cargo metadata` 校验；不删活动锁 |
+| REF-03 | `mozilla/sccache`（Rust.md） | 暂缓 | 未安装（`NOT_TESTED`） | 列为 R1 `FIX-11` 可选对照；不强依赖，禁止 Agent 自设 `RUSTC_WRAPPER` |
+| REF-04 | `gastownhall/beads`（coordination / ready.go） | 机制参考 | 未引入依赖（待 R2/R3 核对固定 commit） | 借鉴 DAG ready、原子 claim 与交接；不引入 Dolt 及第二套 issue 真值 |
+| REF-05 | `Dicklesworthstone/mcp_agent_mail_rust` | 机制参考 | 未引入依赖（待 R3/R4 核对固定 commit） | 借鉴定向线程、建议性预留与结构化身份；不采用双写 archive/DB 真值 |
+| REF-06 | Agent Mail Issues `#154`/`#112`/`#187` | 机制参考 | 公开历史案例（不推断当前是否已修） | 转化为 R2–R4 负例回归：无界列表、归档/DB 漂移、重建串项目 ID |
+| REF-07 | `gastownhall/gastown`（architecture / mail） | 机制参考 | 未引入依赖（待 R3/R4 核对固定 commit） | 借鉴工作区生命周期与每目标 ref 候选序列；不复制等级组织或批量二分 |
+| REF-08 | `microsoft/autogen`（Magentic-One / `#4177`） | 机制参考 | 未引入依赖 | 借鉴任务/进度账本分离与停滞重规划；不引入强制单 Orchestrator |
+| REF-09 | `MAST`（arxiv:2503.13657） | 机制参考 | 公开论文与分类表 | 用于 R3–R6 失败分类映射与负例验收；不以 LLM-as-judge 替代确定性测试 |
+| REF-10 | `rusqlite` / SQLite WAL | 暂缓 | 待 R2 锁定（兼容本机 Rust 工具链与 SQLite 3.46+） | 用于 R2 只读投影与本地事务；禁止 NFS WAL 与任意 SQL |
+| REF-11 | `modelcontextprotocol/rust-sdk`（`rmcp`） | 暂缓 | 待 R4 锁定并实测 OpenCode 兼容性 | 用于 R4 共享本地 MCP 服务；不默认代理所有 Shell |
+| REF-12 | `langchain-ai/langgraph`（Persistence） | 机制参考 | 未引入依赖 | 借鉴 thread checkpoint 与跨 thread store 分离；不替换 Goal Loop V2 |
+| REF-13 | `letta-ai/letta` / `openai-agents-python` | 机制参考 | 未引入依赖 | 借鉴分层记忆与按需加载；不新增云依赖或全量复制对话 |
+| REF-14 | 本仓库 `.opencode/skills/llm-wiki-engineering` | 实际复用 | 仓库内受控版本（无新外部依赖） | 保持既有来源/Claim/changeset/发布与回滚权威；不新建第二套 Wiki |
+| REF-15 | `asg017/sqlite-vec` | 暂缓 | 未引入依赖（待 R6 实测） | 可选派生语义索引；FTS 与精确 ID 先行 |
+| REF-16 | `anomalyco/opencode` | 暂缓 | 仅本机 2.6.4 Mock E2E；内网 2.5.0 待验 | 不用新版本文档推定旧宿主能力（如后台自动唤醒） |
 
 ---
 

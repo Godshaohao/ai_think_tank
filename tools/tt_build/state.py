@@ -69,33 +69,46 @@ def gate(home):
         os.close(fd)
 
 
-def host_limits():
-    """Return available logical CPU count (affinity capped by cgroup cpu.max when readable).
+def host_cpu_info():
+    """Return (available_cpu_count, cpu_source).
 
     Memory is intentionally NOT read or enforced as an admission limit (v1.1 spec 0.1).
     """
     cpu = len(os.sched_getaffinity(0))
+    source = 'affinity'
     cpu_max = Path('/sys/fs/cgroup/cpu.max')
     if cpu_max.exists():
         try:
             raw = cpu_max.read_text().split()
             if len(raw) >= 2 and raw[0] != 'max':
-                cpu = min(cpu, max(1, int(raw[0]) // int(raw[1])))
+                cgroup_cpu = max(1, int(raw[0]) // int(raw[1]))
+                if cgroup_cpu < cpu:
+                    cpu = cgroup_cpu
+                    source = 'affinity+cgroup_v2'
+                else:
+                    source = 'affinity (cgroup_v2>=affinity)'
+            else:
+                source = 'affinity (cgroup_v2=max)'
         except (OSError, ValueError, ZeroDivisionError):
-            pass
-    return cpu
+            source = 'affinity (cgroup_v2_unreadable)'
+    return cpu, source
+
+
+def host_limits():
+    return host_cpu_info()[0]
 
 
 def initialize(home, args):
-    cpu = host_limits()
+    cpu, cpu_source = host_cpu_info()
     require(0 <= args.reserve < args.cpu <= cpu and args.disk_mib > 0,
             'invalid budget or exceeds host capacity')
     require(not (home / 'registry.json').exists(), 'already initialized')
     for entry in CONTROL_DIRS:
         private(home / entry)
     save(home / 'registry.json', dict(version=1, cpu=args.cpu, reserve=args.reserve,
-                                     disk_mib=args.disk_mib, tasks={}))
-    result = dict(status='READY', home=str(home), jobs=args.cpu - args.reserve)
+                                     disk_mib=args.disk_mib, cpu_source=cpu_source, tasks={}))
+    result = dict(status='READY', home=str(home), jobs=args.cpu - args.reserve,
+                  host_cpu=cpu, cpu_source=cpu_source)
     if getattr(args, 'memory_mib', None) is not None:
         result['deprecated_ignored'] = ['--memory-mib']
     return result

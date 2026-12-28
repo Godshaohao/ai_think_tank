@@ -8,7 +8,7 @@
 
 使用 [Chief](.opencode/agents/chief.md) 作为唯一默认入口：简单咨询可直接回答，专业研究按问题选择主导专家或独立分支，工程实现与验收分开委派。已有批准规格直接引用原文件，无充分材料的新任务可参考[任务完整性清单](templates/EXPERT_TASK.md)（见[可直接派发的示例](docs/EXPERT_HANDOFF.md)），会话中断先核对原写入者再按检查点续作；派发质量与成本对照见[派发与审议行为用例](tests/skill_eval/dispatch.md)。部署与隔离验证按[安装说明](docs/INSTALL_AND_TEST.md)执行，保留隐藏目录 `.opencode/`。
 
-Rust 任务可选用[并发构建管理器](docs/BUILD_MANAGER.md)。从已登记的任务确定工作树和独立的 Cargo 输出目录，按本机共享预算排队。普通会话无需启动服务。真实 Cargo 工作站验收状态见 [实施报告](IMPLEMENTATION_REPORT.md)。
+Rust 任务可选用[并发构建管理器](docs/BUILD_MANAGER.md)（v1.1 R0：已移除强制内存准入，提供 v2 不可变回执与可选 `--inputs-manifest` 声明式输入指纹）。从已登记的任务确定工作树和独立的 Cargo 输出目录，按本机共享 CPU/磁盘预算排队。普通会话无需启动服务。真实 2/4 路 Cargo 样例验证见 [实施报告](IMPLEMENTATION_REPORT.md)、[脱敏证据](docs/evidence/cargo_r1.json) 与 [增量验收矩阵](docs/evidence/delta_acceptance.json)。
 
 ## 从哪里开始
 

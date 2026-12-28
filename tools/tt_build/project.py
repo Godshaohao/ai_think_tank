@@ -62,8 +62,10 @@ def load_inputs_manifest(manifest_path, root, project):
     require(isinstance(data, dict) and data.get('schema_version') == 1,
             'unsupported build_inputs manifest schema')
     require(data.get('project_id') == project, 'build_inputs manifest project_id mismatch')
+    allowed_ext_raw = data.get('allowed_external_roots', [])
+    require(isinstance(allowed_ext_raw, list), 'allowed_external_roots must be a list')
     allowed_ext = []
-    for ext in data.get('allowed_external_roots', []):
+    for ext in allowed_ext_raw:
         require(isinstance(ext, str) and ext and '\0' not in ext, 'invalid external root')
         ep = Path(ext)
         require(ep.is_absolute() and ep == ep.resolve(strict=True) and ep.is_dir(),
@@ -104,7 +106,8 @@ def load_inputs_manifest(manifest_path, root, project):
                 require(resolved.is_file(), 'symlinked declared input is not a regular file')
                 file_sha = checksum(resolved)
                 digest_items.append({'kind': kind, 'base': str(base_root), 'path': rel,
-                                     'symlink_to': str(resolved.relative_to(base_root)), 'sha256': file_sha})
+                                     'symlink_to': str(resolved.relative_to(base_root)),
+                                     'sha256': file_sha, 'required': required})
             elif not target.exists():
                 if required:
                     missing_required.append(f'{rel}')
@@ -118,21 +121,22 @@ def load_inputs_manifest(manifest_path, root, project):
         else:
             max_matches = int(item.get('max_matches', DEFAULT_GLOB_MAX_MATCHES))
             require(1 <= max_matches <= MAX_GLOB_MATCHES_CAP, 'invalid glob max_matches')
-            matches = sorted(base_root.glob(rel), key=lambda p: str(p))
             file_matches = []
-            for m in matches:
+            # Stream glob results and abort immediately past max_matches instead of materializing all paths.
+            for m in base_root.glob(rel):
                 resolved = _check_under_root(m, base_root)
                 if resolved.is_file():
                     file_matches.append((str(m.relative_to(base_root)), resolved))
                     require(len(file_matches) <= max_matches, f'glob exceeds max_matches: {rel}')
             if not file_matches and required:
                 missing_required.append(f'{rel}')
+            file_matches.sort(key=lambda pair: pair[0])
             digest_items.append({
                 'kind': kind,
                 'base': str(base_root),
                 'path': rel,
                 'required': required,
-                'matches': {name: checksum(resolved) for name, resolved in sorted(file_matches)},
+                'matches': {name: checksum(resolved) for name, resolved in file_matches},
             })
     return {
         'inputs_manifest': str(mpath),

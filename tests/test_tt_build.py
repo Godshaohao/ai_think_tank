@@ -183,6 +183,7 @@ class Manager(unittest.TestCase):
         init_res = json.loads(proc.stdout)
         self.assertEqual(init_res['status'], 'READY')
         self.assertIn('--memory-mib', init_res.get('deprecated_ignored', []))
+        self.assertIn('affinity', init_res.get('cpu_source', ''))
         self.assertNotIn('memory_mib', json.loads((alt_home / 'registry.json').read_text()))
 
         # Legacy registry.json with memory_mib still loads and ignores memory quota
@@ -257,12 +258,21 @@ class Manager(unittest.TestCase):
 
         # Misbound log in receipt JSON -> MISMATCH
         receipt_path = self.home / 'runs' / (first['run_id'] + '.json')
-        rdata = json.loads(receipt_path.read_text())
-        rdata['log'] = second['log']
+        orig_rdata = json.loads(receipt_path.read_text())
+        rdata = dict(orig_rdata, log=second['log'])
         receipt_path.write_text(json.dumps(rdata))
         st_misbound = self.call('status', '--task', 'a', '--receipt', first['run_id'])
         self.assertEqual(st_misbound['evidence_status'], 'MISMATCH')
         self.assertFalse(st_misbound['acceptance_eligible'])
+
+        # Cleared evidence_refs on a v2 receipt -> MISMATCH (must not stay VERIFIED)
+        rdata_empty_refs = dict(orig_rdata, evidence_refs=[])
+        receipt_path.write_text(json.dumps(rdata_empty_refs))
+        st_empty_refs = self.call('status', '--task', 'a', '--receipt', first['run_id'])
+        self.assertEqual(st_empty_refs['evidence_status'], 'MISMATCH')
+        self.assertFalse(st_empty_refs['acceptance_eligible'])
+        self.assertEqual(st_empty_refs['status'], 'UNKNOWN')
+        receipt_path.write_text(json.dumps(orig_rdata))
 
         # Legacy v1 receipt (no schema_version=2) -> recorded_status PASS, not acceptance_eligible
         receipt2_path = self.home / 'runs' / (second['run_id'] + '.json')
@@ -341,7 +351,15 @@ class Manager(unittest.TestCase):
         manifest.write_text(json.dumps(manifest_obj))
         self.assertEqual(self.call('status', '--task', 'dec', '--receipt', first['run_id'])['candidate_status'], 'STALE')
 
-        # Security negatives: traversal, wrong project_id, symlink escape
+        # Security negatives: traversal, wrong project_id, symlink escape, non-list allowed_external_roots
+        bad_ext_manifest = self.base / 'bad_ext_inputs.json'
+        bad_ext_manifest.write_text(json.dumps({
+            'schema_version': 1, 'project_id': 'demo',
+            'allowed_external_roots': str(ext_root),
+            'inputs': [],
+        }))
+        self.register('badext', options=['--inputs-manifest', str(bad_ext_manifest)], code=2)
+
         bad_manifest = self.base / 'bad_inputs.json'
         bad_manifest.write_text(json.dumps({
             'schema_version': 1, 'project_id': 'other',

@@ -138,7 +138,19 @@ def verify_evidence(home, row):
         if actual_sha != expected_sha:
             return 'MISMATCH', actual_sha, 'log sha256 mismatch'
         extra_refs = row.get('evidence_refs')
-        if isinstance(extra_refs, list):
+        is_v2 = int(row.get('schema_version') or 1) >= 2
+        if is_v2:
+            if not isinstance(extra_refs, list):
+                return 'MISMATCH', actual_sha, 'evidence_refs must be a list for v2 receipts'
+            matched_log_ref = False
+            for ref in extra_refs:
+                if isinstance(ref, dict) and ref.get('kind') == 'filtered_log':
+                    if ref.get('ref') != log_ref or ref.get('sha256') != expected_sha:
+                        return 'MISMATCH', actual_sha, 'evidence_refs disagrees with receipt log'
+                    matched_log_ref = True
+            if not matched_log_ref:
+                return 'MISMATCH', actual_sha, 'v2 receipt missing matching filtered_log entry in evidence_refs'
+        elif isinstance(extra_refs, list):
             for ref in extra_refs:
                 if isinstance(ref, dict) and ref.get('kind') == 'filtered_log':
                     if ref.get('ref') != log_ref or ref.get('sha256') != expected_sha:

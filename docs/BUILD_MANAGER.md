@@ -55,8 +55,8 @@ env TT_BUILD_HOME=/local/hao/tt python3 -B tools/tt build reclaim --dry-run
   - `acceptance_eligible`：仅当 v2 回执、`execution_status=PASS`、`candidate_status=MATCH`、`evidence_status=VERIFIED` 且无输入漂移时为 `true`（仅表示证据完整可引用，不等同 Goal PASS）。旧 v1 回执保留 `recorded_status`，但 `acceptance_eligible=false`。
   - 兼容聚合 `status`：证据缺失/篡改或旧 v1 回执时 fail-safe 返回 `UNKNOWN`，候选变化返回 `STALE`，绝不在证据缺失时返回可用于验收的 `PASS`。
   - `evidence_refs`：结构化列表 `[{"kind":"filtered_log","ref":"...","sha256":"..."}]`。
-- 进程退出 0 表示该命令成功，1 为 Cargo 失败，2 为前置或准入阻塞，3 为结果未知。status 本身查询成功返回 0，另读上述状态字段核对构建结果。默认查询 `latest`，传入 `--receipt <run_id>` 可精确定位同一任务的任意历史不可变回执（越界或跨任务均拒绝）。
-- 同槽等待为 `slot_busy`。`cpu_budget` 和 `low_disk` 分别对应 CPU 预算与磁盘余量排队。已移除 `memory_budget` 排队条件。`max_rss_kib` 与 `memory_pressure` 日志标签仅作诊断，不参与准入或自动停止。`reasons` 依据日志区分 `build_lock`、`cache_lock`、`lockfile`、`nested_build_suspected`、`guard` 等。未知信息不推断为 target 锁。不要删除 Cargo.lock、运行中的锁或依赖缓存。
+- 进程退出 0 表示该命令成功，1 为 Cargo 失败，2 为前置或准入阻塞，3 为结果未知。status 本身查询成功返回 0，另读上述状态字段核对构建结果。默认查询 `latest`（含最近一次预检 `BLOCKED` 尝试，避免静默沿用旧状态），传入 `--receipt <run_id>` 可精确定位同一任务的任意历史不可变回执（越界或跨任务均拒绝）。
+- 同槽等待为 `slot_busy`。`cpu_budget` 和 `low_disk` 分别对应 CPU 预算与磁盘余量排队。`init` 返回 `host_cpu` 与 `cpu_source`（标注源自 `affinity` 或 `cgroup_v2` 限额）。已移除 `memory_budget` 排队条件。`max_rss_kib` 与 `memory_pressure` 日志标签仅作诊断，不参与准入或自动停止。`reasons` 依据日志区分 `build_lock`、`cache_lock`、`lockfile`、`nested_build_suspected`、`guard` 等。未知信息不推断为 target 锁。不要删除 Cargo.lock、运行中的锁或依赖缓存。
 - reclaim 仅支持 --dry-run。ACTIVE 表示内核锁仍被持有，REVIEW 表示有终态可复核，UNKNOWN 需要检查实际进程、工作树和日志。没有自动删除。父进程异常终止时由继承文件描述符的子进程继续持锁，依赖会主动关闭描述符或脱离进程组时需额外隔离。中断后应先对账。
 
 ## 回退与证据
