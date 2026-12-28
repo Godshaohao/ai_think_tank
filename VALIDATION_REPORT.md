@@ -1,5 +1,19 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2026-12-28 v1.2 P0-FOLLOWUP + R2（SQLite 只读共享投影与稳定身份底座）
+
+- **分支**：`codex/chief-collab-p0`（保留 `main` @ `b3c6524` 与 Draft PR #1 @ `ff6419e` 不变）。
+- **批 1 `d8fe2e8`（P0-FOLLOWUP）**：
+  - `runtime.mjs`：动态派发继承受信父会话 `goal_id`（拒绝冲突/伪造 `input.goal_id`，报 `GOAL_BINDING_MISMATCH`），防止同 Goal 重启 Chief 绕过委派；允许两个明确不同 `task_id` 的动态任务同时在途并逆序绑定（不再误报 `DISPATCH_IDENTITY_AMBIGUOUS`），重复同 `task_id` 报 `DUPLICATE_DISPATCH_BLOCKED`，跨 Chief 复用 `task_id` 报 `TASK_IDENTITY_MISMATCH`。
+  - 同步 `chief.md` §5.4、`docs/RUNTIME_V2_INTEGRATION.md` 的 Decision Expert 嵌套只读委派说明；在 `AGENTS.md` 与 `KNOWN_LIMITATIONS.md` 明确不同 Goal 共享同一物理工作区冲突留待 R3 治理。
+- **批 2（R2 只读投影与协议 ADR）**：
+  - 新增 [ADR_COORDINATION.md](docs/ADR_COORDINATION.md) 与 [COORDINATION_PROTOCOL.md](docs/COORDINATION_PROTOCOL.md)（决定跳过可选文件 Mailbox 原型以避免双写，基于版本化 `tools/tt_coord/schema.sql` `user_version=1` 直接构建单一 SQLite WAL 底座；因本机未缓存 `rusqlite`，当前以 Python 标准库 `sqlite3` 实现且零外部依赖，后续可平滑切换 Rust 实现）。
+  - 新增 `tools/tt_coord/` 与 `tools/tt coord` 薄路由（不影响 `tools/tt build`）：稳定 `project_id` 跨 linked worktree 绑定、旧 `events.jsonl` / `task-guard.json` / `dispatch-state.json` / build receipt 只读幂等导入、冲突/半行/轮转/坏 UTF-8 检测及有界索引分页查询（`claim_enabled: false`）。
+- **验证状态**：
+  - `OFFLINE_PASS`：`tests/test_tt_coord.py` **4/4 PASS**（含 4 独立进程并发读、备份保持 `project_id`、10,000 事件索引分页）；`test-task-ownership.mjs`、`test-runtime-ownership-v2.mjs`、`test-resilience-v2.mjs`、`test-runtime-v2.mjs` 全通过；全量 `python3 -B tools/run_all_tests.py --with-graphviz` **37/37 PASS**。详见 [coordination_acceptance.json](docs/evidence/coordination_acceptance.json)。
+  - `SKIPPED_NOT_IMPLEMENTED`：`MAIL-01..07`（按 ADR 002 跳过文件 Mailbox 原型）。
+  - `NOT_TESTED`：R3 原子认领/冲突治理、R4 SQLite Mailbox/MCP、真实 OpenCode 2.5.0/2.6.x 多 Chief 真模型协作（`MAIL-10..24`）。
+
 ## 2026-12-28 Chief 协作协议 P0 修复（分支 `codex/chief-collab-p0`，基于 `ff6419e`）
 
 - **范围隔离**：保持 Draft PR #1（`codex/p0-1-cargo-build-isolation` @ `ff6419e`）仅含 Cargo P0.1 范围；本批独立分支修复审查发现的 4 个 P0 协作缺陷 + 1 项 P1 展示口径（不新增 Agent / Skill / 插件，维持 14 Agent / 37 Skill / 1 生产插件入口）：

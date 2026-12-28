@@ -1,0 +1,177 @@
+{
+  "schema_version": 1,
+  "spec_version": "v1.2 / 2026-12-28",
+  "branch": "codex/chief-collab-p0",
+  "base_commit": "96000f388554d1acb092aff70c117279784eca27",
+  "p0_followup_commit": "d8fe2e8",
+  "r2_implementation": "tools/tt_coord/ (Python stdlib sqlite3 WAL, canonical schema user_version=1; rusqlite not cached offline)",
+  "environment": "Linux x86_64 (8 vCPU, ext4) / Python 3.14 (SQLite 3.46.1 WAL) / Node 22 / git 2.53.0",
+  "items": [
+    {
+      "id": "P0C-01",
+      "level": "OFFLINE_PASS",
+      "status": "PASS",
+      "maps_to": [
+        "COORD-19"
+      ],
+      "evidence_cmd": "tests/test-runtime-ownership-v2.mjs",
+      "observed": "Dynamic dispatch inherits trusted parent goal_id; restarted Chief on same Goal blocked with TASK_OWNER_REQUIRED."
+    },
+    {
+      "id": "P0C-02",
+      "level": "OFFLINE_PASS",
+      "status": "PASS",
+      "maps_to": [
+        "COORD-04"
+      ],
+      "evidence_cmd": "tests/test-runtime-ownership-v2.mjs",
+      "observed": "Conflicting or forged input.goal_id rejected with GOAL_BINDING_MISMATCH and zero orphan task/dispatch."
+    },
+    {
+      "id": "P0C-03",
+      "level": "OFFLINE_PASS",
+      "status": "PASS",
+      "maps_to": [
+        "COORD-06",
+        "COORD-19"
+      ],
+      "evidence_cmd": "tests/test-runtime-ownership-v2.mjs",
+      "observed": "Dual in-flight dynamic dispatches (T_INFLIGHT_1/2, no pre-declare, no callID) both pass execute.before and bind cleanly in reverse order."
+    },
+    {
+      "id": "P0C-04",
+      "level": "OFFLINE_PASS",
+      "status": "PASS",
+      "maps_to": [
+        "COORD-06"
+      ],
+      "evidence_cmd": "tests/test-runtime-ownership-v2.mjs",
+      "observed": "Duplicate active task_id -> DUPLICATE_DISPATCH_BLOCKED; untagged 2 pending -> DISPATCH_IDENTITY_AMBIGUOUS; cross-Chief task_id -> TASK_IDENTITY_MISMATCH."
+    },
+    {
+      "id": "P0C-05",
+      "level": "OFFLINE_PASS",
+      "status": "PASS",
+      "maps_to": [
+        "COORD-20"
+      ],
+      "evidence_cmd": "tests/test-runtime-ownership-v2.mjs; tests/test-resilience-v2.mjs",
+      "observed": "Duplicate execute.after is a harmless no-op; lost receipt keeps task blocked from duplicate dispatch."
+    },
+    {
+      "id": "P0C-06",
+      "level": "OFFLINE_PASS",
+      "status": "PASS",
+      "maps_to": [
+        "COORD-09",
+        "COORD-19"
+      ],
+      "evidence_cmd": "tests/test-runtime-ownership-v2.mjs; KNOWN_LIMITATIONS.md",
+      "observed": "Unrelated Goal Chief D admitted in same physical worktree is explicitly documented as R3 SHARED_WORKTREE_CONFLICT scope (no global Chief lock restored)."
+    },
+    {
+      "id": "P0C-07",
+      "level": "OFFLINE_PASS",
+      "status": "PASS",
+      "maps_to": [
+        "COORD-27"
+      ],
+      "evidence_cmd": "python3 -B tools/run_all_tests.py --with-graphviz",
+      "observed": "Decision Expert nested delegation synced in chief.md §5.4 and RUNTIME_V2_INTEGRATION.md; 37/37 suites + manifest pass."
+    },
+    {
+      "id": "COORD-01",
+      "level": "OFFLINE_PASS",
+      "status": "PASS",
+      "maps_to": [
+        "AC-002",
+        "AC-015"
+      ],
+      "evidence_cmd": "tests/test_tt_coord.py::test_identity_worktrees_cross_project_isolation_and_4_process_reads",
+      "observed": "4 independent CLI processes query shared local SQLite WAL DB; linked worktrees share project_id; cross-repo same task isolated; backup preserves project_id."
+    },
+    {
+      "id": "COORD-02",
+      "level": "OFFLINE_PASS",
+      "status": "PASS",
+      "maps_to": [
+        "AC-016"
+      ],
+      "evidence_cmd": "tests/test_tt_coord.py::test_events_dedup_conflict_partial_tail_rotation_and_bad_utf8",
+      "observed": "Idempotent re-import, EVENT_ID_CONFLICT without overwrite, partial trailing line cursor pause/resume, rotation/truncation warning, bad UTF-8 counted."
+    },
+    {
+      "id": "COORD-03",
+      "level": "OFFLINE_PASS",
+      "status": "PASS",
+      "maps_to": [
+        "AC-017",
+        "AC-022"
+      ],
+      "evidence_cmd": "tests/test_tt_coord.py",
+      "observed": "Legacy source files verified byte-for-byte unchanged; claim_enabled=false; uninitialized TT_COORD_HOME fails cleanly without affecting tt build."
+    },
+    {
+      "id": "COORD-04",
+      "level": "OFFLINE_PASS",
+      "status": "PASS",
+      "maps_to": [
+        "AC-021"
+      ],
+      "evidence_cmd": "tests/test_tt_coord.py::test_security_symlinks_and_uninitialized_isolation",
+      "observed": "Symlink source/DB rejected, traversal project_id rejected, no arbitrary SQL exposed, cross-project isolation verified."
+    },
+    {
+      "id": "COORD-05",
+      "level": "OFFLINE_PASS",
+      "status": "PASS",
+      "maps_to": [
+        "AC-015",
+        "AC-025"
+      ],
+      "evidence_cmd": "tests/test_tt_coord.py::test_bounded_pagination_and_index_plan_on_10k_events",
+      "observed": "10,000 events paginated cleanly with limit<=100 and EXPLAIN QUERY PLAN confirms idx_events_proj_task index usage."
+    },
+    {
+      "id": "MAIL-08",
+      "level": "OFFLINE_PASS",
+      "status": "PASS",
+      "maps_to": [
+        "COORD-01"
+      ],
+      "evidence_cmd": "tests/test_tt_coord.py",
+      "observed": "Stable project_id across linked worktrees, separate repo isolation, and SQLite backup identity preservation verified."
+    },
+    {
+      "id": "MAIL-09",
+      "level": "OFFLINE_PASS",
+      "status": "PASS",
+      "maps_to": [
+        "COORD-02",
+        "COORD-05"
+      ],
+      "evidence_cmd": "tests/test_tt_coord.py",
+      "observed": "Cursor/event import atomicity, conflict/truncation/partial-tail safety, and 10k pagination verified."
+    },
+    {
+      "id": "MAIL-01..07",
+      "level": "SKIPPED_NOT_IMPLEMENTED",
+      "status": "NOT_TESTED",
+      "maps_to": [
+        "R2-F"
+      ],
+      "evidence_cmd": null,
+      "observed": "Skipped optional file mailbox pilot per docs/ADR_COORDINATION.md to avoid dual-write drift; direct SQLite Mailbox planned for R4."
+    },
+    {
+      "id": "MAIL-10..24",
+      "level": "NOT_TESTED",
+      "status": "NOT_TESTED",
+      "maps_to": [
+        "COORD-06..28"
+      ],
+      "evidence_cmd": null,
+      "observed": "R3 atomic claim/DAG/conflict guard, R4 SQLite Mailbox/MCP, R5 context/Wiki, R6 scale/4-Chief live model not yet implemented or executed."
+    }
+  ]
+}

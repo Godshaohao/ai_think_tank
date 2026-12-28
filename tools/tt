@@ -132,6 +132,9 @@ def main(args):
 
 
 if __name__ == '__main__':
+    if len(sys.argv) >= 2 and sys.argv[1] == 'coord':
+        from tt_coord.cli import run_coord_cli
+        sys.exit(run_coord_cli(sys.argv[2:]))
     args = arguments()
     try:
         result = main(args)
