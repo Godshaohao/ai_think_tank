@@ -1,8 +1,9 @@
-# 多 Chief 协作协议与共享状态底座（R2.1 Schema v2 + 可选 R3/G1）
+# 多 Chief 协作协议与共享状态底座（R2.1–R6 / Schema v3）
 
 - 对应规范：v1.3（2026-12-28）
-- 当前阶段：**R2.1（schema v2，trusted sources，流式 CAS 导入，显式 v1→v2 迁移）、opt-in R3（`coord-task` 原子认领/DAG/共享 Worktree 冲突 + `decision-ref` 只读投影）和 G1（确定性评审调度 `review`，默认 `observe`）已离线落地并测试**。
-- 尚未启用：R4 SQLite Mailbox/MCP、R5 Context Pack/Wiki 闭环、R6 真实四 Chief 评估、真实 OpenCode 2.5.0/2.6.x 多 Chief 宿主联调。
+- 当前阶段：**Batch A0/A1/B/C/D/E/F（schema v3、R2.1 投影、opt-in R3 认领/DAG/冲突、G1 评审调度、R4 SQLite Mailbox + stdio MCP + G2 异议 + G4 权威决定同步、R5 Context Pack/Wiki 关联、R6 评估框架与 `ReviewBridge` 真实子进程联调）均已离线落地并通过测试**。
+- 权威边界：`coord-task` 与 `decision_refs` 保持 opt-in / 只读投影，正式权威仍为 `task-guard.mjs`、`Goal V2` 和 `review_records.py`；`MAIL-01..07` 保持 `SKIPPED_NOT_IMPLEMENTED`。
+- 环境阻塞（`NOT_TESTED`）：本机仅安装桌面版 `opencode-rune 2.6.4`（无 `opencode-cli` 与授权多模型会话），未安装 `sccache`，离线缓存无 `rusqlite`（有 `libsqlite3-sys-0.30.1` 与 `sqlx-sqlite-0.8.6`）。
 
 ## 1. CLI 入口（复用 `tools/tt`，不影响既有 `tools/tt build`）
 
@@ -47,6 +48,19 @@ env TT_COORD_HOME=/local/hao/tt-coord python3 -B tools/tt coord decision-ref lis
 # 6. G1 确定性评审调度（默认 mode=observe，不自动调模型）
 env TT_COORD_HOME=/local/hao/tt-coord python3 -B tools/tt coord review tick --project proj-ai-lib --scope goal:G1 --trigger PERIODIC --evidence-digest sha256... --active-delta-seconds 2700
 env TT_COORD_HOME=/local/hao/tt-coord python3 -B tools/tt coord review list --project proj-ai-lib
+env TT_COORD_HOME=/local/hao/tt-coord python3 -B tools/tt coord review issues --project proj-ai-lib --open
+
+# 7. R4 SQLite Mailbox、G2 异议、G4 权威决定同步与 stdio MCP 服务
+env TT_COORD_HOME=/local/hao/tt-coord python3 -B tools/tt coord agent register --project proj-ai-lib --instance-id chief_a --role chief
+env TT_COORD_HOME=/local/hao/tt-coord python3 -B tools/tt coord mail send --project proj-ai-lib --sender chief_a --sender-role chief --to chief_b --kind TASK_REQUEST --subject "Review" --body '{"spec":"P1.md"}'
+env TT_COORD_HOME=/local/hao/tt-coord python3 -B tools/tt coord mail inbox --project proj-ai-lib --recipient chief_b --pending-only
+env TT_COORD_HOME=/local/hao/tt-coord python3 -B tools/tt coord decision-ref sync --project proj-ai-lib --scope-level project --approval-file /srv/approvals/D-1.json
+env TT_COORD_HOME=/local/hao/tt-coord python3 -B tools/tt coord mcp --project proj-ai-lib --actor chief_a --role chief
+
+# 8. R5 Context Pack 与 R6 评估指标
+env TT_COORD_HOME=/local/hao/tt-coord python3 -B tools/tt coord context-pack build --project proj-ai-lib --task T1 --scope-ref proj-ai-lib --recipient chief_a --wiki-ref /path/to/ADR.md
+env TT_COORD_HOME=/local/hao/tt-coord python3 -B tools/tt coord context-pack verify --project proj-ai-lib --pack-id ctx-xxx --recipient chief_a
+env TT_COORD_HOME=/local/hao/tt-coord python3 -B tools/tt coord eval report --project proj-ai-lib --level OFFLINE --label check
 ```
 
 ## 2. 安全与一致性保证（schema v2）

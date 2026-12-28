@@ -1,10 +1,13 @@
 # 验证与运行限制
 
-## 2026-12-28 v1.3 Batch A0/A1/B/C 增补后的当前限制
+## 2026-12-28 v1.3 Batch A0–F 增补后的当前限制
 
-- **已离线修复并验证（`codex/chief-collab-p0`）**：Batch A0（`P0R-01` 跨 Chief `callID` 隔离、跨进程竞争与杀进程窗口）、Batch A1（`R2.1` schema v2、`sources` 强绑定、4 进程多 Worktree 并发导入、真实 `dispatch.mjs` 字段契约、Cargo v2 回执推进/冲突、同 inode 改写检测、`30,010` 条事件双进程并发导入、显式 v1→v2 迁移及故障回滚）、Batch B（opt-in `coord-task` 原子认领/DAG/`SHARED_WORKTREE_CONFLICT`、`decision_refs` 只读投影、G3 决策权限文档对齐）、Batch C（G1 确定性评审调度 `review`，默认 `mode=observe`）。
-- **尚未实施或未实测**：R4 SQLite Mailbox/MCP（G2 专家主动观察与异议路由、G4 跨 Chief 用户纠偏在线同步）、R5 Context Pack/Wiki 自动闭环、R6 真实 4 Chief/8+ 角色评估、真实 OpenCode 2.5.0/2.6.x 多 Chief 宿主联调、`review` 真实宿主 `enforce` 派发桥，以及 `sccache` A/B 对比。
-- **权威未切换**：`coord-task` 与 `decision_refs` 为 opt-in/只读投影，不自动替换既有 `task-guard.mjs`、`Goal V2` 或 `review_records.py`；`review` 默认 `observe`（仅记录 `NOT_DISPATCHED`）。`rusqlite` 离线依赖仍未就绪，协调库暂用 Python 标准库 `sqlite3`。
+- **已离线修复并验证（`codex/chief-collab-p0`，schema v3）**：Batch A0（`P0R-01` 跨 Chief `callID` 隔离）、Batch A1（`R2.1` `P0R-02..10`、4 进程多 Worktree 并发、30,010 事件双进程 CAS、v1→v3 迁移）、Batch B（opt-in `coord-task` 原子认领/DAG/`SHARED_WORKTREE_CONFLICT`、G3 权限对齐）、Batch C（G1 评审调度 `review`）、Batch D（R4 SQLite Mailbox + stdio MCP + G2 异议 + G4 决定同步 + v2→v3 迁移）、Batch E（R5 Context Pack/Wiki 校验与漂移检测）、Batch F（R6 评估指标 `NOT_AVAILABLE` 诚实报告 + 真实 `ReviewBridge` 子进程 `START`/`QUIESCENCE`/`valid_completion` 联调）。
+- **环境阻塞 / 仍为 `NOT_TESTED`**：
+  - 本机仅安装桌面版 `/usr/bin/opencode`（`opencode-rune 2.6.4`），无 `opencode-cli` 与授权多 Chief 实时模型会话 → 真实 4 Chief/8+ 角色协作（`EVAL-01..02` 实机部分、`EXP-04..05`、`HUM-04`）保持 `BLOCKED / NOT_TESTED`。
+  - 本机未安装 `sccache` → `sccache` A/B 对比保持 `BLOCKED / NOT_TESTED`。
+  - 离线 Cargo 缓存无 `rusqlite`（存在 `libsqlite3-sys-0.30.1.crate` 与 `sqlx-sqlite-0.8.6.crate`）→ 协调库继续使用 Python 标准库 `sqlite3` WAL 作为单一运行时。
+- **权威未切换**：`coord-task` 与 `decision_refs` 仍为 opt-in/只读投影，不自动替换既有 `task-guard.mjs`、`Goal V2` 或 `review_records.py`；`review` 默认 `observe`；`MAIL-01..07` 保持 `SKIPPED_NOT_IMPLEMENTED`。
 
 ## 2026-12-28 v1.1 R0/R1 增补后的当前限制
 

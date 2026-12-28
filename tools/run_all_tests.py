@@ -40,6 +40,9 @@ def offline_suites(with_graphviz=False, with_opencode_e2e=False):
     yield 'coord-projection-sqlite', [*PYTHON, 'tests/test_tt_coord.py']
     yield 'coord-r3-governance', [*PYTHON, 'tests/test_tt_coord_r3.py']
     yield 'coord-review-scheduler', [*PYTHON, 'tests/test_tt_coord_review.py']
+    yield 'coord-r4-mailbox-mcp', [*PYTHON, 'tests/test_tt_coord_r4.py']
+    yield 'coord-r5-context-pack', [*PYTHON, 'tests/test_tt_coord_r5.py']
+    yield 'coord-r6-eval-bridge', [*PYTHON, 'tests/test_tt_coord_r6.py']
     yield 'runtime-guard-python', [*PYTHON, 'tests/test_runtime_guard.py']
     for name in ('test_controller', 'test_v2_adapter', 'test_review_records'):
         yield name, [*PYTHON, '-m', 'unittest', 'discover', '-s', 'tests', '-p', f'{name}.py']
