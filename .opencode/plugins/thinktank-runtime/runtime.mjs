@@ -292,7 +292,7 @@ export async function setupRuntime(ctx,{
    const prepared=requested?pending.find(t=>t.task_id===requested):pending[0];
    if(pending.length&&!prepared){reject('DISPATCH_IDENTITY_AMBIGUOUS');return;}
    const dispatchId=prepared?.owner_dispatch??e.input?.dispatch_id??rawKey??`disp_${randomUUID().slice(0,8)}`;
-   const inflightKey=rawKey??`${parentSessionId}:${targetAgent}:latest`;
+   const inflightKey=rawKey??`${parentSessionId}:${targetAgent}:${requested??'latest'}`;
    const taskId=prepared?.task_id??requested??`${targetAgent}_${dispatchId}`;
    const existing=dispatches.get(dispatchId);
    if(existing&&(existing.state!=='DISPATCH_FAILED'||existing.child_session_id)){
@@ -300,9 +300,11 @@ export async function setupRuntime(ctx,{
     return;
    }
    const activeStates=new Set(['PLANNED','DISPATCHING','DISPATCHED','RUNNING','DISPATCH_UNKNOWN']);
+   // Deduplicate by Task ID when explicitly scoped; keep same-role fallback only for untagged retries.
+   const hasExplicitTask=Boolean(prepared||requested);
    const related=dispatches.list().find(row=>
     (row.task_id===taskId&&row.dispatch_id!==dispatchId&&activeStates.has(row.state))
-    ||(!prepared&&row.dispatch_id!==dispatchId&&row.parent_session_id===parentSessionId
+    ||(!hasExplicitTask&&row.dispatch_id!==dispatchId&&row.parent_session_id===parentSessionId
       &&row.agent===targetAgent&&activeStates.has(row.state))
    );
    if(related){reject('DUPLICATE_DISPATCH_BLOCKED');return;}
@@ -321,8 +323,9 @@ export async function setupRuntime(ctx,{
  await hook(ctx.tool,'execute.after',e=>{
   if(dispatches&&['subagent','task'].includes(e.tool)){
    const targetAgent=e.input?.agent??e.input?.subagent_type??e.input?.role??'';
+   const requested=e.input?.task_id;
    const rawKey=e.callID??e.callId??e.toolCallID??e.toolCallId??e.id??e.input?.dispatch_id??null;
-   const inflightKey=rawKey??`${e.sessionID??''}:${targetAgent}:latest`;
+   const inflightKey=rawKey??`${e.sessionID??''}:${targetAgent}:${requested??'latest'}`;
    const dispatchId=inflightDispatches.get(inflightKey)??(rawKey?inflightDispatches.get(rawKey):null);
    if(dispatchId){
     inflightDispatches.delete(inflightKey);

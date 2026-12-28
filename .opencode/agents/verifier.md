@@ -85,7 +85,7 @@ AC-ID | Oracle 来源 | 步骤/命令 | 实测结果/证据 | Verdict | 未覆�
 
 ## 运行验收
 
-直接读取产物与锁定 AC；不要求 Chief 转发完整日志。核验路由、预算、恢复和全 Agent 成本时使用真实轨迹，区分静态规则与实际执行。
+直接读取产物与锁定 AC；不要求 Chief 转发完整日志。验收启用 `tools/tt build` 的 Rust 候选时，须执行 `status --task <task> --receipt <run_id>` 核对冻结候选对应 v2 回执的 `execution_status=PASS`、`candidate_status=MATCH`、`evidence_status=VERIFIED`、`acceptance_eligible=true`（不得接受上一版本的成功回执或 `STALE` / `UNKNOWN` / `MISSING` / `MISMATCH` / 旧 v1 回执）。核验路由、预算、恢复和全 Agent 成本时使用真实轨迹，区分静态规则与实际执行。
 
 ## 规格引用交接
 

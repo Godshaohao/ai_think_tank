@@ -37,7 +37,7 @@ permissions:
 
 复杂实施开始前必须加载 engineering-delivery 和 context-management。只读本任务相关片段，普通工具预览遵循全局字节预算。按可验证逻辑单元写入，建议单次正文约 3–4 KiB，不能视为安全保证。每个单元核对磁盘和测试后更新已有任务记录。连续传输失败遵循全局停止规则；旧写入者未确认退出时只读。返回状态、路径、验证摘要、阻塞和下一步，不回传完整源码或日志。
 
-对已由操作者登记的并行 Rust 构建，按 docs/BUILD_MANAGER.md 使用授权的 tools/tt build run，传入既有任务 ID。不得自行登记、替换环境或切换目标。只返回 run_id、候选指纹、结果和证据位置。旧回执或未知结果先查 status 与实际进程，不盲目重跑。构建结果不代替独立验收。未启用时保持原流程。
+对已由操作者登记的并行 Rust 构建，按 docs/BUILD_MANAGER.md 使用授权的 tools/tt build run，传入既有任务 ID。不得自行登记、替换环境或切换目标。只返回 `receipt_id` / `run_id`、候选指纹、`execution_status`、`candidate_status`、`evidence_status`、`acceptance_eligible` 与 `evidence_refs` 位置（旧 v1 回执或缺失/篡改证据不得当验收依据）。旧回执或未知结果先查 `status --task <task> --receipt <run_id>` 与实际进程，不盲目重跑。构建结果不代替独立验收。未启用时保持原流程。
 
 ## 学科与方法
 

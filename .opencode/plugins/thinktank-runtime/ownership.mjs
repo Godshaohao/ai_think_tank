@@ -95,8 +95,13 @@ export function ownershipVerdict(state, session, {role, parentSession, tool, arg
   }
   const parent = parentSession || rec?.parent_session_id;
   const chief = (knownRole ?? role) === 'chief';
+  const recGoal = rec?.goal_id || null;
   const owned = Object.values(state.tasks).filter(candidate => candidate.owner_role);
-  const delegated = owned.filter(candidate => candidate.delegated_by === session || chief);
+  // Scope delegation restrictions to the delegating session or a Chief bound to the same Goal,
+  // never to unrelated Chief sessions sharing the ledger.
+  const delegated = owned.filter(candidate =>
+    candidate.delegated_by === session
+    || (chief && recGoal && candidate.goal_id && candidate.goal_id === recGoal));
   if ((!session || (!knownRole && !role && !delegated.length)) && owned.length) {
     return {blocked: true, code: 'TASK_OWNER_IDENTITY_UNAVAILABLE'};
   }

@@ -1,5 +1,17 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2026-12-28 Chief 协作协议 P0 修复（分支 `codex/chief-collab-p0`，基于 `ff6419e`）
+
+- **范围隔离**：保持 Draft PR #1（`codex/p0-1-cargo-build-isolation` @ `ff6419e`）仅含 Cargo P0.1 范围；本批独立分支修复审查发现的 4 个 P0 协作缺陷 + 1 项 P1 展示口径（不新增 Agent / Skill / 插件，维持 14 Agent / 37 Skill / 1 生产插件入口）：
+  1. **跨 Chief 所有权误拦截（`.opencode/plugins/thinktank-runtime/ownership.mjs`）**：移除 `candidate.delegated_by === session || chief` 中的无条件 `|| chief`，改为按委派会话或同 `goal_id` 限定限制范围；同 Goal 重启 Chief 仍受阻，无关 Chief（不同 Goal 或未绑定）可正常写无关文件与执行无关 `cargo check`。
+  2. **按 Task ID 而非角色去重派发（`.opencode/plugins/thinktank-runtime/runtime.mjs`）**：当调用显式携带 `task_id`（或预声明 `prepared`）时按 `task_id` 去重，允许同 Chief 并行派发不同任务的 Builder（无 `callID` 时 `inflightKey` 同步纳入 `task_id`）；未带 `task_id` 的盲重试仍保留同角色防护。
+  3. **统一 Decision Expert 独立派发协议**：同步 `.opencode/agents/chief.md` §6、`.opencode/skills/decision-analysis/SKILL.md` 与 `AGENTS.md`，明确 Decision Expert 可直接派发获准只读专业专家（禁派 Builder、禁改 Goal/AC、禁与 Chief 递归互派；宿主不支持嵌套时由 Chief/可信桥协助）。
+  4. **接通新版 Cargo v2 回执契约**：同步 `.opencode/agents/builder.md`、`chief.md` §8.2、`verifier.md`，要求传递并核对 `receipt_id`/`execution_status`/`candidate_status`/`evidence_status`/`acceptance_eligible`。
+  5. **P1 展示口径清晰化**：`chief.md` §8.3 显式区分 `AUTO_AC_PASS`、`WAIT_HUMAN`（对应 Goal V2 `USER_REVIEW`）、`PASS`、`BLOCKED`、`LIMIT`（对应 `BUDGET_LIMIT`/`STALLED`）、`RETHINK`，不另建第二套 Goal 状态机。
+- **验证状态**：
+  - `OFFLINE_PASS`：`test-task-ownership.mjs`、`test-runtime-ownership-v2.mjs`、`test-resilience-v2.mjs` 及全量 `python3 -B tools/run_all_tests.py --with-graphviz` 均通过（含 439 项 SHA-256 校验）。
+  - `NOT_TESTED`：多 Chief 真实 OpenCode 2.5.0/2.6.x 跨会话并发协作、SQLite 共享状态（R2）与 MCP/Mailbox（R4）仍待后续阶段实施与实机验收。
+
 ## 2026-12-28 v1.1 R0（P0.1-FIX）+ R1（真实 2/4 路 Cargo 并发验证）
 
 - **分支与基线**：`codex/p0-1-cargo-build-isolation` 基于 `b7c6a573a83344c18cec18005de387e95797a14f`（PR #1 保持 Draft，未合入 `main`）。

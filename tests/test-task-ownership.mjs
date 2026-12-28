@@ -24,13 +24,21 @@ const claim = {
 
 try {
   l.bind('chief-1', 'coordination', {agent: 'chief', goalId: 'goal-1'});
+  l.bind('chief-same-goal', 'coord-same-goal', {agent: 'chief', goalId: 'goal-1'});
+  l.bind('chief-b', 'coord-b', {agent: 'chief', goalId: 'goal-2'});
   l.registerSession('independent', {agent: 'builder', parentID: 'another-parent'});
   l.declareOwner('implementation', claim);
   assert.equal(l.status('implementation').owner_session, null);
   assert.equal(l.status('implementation').plan_version, 4);
   assert.deepEqual(l.status('implementation').owned_budget, claim.budget);
   assert(!write('chief-1', 'chief', 'src.py'));
-  assert(!write('chief-fresh', 'chief', 'src.py'));
+  // A restarted Chief bound to the SAME delegated Goal must remain blocked from direct impl writes.
+  assert(!write('chief-same-goal', 'chief', 'src.py'));
+  // An unrelated Chief (distinct Goal or unbound fresh session) MUST NOT be blocked by Chief-1's task.
+  assert(write('chief-b', 'chief', 'other.py'));
+  assert(allow('chief-b', 'chief', 'bash', {command: 'cargo check -p other --locked'}));
+  assert(write('chief-fresh', 'chief', 'unrelated.py'));
+  assert(allow('chief-fresh', 'chief', 'bash', {command: 'cargo check -p other --locked'}));
   assert(!write('unknown-fresh', null, 'src.py'));
   assert(allow('chief-1', 'chief', 'subagent', {}));
   assert(allow('chief-1', 'chief', 'read', {filePath: 'src.py'}));

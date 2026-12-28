@@ -60,7 +60,37 @@ try {
   await before({sessionID: 'builder_B', agent: 'builder', tool: 'write',
     input: {path: 'other.py', content: 'independent'}});
   await assert.rejects(chief('write', {path: 'src.py', content: 'still delegated'}), /TASK_OWNER/);
-  console.log('PASS: V2 hooks preserve task ownership, limit Chief writes, and leave independent Builder active');
+
+  // Multi-Chief isolation: Chief B (different Goal) can write unrelated files & run cargo check.
+  tasks.bind('chief_B', 'coord_B', {agent: 'chief', goalId: 'G_OTHER'});
+  await before({sessionID: 'chief_B', agent: 'chief', tool: 'write',
+    input: {path: 'other_module.py', content: 'chief B unrelated'}});
+  await before({sessionID: 'chief_B', agent: 'chief', tool: 'bash',
+    input: {command: 'cargo check -p other --locked'}});
+
+  // Task-scoped parallel dispatch: same Chief A dispatches a SECOND Builder for a distinct explicit task_id
+  // (even without callID or pre-declared owner), while duplicate dispatch for 'implementation' stays blocked.
+  const parallelStart = {tool: 'subagent', sessionID: 'chief_A', agent: 'chief',
+    input: {agent: 'builder', task_id: 'T_PARALLEL_B'}};
+  await before(parallelStart);
+  await handlers.get('execute.after')({
+    ...parallelStart, status: 'completed', result: {metadata: {sessionID: 'builder_A2'}},
+  });
+  assert.equal(tasks.status('T_PARALLEL_B').owner_session, 'builder_A2');
+  await assert.rejects(before({...parallelStart, callID: 'dup_parallel'}),
+    /DUPLICATE_DISPATCH_BLOCKED|DISPATCH_OWNERSHIP_UNAVAILABLE/);
+
+  // Concurrent Chief B dispatches its own Builder without conflicting with Chief A.
+  const chiefBStart = {tool: 'subagent', sessionID: 'chief_B', agent: 'chief',
+    input: {agent: 'builder', task_id: 'T_CHIEF_B'}};
+  await before(chiefBStart);
+  await handlers.get('execute.after')({
+    ...chiefBStart, status: 'completed', result: {metadata: {sessionID: 'builder_B2'}},
+  });
+  assert.equal(tasks.status('T_CHIEF_B').owner_session, 'builder_B2');
+  assert.equal(tasks.status('implementation').owner_session, 'builder_A');
+
+  console.log('PASS: V2 hooks preserve task ownership, isolate multi-Chief sessions, allow task-scoped parallel dispatch');
 } finally {
   await cleanup?.();
   rmSync(root, {recursive: true, force: true});
