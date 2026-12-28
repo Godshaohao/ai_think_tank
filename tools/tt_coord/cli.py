@@ -12,6 +12,14 @@ from .importer import (
     import_task_guard,
 )
 from .migrate import migrate_v1_to_v2
+from .review_scheduler import (
+    TRIGGER_TYPES,
+    reconcile_review,
+    review_due_status,
+    review_list,
+    review_show,
+    review_tick,
+)
 from .store import (
     SCHEMA_VERSION,
     VALID_SOURCE_KINDS,
@@ -151,6 +159,25 @@ def parse_coord_args(argv):
     dr.add_argument('--content-sha256', default=None)
     dr.add_argument('--authority-path', default=None)
 
+    # G1 deterministic review scheduler (default mode: observe; reuses Goal V2 review_gate semantics)
+    rv = actions.add_parser('review', allow_abbrev=False)
+    rv.add_argument('sub', choices=['due', 'status', 'tick', 'list', 'show', 'reconcile'])
+    rv.add_argument('--project', default=None)
+    rv.add_argument('--scope', default=None)
+    rv.add_argument('--review-id', default=None)
+    rv.add_argument('--trigger', choices=list(TRIGGER_TYPES), default='PERIODIC')
+    rv.add_argument('--evidence-digest', default=None)
+    rv.add_argument('--candidate-ref', default=None)
+    rv.add_argument('--issue-id', default=None)
+    rv.add_argument('--active-delta-seconds', type=int, default=0)
+    rv.add_argument('--now', default=None)
+    rv.add_argument('--mode', choices=['observe', 'enforce'], default='observe')
+    rv.add_argument('--bridge-verified', action='store_true')
+    rv.add_argument('--claimed-by', default='scheduler')
+    rv.add_argument('--host-state', choices=['COMPLETED', 'RESULT_UNKNOWN', 'SUPERSEDED', 'DEFERRED'], default=None)
+    rv.add_argument('--status', default=None)
+    rv.add_argument('--limit', type=int, default=20)
+
     return parser.parse_args(argv)
 
 
@@ -260,6 +287,34 @@ def run_coord_cli(argv):
                     status=args.status, approval_ref=args.approval_ref,
                     supersedes=args.supersedes, content_sha256=args.content_sha256,
                     authority_path=args.authority_path,
+                )
+        elif args.action == 'review':
+            if args.sub == 'show':
+                if not args.review_id:
+                    raise ValueError('review show requires --review-id')
+                result = review_show(home, args.review_id)
+            elif args.sub == 'reconcile':
+                if not args.review_id or not args.host_state:
+                    raise ValueError('review reconcile requires --review-id and --host-state')
+                result = reconcile_review(home, args.review_id, host_state=args.host_state, now_iso=args.now)
+            elif args.sub in ('due', 'status'):
+                if not args.project:
+                    raise ValueError(f'review {args.sub} requires --project')
+                result = review_due_status(home, args.project, scope_key=args.scope)
+            elif args.sub == 'list':
+                if not args.project:
+                    raise ValueError('review list requires --project')
+                result = review_list(home, args.project, scope_key=args.scope, status=args.status, limit=args.limit)
+            else:
+                if not args.project or not args.scope:
+                    raise ValueError('review tick requires --project and --scope')
+                result = review_tick(
+                    home, args.project, args.scope,
+                    trigger_type=args.trigger, evidence_digest=args.evidence_digest,
+                    candidate_ref=args.candidate_ref, issue_id=args.issue_id,
+                    active_delta_seconds=args.active_delta_seconds, now_iso=args.now,
+                    claimed_by=args.claimed_by, config={'mode': args.mode},
+                    bridge_verified=args.bridge_verified,
                 )
         else:
             result = events_query(home, args.project, after_seq=args.after_seq,
