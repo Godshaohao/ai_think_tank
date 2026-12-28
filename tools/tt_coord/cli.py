@@ -12,6 +12,7 @@ from .importer import (
     import_task_guard,
 )
 from .context_pack import DEFAULT_MAX_PACK_BYTES, build_context_pack, verify_context_pack
+from .eval_harness import VALID_LEVELS, compute_eval_metrics
 from .mailbox import (
     MESSAGE_KINDS,
     OBJECTION_DISPOSITIONS,
@@ -257,6 +258,14 @@ def parse_coord_args(argv):
     cp.add_argument('--wiki-ref', action='append', default=[])
     cp.add_argument('--max-bytes', type=int, default=DEFAULT_MAX_PACK_BYTES)
 
+    # R6 (G6) deterministic evaluation metrics (honest NOT_AVAILABLE when live data missing)
+    evl = actions.add_parser('eval', allow_abbrev=False)
+    evl.add_argument('sub', choices=['report'])
+    evl.add_argument('--project', required=True)
+    evl.add_argument('--level', choices=list(VALID_LEVELS), default='OFFLINE')
+    evl.add_argument('--label', default='snapshot')
+    evl.add_argument('--no-save', action='store_true')
+
     return parser.parse_args(argv)
 
 
@@ -485,6 +494,10 @@ def run_coord_cli(argv):
                 if not args.pack_id:
                     raise ValueError('context-pack verify requires --pack-id')
                 result = verify_context_pack(home, args.project, args.pack_id, recipient=args.recipient)
+        elif args.action == 'eval':
+            result = compute_eval_metrics(
+                home, args.project, level=args.level, label=args.label, save=not args.no_save
+            )
         else:
             result = events_query(home, args.project, after_seq=args.after_seq,
                                   task_id=args.task, goal_id=args.goal,
