@@ -1,5 +1,21 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2026-12-28 v1.1 R0（P0.1-FIX）+ R1（真实 2/4 路 Cargo 并发验证）
+
+- **分支与基线**：`codex/p0-1-cargo-build-isolation` 基于 `b7c6a573a83344c18cec18005de387e95797a14f`（PR #1 保持 Draft，未合入 `main`）。
+- **核心变更**：移除强制内存准入（`--memory-mib` 仅兼容忽略，`init` 明确标注 `cpu_source`）；新增 `schema_version=2` 不可变回执与 `execution_status`/`candidate_status`/`evidence_status`/`acceptance_eligible` 分离（修复 D1、旧 v1 兼容及 v2 `evidence_refs` 清空篡改检测）；新增 `status --receipt`；新增可选 `register --inputs-manifest` 声明式输入指纹（修复 D2，`glob` 流式早停且校验 `allowed_external_roots` 类型、路径穿越与符号链接逃逸）；`bench_tt_build.py` 移除内存参数并增加主机/sccache/v2 回执校验；CI 增加 `cargo-concurrency-smoke` Job。
+- **文档同步**：扩展 `IMPLEMENTATION_REPORT.md` 的逐条 `REF-01..16` 表，并同步 `README.md`、`docs/INSTALL_AND_TEST.md` 与 `docs/BUILD_MANAGER.md`。
+- **验证状态**：
+  - `OFFLINE_PASS`：`tests/test_tt_build.py` **14/14 PASS**（含 3 项加固回归）；全量 `python3 -B tools/run_all_tests.py --with-graphviz` **36/36 PASS**（439 文件校验）。
+  - `REAL_CARGO_PASS`（本机 8 vCPU / ext4 / `rustc+cargo 1.97.1`）：`bench_tt_build.py --jobs-matrix 2,4 --repeats 3 --reserve 1` **PASS**（`fmt/check/clippy/test` 全 PASS，2/4 路 `shared` 均观测到真实 target 锁等待，`isolated`/`worktree` 零锁等待且 `build.rs` 真实重叠 `1.535–1.600s`），证据已脱敏归档于 [cargo_r1.json](docs/evidence/cargo_r1.json)，增量矩阵见 [delta_acceptance.json](docs/evidence/delta_acceptance.json)。
+  - `BLOCKED` / `NOT_TESTED`：`sccache` 未安装（`FIX-11`）、真实业务大型 Rust workspace、内网 OpenCode 2.5.0/真模型以及 R2–R6（`COORD-01..28`）仍待后续阶段实施与实机验收。
+
+## 2026-12-27 P0.0 与 P0.1 构建隔离
+
+- 上游 b3c6524，初始离线 34 组通过。代码候选 c187052 执行 python3 -B tools/run_all_tests.py --with-graphviz --json，36 组通过，0 失败。包含 12 项新进程测试。后续 CI 配置和报告另行打包核验。
+- 实测捕获并修复 status 沿用上次构建失败退出码导致轮询退出。覆盖同槽竞争、四个独立进程、双 worktree、超时、父进程被杀、旧指纹失效、路径和参数拒绝、资源不足。构建子进程为测试替身。
+- python3 -B tools/bench_tt_build.py 在项目外的新目录运行后返回 2，缺 rustc、cargo，真实编译 BLOCKED。没有真实宿主验收。参见 [离线记录](docs/evidence/offline.json)、[真实实验入口返回](docs/evidence/cargo.json)、[逐项判定](docs/evidence/acceptance.json) 和 [工作站操作](docs/BUILD_MANAGER.md)。
+
 ## 2026-12-21 P0A + P0B-1 精准补丁落地、停滞复审复用缺陷修复与包校验对齐
 
 - 基于 `456f8764cc808f6ba5f28e48ea7b96e4e128d5fe` 核验并合入 `AI_Think_Tank_P0A_P0B_456f876`（保持 **14 Agent / 37 Skill / 1 生产插件入口**，未改动 Transport/Runtime/Task Guard）：

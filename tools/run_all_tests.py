@@ -36,6 +36,7 @@ def check_manifest():
 def offline_suites(with_graphviz=False, with_opencode_e2e=False):
     yield 'package', [*PYTHON, 'tools/validate_package.py']
     yield 'chief-compat', [*PYTHON, 'tools/check_chief_compat.py', '.opencode/agents/chief.md']
+    yield 'build-manager-processes', [*PYTHON, 'tests/test_tt_build.py']
     yield 'runtime-guard-python', [*PYTHON, 'tests/test_runtime_guard.py']
     for name in ('test_controller', 'test_v2_adapter', 'test_review_records'):
         yield name, [*PYTHON, '-m', 'unittest', 'discover', '-s', 'tests', '-p', f'{name}.py']
@@ -87,6 +88,8 @@ def main():
                         help='require the Architecture Navigator suite (needs dot)')
     parser.add_argument('--with-opencode-e2e', action='store_true',
                         help='run real OpenCode CLI loopback proxy E2E suite (requires opencode-cli)')
+    parser.add_argument('--cargo-evidence', type=Path,
+                        help='run real offline Cargo matrix in a NEW local directory outside projects')
     args = parser.parse_args()
     optional = {'architecture-browser': 'NOT_TESTED: separate Playwright/Chromium check'}
     if not args.with_graphviz:
@@ -94,6 +97,11 @@ def main():
     if not args.with_opencode_e2e:
         optional['opencode-proxy-e2e'] = 'NOT_TESTED: use --with-opencode-e2e with opencode-cli installed'
     results = [run_suite(name, argv) for name, argv in offline_suites(args.with_graphviz, args.with_opencode_e2e)]
+    if args.cargo_evidence:
+        results.append(run_suite('cargo-workstation', [*PYTHON, 'tools/bench_tt_build.py',
+                                                       '--output', str(args.cargo_evidence)]))
+    else:
+        optional['cargo-workstation'] = 'NOT_TESTED: supply --cargo-evidence NEW_LOCAL_DIR'
     passed = sum(result['exit_code'] == 0 for result in results)
     failed = len(results) - passed
     if args.json:
@@ -101,6 +109,8 @@ def main():
     else:
         for result in results:
             status = 'PASS' if result['exit_code'] == 0 else 'FAIL'
+            if result['name'] == 'cargo-workstation' and result['exit_code'] == 2:
+                status = 'BLOCKED'
             print(f"{status} {result['name']} (exit {result['exit_code']})")
             if result['output']:
                 print(result['output'])

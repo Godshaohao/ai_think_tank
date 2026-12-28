@@ -10,11 +10,12 @@ python3 -B tools/run_all_tests.py
 
 基础套件需要 Python 3.11+、Node 22，覆盖包结构、Goal V2、Runtime、Skill 评测回归、Wiki 脚本与 SHA 清单。可用 `--json` 查看逐套件退出码以及可选检查状态。
 
+- Linux 构建管理器回归使用临时 Git 仓库、进程替身和本地文件锁，需要 Git、可执行的本机临时目录及 /proc（已取消强制内存准入，支持 v2 回执校验与可选 `--inputs-manifest`）。真实 Rust 并发实验另用 `--cargo-evidence /local/new-run`，见[工作站操作与回退](BUILD_MANAGER.md)、[2/4 路样例证据](evidence/cargo_r1.json)及[增量验收矩阵](evidence/delta_acceptance.json)。未提供该参数时不运行 Cargo。
 - 已预装 Graphviz `dot` 时，用 `python3 -B tools/run_all_tests.py --with-graphviz` 额外检查架构模型与 HTML 生成。未选用时结果显示 `NOT_TESTED`。
 - 架构浏览器检查另需 Playwright Python 与 Chromium，由操作者在批准的本地环境运行。基础 CI 不安装浏览器或 Graphviz。
 - 真实模型、OpenCode 2.5.0 宿主和 OS 权限隔离须在目标环境单独验证。
 
-项目含 13 个 Agent、37 个 Skill。Skill 评测先校验合成案例，再对已采集的观测记录评分。记录路径须由操作者授权。
+项目含 14 个 Agent、37 个 Skill。Skill 评测先校验合成案例，再对已采集的观测记录评分。记录路径须由操作者授权。
 
 ```bash
 python3 -B tools/skill_eval.py validate --cases tests/skill_eval/cases.json

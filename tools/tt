@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Think Tank local tools. The host must restrict enrollment to operators."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+from tt_build.project import ident, plan, repository, require
+from tt_build.runner import execute, verify_evidence
+from tt_build.state import CONTROL_DIRS, active, gate, initialize, load, local, private, reclaim, register, status
+
+
+def arguments():
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument('group', choices=['build'])
+    actions = parser.add_subparsers(dest='action', required=True)
+    for action in ('init', 'register', 'inspect', 'claim', 'run', 'status', 'reclaim'):
+        sub = actions.add_parser(action, allow_abbrev=False)
+        if action == 'init':
+            for name in ('cpu', 'reserve', 'disk-mib'):
+                sub.add_argument('--' + name, type=int, required=True)
+            sub.add_argument('--memory-mib', type=int, default=None,
+                             help='deprecated/ignored: memory admission is disabled in v1.1')
+        if action in ('register', 'inspect'):
+            sub.add_argument('--project', required=True)
+        if action == 'register':
+            sub.add_argument('--root', required=True)
+            sub.add_argument('--candidate')
+            sub.add_argument('--inputs-manifest', default=None,
+                             help='optional canonical path to operator-approved build_inputs JSON manifest')
+        if action in ('register', 'claim', 'status', 'run'):
+            sub.add_argument('--task', required=True)
+        if action == 'status':
+            sub.add_argument('--receipt', default=None,
+                             help='optional exact run_id to inspect an immutable historical receipt')
+        if action in ('claim', 'run'):
+            sub.add_argument('--jobs', type=int, default=1)
+            sub.add_argument('--memory-mib', type=int, default=None,
+                             help='deprecated/ignored: memory admission is disabled in v1.1')
+            sub.add_argument('--timeout', type=float, default=300)
+            sub.add_argument('command', nargs=argparse.REMAINDER)
+        if action == 'reclaim':
+            sub.add_argument('--dry-run', action='store_true', required=True)
+    return parser.parse_args()
+
+
+def evaluate_status(home, task, binding, row):
+    """Compute live candidate/evidence validity without mutating the immutable receipt."""
+    exec_status = row.get('execution_status') or row.get('status')
+    if exec_status == 'REGISTERED':
+        return row
+    ev_status, actual_sha, ev_error = verify_evidence(home, row)
+    row['evidence_status'] = ev_status
+    if actual_sha is not None:
+        row['evidence_actual_sha256'] = actual_sha
+    if ev_error is not None:
+        row['evidence_error'] = ev_error
+    if row.get('requested') and exec_status in ('PASS', 'FAIL', 'UNKNOWN'):
+        try:
+            current, *_ = plan(home, task, binding, row['requested'])
+            if current.get('declared_inputs_missing'):
+                row['candidate_status'] = 'UNKNOWN'
+                row['candidate_error'] = 'missing required declared inputs: ' + ', '.join(current['declared_inputs_missing'])
+            else:
+                changed = any(row.get(k) != v for k, v in current.items() if k != 'build_dir')
+                row['candidate_status'] = 'STALE' if changed else 'MATCH'
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            row['candidate_status'] = 'UNKNOWN'
+            row['candidate_error'] = str(exc)
+    else:
+        row.setdefault('candidate_status', 'UNKNOWN')
+
+    is_v2 = int(row.get('schema_version') or 1) >= 2
+    row['receipt_schema_version'] = int(row.get('schema_version') or 1)
+    row['acceptance_eligible'] = (
+        is_v2
+        and exec_status == 'PASS'
+        and row['candidate_status'] == 'MATCH'
+        and ev_status == 'VERIFIED'
+        and not row.get('inputs_changed', False)
+    )
+    if exec_status == 'PASS':
+        if row['candidate_status'] == 'STALE':
+            row['status'] = 'STALE'
+        elif ev_status != 'VERIFIED' or row['candidate_status'] != 'MATCH' or not is_v2:
+            row['status'] = 'UNKNOWN'
+        else:
+            row['status'] = 'PASS'
+    return row
+
+
+def main(args):
+    os.umask(0o077)
+    home = Path(os.environ.get('TT_BUILD_HOME', str(Path.home() / '.tt-build')))
+    require(home.is_absolute() and home.resolve() == home, 'require canonical TT_BUILD_HOME')
+    local(home)
+    if args.action != 'init':
+        require((home / 'registry.json').is_file(), 'operator must initialize build home')
+    private(home)
+    if args.action != 'init':
+        for entry in CONTROL_DIRS:
+            require((home / entry).is_dir(), 'incomplete private build home')
+            private(home / entry)
+    if args.action == 'register':
+        binding = repository(args.root)
+    with gate(home):
+        if args.action == 'init':
+            return initialize(home, args)
+        registry = load(home / 'registry.json')
+        require(registry['version'] == 1, 'unsupported registry')
+        tasks = registry['tasks']
+        if args.action == 'register':
+            return register(home, registry, args, binding)
+        if args.action == 'inspect':
+            project = ident(args.project)
+            rows = {k: v for k, v in tasks.items() if v['project'] == project}
+            require(rows, 'unknown project')
+            return dict(tasks=rows, budget={k: v for k, v in registry.items() if k != 'tasks'},
+                        active=[r for r in active(home) if r['project'] == project])
+        if args.action == 'reclaim':
+            return reclaim(home)
+        require(ident(args.task) in tasks, 'unregistered task')
+        if args.action == 'status':
+            row = status(home, args.task, receipt_id=args.receipt)
+    if args.action == 'status':
+        # Check historical evidence and candidate inputs outside the admission gate.
+        return evaluate_status(home, args.task, tasks[args.task], row)
+    return execute(home, registry, args)
+
+
+if __name__ == '__main__':
+    args = arguments()
+    try:
+        result = main(args)
+        code = {'FAIL': 1, 'UNKNOWN': 3, 'BLOCKED': 2}.get(result.get('status'), 0) if args.action in ('run', 'claim') else 0
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        result = dict(status='BLOCKED', execution_status='BLOCKED', candidate_status='UNKNOWN',
+                      evidence_status='UNKNOWN', acceptance_eligible=False, error=str(exc))
+        code = 2
+    result.setdefault('status', 'OK')
+    limitations = ['Local advisory build only. No Goal or task authorization.']
+    if result.get('declared_inputs_status') == 'UNDECLARED':
+        limitations.append('No declarative build_inputs manifest; git-ignored/external inputs are not tracked.')
+    if result.get('receipt_schema_version') == 1 and args.action == 'status' and result.get('execution_status') == 'PASS':
+        limitations.append('Legacy v1 receipt lacks v2 proof fields; not eligible for enforced acceptance.')
+    if 'evidence_refs' not in result or not isinstance(result.get('evidence_refs'), list):
+        if result.get('log') and result.get('log_sha256'):
+            result['evidence_refs'] = [{'kind': 'filtered_log', 'ref': result['log'], 'sha256': result['log_sha256']}]
+        else:
+            result['evidence_refs'] = []
+    result.update(schema_version=2, receipt_id=result.get('run_id'), limitations=limitations)
+    print(json.dumps(result, ensure_ascii=False))
+    sys.exit(code)
