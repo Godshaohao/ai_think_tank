@@ -29,7 +29,31 @@ export function preview(s,limit,ref,{saved=true}={}){
  if(n<1)throw Error('preview budget too small');
  return b.subarray(0,n).toString('utf8')+marker+b.subarray(-n).toString('utf8');
 }
-export function privateDir(root){let p=realpathSync(root);for(const part of ['.thinktank','runtime-v2']){p=join(p,part);try{mkdirSync(p,{mode:0o700})}catch(e){if(e.code!=='EEXIST')throw e;}const st=lstatSync(p);if(!st.isDirectory()||st.isSymbolicLink()||st.uid!==process.getuid()||(st.mode&0o077))throw Error('runtime directory must be private and owned');}return p;}
+export function ensurePrivateSubpath(baseRoot, parts){
+ let p=realpathSync(baseRoot);
+ for(const part of parts){
+  if(!part||part==='.'||part==='..'||part.includes('/')||part.includes('\\'))throw Error('invalid runtime state path segment');
+  p=join(p,part);
+  try{mkdirSync(p,{mode:0o700});}catch(e){if(e.code!=='EEXIST')throw e;}
+  const st=lstatSync(p);
+  if(!st.isDirectory()||st.isSymbolicLink()||st.uid!==process.getuid()||(st.mode&0o077))throw Error('runtime directory must be private and owned');
+ }
+ return p;
+}
+export function resolveRuntimeStatePath(root,{stateHome=process.env.TT_STATE_HOME,projectId=null,worktreeId=null}={}){
+ if(stateHome&&typeof stateHome==='string'&&stateHome.trim()){
+  const base=stateHome.trim();
+  if(!isAbsolute(base))throw Error('TT_STATE_HOME must be an absolute canonical path');
+  const st=lstatSync(base);
+  if(!st.isDirectory()||st.isSymbolicLink()||st.uid!==process.getuid()||(st.mode&0o077))throw Error('TT_STATE_HOME must be a private owned directory');
+  const wsHash=createHash('sha256').update(realpathSync(root)).digest('hex').slice(0,16);
+  const pid=(projectId&&/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/.test(projectId))?projectId:`ws-${wsHash}`;
+  const wid=(worktreeId&&/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/.test(worktreeId))?worktreeId:`wt-${wsHash}`;
+  return ensurePrivateSubpath(base,['projects',pid,'worktrees',wid]);
+ }
+ return ensurePrivateSubpath(root,['.thinktank','runtime-v2']);
+}
+export function privateDir(root,opts){return resolveRuntimeStatePath(root,opts);}
 function resolveRealPath(target){
  // Resolve symlinks even when the leaf file does not exist yet by walking up to the nearest existing ancestor.
  const tail=[];
