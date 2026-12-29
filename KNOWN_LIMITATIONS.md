@@ -1,5 +1,13 @@
 # 验证与运行限制
 
+## 2026-12-30 v1.0（P0–P8 真实运行修复与七项能力）增补后的当前限制
+
+- **本机开发机 vs 公司内网目标机区分**（详见 [BASELINE_EVIDENCE.md](BASELINE_EVIDENCE.md) 与 [activation_acceptance.json](docs/evidence/activation_acceptance.json)）：
+  - 本机开发机为 `ext4`，仅安装桌面版 `opencode-rune 2.6.4`（无 `opencode-cli` v2.5.0）、未安装 `sccache`、离线 Cargo 缓存无 `rusqlite`。
+  - 公司内网目标机据实测报告拥有 `/tools/dk/tools/opencode/2.5.0/opencode.bin`、`sccache 0.15.0`、`rusqlite` 缓存，且 `$HOME`/工程根位于 NFS（需将 `TT_COORD_HOME`、`TT_STATE_HOME`、`TT_BUILD_HOME` 置于本机 XFS/ext4）。**工具就绪不等于已跑真实实验**。
+- **已离线落地并通过全量回归**：P0 统一诊断与两阶段 bootstrap（`tt doctor/setup/start`）、P1 本地状态路径解析与 Storage Manager（`tt storage` 归档/备份/恢复/账本迁移）、P2 分页 Context Pack v2 与 Runtime↔`tt_coord` 桥接（`coord-client.mjs`）、P3 解耦 `ownership/dispatch/recovery` 模式与 `ReviewBridge` 派发接线、P4 只读 fail-closed Code Mode 门禁（`code-mode.mjs`）、P5 Fork/Experiments 隔离契约（schema v4）、P6–P7 只读 7 视图 `tt panel` + TUI 探测降级层 + 14 个 `.opencode/commands/tt-*.md`。
+- **仍需在内网目标机完成实机验收（`NOT_TESTED`）**：OpenCode 2.5.0 真实插件/TUI/Slash Command 发现、真实双 Session 共享记忆、DeepSeek 2.5.0 Code Mode A/B Token 对照、真实 `recovery_bridge`/`review_bridge` 执行、3–4 Chief 并发与 `sccache` A/B 实测。
+
 ## 2026-12-28 v1.3 Batch A0–F 增补后的当前限制
 
 - **已离线修复并验证（`codex/chief-collab-p0`，schema v3）**：Batch A0（`P0R-01` 跨 Chief `callID` 隔离）、Batch A1（`R2.1` `P0R-02..10`、4 进程多 Worktree 并发、30,010 事件双进程 CAS、v1→v3 迁移）、Batch B（opt-in `coord-task` 原子认领/DAG/`SHARED_WORKTREE_CONFLICT`、G3 权限对齐）、Batch C（G1 评审调度 `review`）、Batch D（R4 SQLite Mailbox + stdio MCP + G2 异议 + G4 决定同步 + v2→v3 迁移）、Batch E（R5 Context Pack/Wiki 校验与漂移检测）、Batch F（R6 评估指标 `NOT_AVAILABLE` 诚实报告 + 真实 `ReviewBridge` 子进程 `START`/`QUIESCENCE`/`valid_completion` 联调）。

@@ -43,6 +43,11 @@ def offline_suites(with_graphviz=False, with_opencode_e2e=False):
     yield 'coord-r4-mailbox-mcp', [*PYTHON, 'tests/test_tt_coord_r4.py']
     yield 'coord-r5-context-pack', [*PYTHON, 'tests/test_tt_coord_r5.py']
     yield 'coord-r6-eval-bridge', [*PYTHON, 'tests/test_tt_coord_r6.py']
+    yield 'activation-p0', [*PYTHON, 'tests/test_activation.py']
+    yield 'storage-manager-p1', [*PYTHON, 'tests/test_storage_manager.py']
+    yield 'context-pack-v2-p2', [*PYTHON, 'tests/test_context_pack_v2.py']
+    yield 'fork-experiments-p5', [*PYTHON, 'tests/test_tt_coord_experiments.py']
+    yield 'tui-commands-swarm-p6p7', [*PYTHON, 'tests/test_tui_commands.py']
     yield 'runtime-guard-python', [*PYTHON, 'tests/test_runtime_guard.py']
     for name in ('test_controller', 'test_v2_adapter', 'test_review_records'):
         yield name, [*PYTHON, '-m', 'unittest', 'discover', '-s', 'tests', '-p', f'{name}.py']

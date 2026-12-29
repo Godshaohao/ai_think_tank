@@ -1,0 +1,138 @@
+{
+  "schema_version": 1,
+  "spec_version": "v1.0 (2026-12-29) Real-Operation Fix & 7-Capability Spec",
+  "branch": "codex/chief-collab-p0",
+  "baseline_commit": "d2981b35e148eec49972ec38d4f0883c1a85723b",
+  "stage_commits": {
+    "P0_audit_host_activation": "e785a69",
+    "P1_local_state_storage": "224dd8d",
+    "P2_memory_runtime_bridge": "6caa4e8",
+    "P3_decoupled_recovery_review": "b5e96f9",
+    "P4_code_mode_readonly": "9530c0a",
+    "P5_fork_experiments": "b24334a",
+    "P6_P7_tui_commands_swarm": "0b55d41"
+  },
+  "environment": {
+    "host_role": "dev_workstation_not_intranet",
+    "host_cli": "/usr/bin/opencode (opencode-rune 2.6.4 desktop; target 2.5.0 CLI absent here)",
+    "host_version": "opencode-rune 2.6.4 (stable)",
+    "project_mount_type": "ext4",
+    "runtime_mount_type": "ext4",
+    "coord_schema": 4,
+    "python": "3.14.4",
+    "node": "v22.22.1",
+    "sccache": "NOT_INSTALLED"
+  },
+  "checks": [
+    {
+      "id": "ENV-01..ENV-06",
+      "stage": "P0",
+      "level": "OFFLINE",
+      "status": "PASS",
+      "expected": "NFS rejected, local root READY, desktop rune 2.6.4 distinguished from 2.5.0 CLI, env-only reports CONFIGURED not ACTIVE, idempotent setup, secrets redacted",
+      "actual": "4/4 tests PASS in tests/test_activation.py",
+      "source_test": "tests/test_activation.py",
+      "blocking_reason": "Intranet /tools/dk/tools/opencode/2.5.0/opencode.bin HOST probe must be run on company server"
+    },
+    {
+      "id": "STORE-01..STORE-06",
+      "stage": "P1",
+      "level": "OFFLINE",
+      "status": "PASS",
+      "expected": "TT_STATE_HOME local resolver, lock-checked runtime ledger migration, import-confirmed segment gzip archive + SHA-256 verify, quota pressure, SQLite Online Backup & new-dir restore",
+      "actual": "4/4 tests PASS in tests/test_storage_manager.py",
+      "source_test": "tests/test_storage_manager.py",
+      "blocking_reason": null
+    },
+    {
+      "id": "MEM-01..MEM-04",
+      "stage": "P2",
+      "level": "OFFLINE",
+      "status": "PASS",
+      "expected": "Cross-session approved decision retrieval without chat replay, 12+ blocking objections pagination with total/has_more/blocking_count, fail-closed budget check, content-addressed cache invalidation, compaction retention",
+      "actual": "PASS in tests/test_context_pack_v2.py & tests/test-coord-runtime-bridge.mjs (simulated host hooks); LIVE 2.5.0 multi-session model verification NOT_TESTED",
+      "source_test": "tests/test_context_pack_v2.py; tests/test-coord-runtime-bridge.mjs",
+      "blocking_reason": "LIVE_INTRANET_2_5_0_REQUIRED"
+    },
+    {
+      "id": "HOOK-01..HOOK-02 / LIVE-MAIL-01",
+      "stage": "P2",
+      "level": "OFFLINE",
+      "status": "PASS",
+      "expected": "Runtime V2 prompt/context/compaction/tool hooks wire to tt_coord, graceful degraded reads, clean dispose, p50/p95 overhead recorded",
+      "actual": "PASS offline (p50 ~127ms via CLI subprocess); LIVE 2.5.0 host hook payload verification NOT_TESTED",
+      "source_test": "tests/test-coord-runtime-bridge.mjs; tests/test_tt_coord_r4.py",
+      "blocking_reason": "LIVE_INTRANET_2_5_0_REQUIRED"
+    },
+    {
+      "id": "REC-01..REC-04",
+      "stage": "P3",
+      "level": "OFFLINE",
+      "status": "PASS",
+      "expected": "Decoupled ownership/dispatch/recovery modes (off/observe/manual WAIT_APPROVAL/auto), auto blocked without fencing or verified bridge, backward-compatible lightweight default",
+      "actual": "PASS in tests/test-recovery-decoupled.mjs, tests/test-session-recovery.mjs (8/8), tests/test-resilience-v2.mjs",
+      "source_test": "tests/test-recovery-decoupled.mjs; tests/test-session-recovery.mjs",
+      "blocking_reason": "LIVE_INTRANET_2_5_0_RECOVERY_BRIDGE_REQUIRED"
+    },
+    {
+      "id": "REV-01..REV-03",
+      "stage": "P3",
+      "level": "OFFLINE",
+      "status": "PASS",
+      "expected": "ReviewBridge subprocess dispatch wired to SQLite review_scheduler, observe never dispatches, material objections preserved, human approval separated",
+      "actual": "PASS in tests/test_tt_coord_review.py & tests/test_tt_coord_r6.py; live expert model execution NOT_TESTED",
+      "source_test": "tests/test_tt_coord_review.py; tests/test_tt_coord_r6.py",
+      "blocking_reason": "LIVE_INTRANET_MODEL_REQUIRED"
+    },
+    {
+      "id": "CM-01..CM-05",
+      "stage": "P4",
+      "level": "OFFLINE",
+      "status": "PASS",
+      "expected": "Readonly Code Mode allowlist, fail-closed when host nested hooks unverified, denies write/shell/subagent/v2.7 API/oversize UTF-8, role cap, clean off fallback",
+      "actual": "PASS in tests/test-code-mode.mjs; live DeepSeek 2.5.0 A/B token benchmark NOT_TESTED",
+      "source_test": "tests/test-code-mode.mjs",
+      "blocking_reason": "LIVE_INTRANET_DEEPSEEK_2_5_0_REQUIRED"
+    },
+    {
+      "id": "FORK-01..FORK-04",
+      "stage": "P5",
+      "level": "OFFLINE",
+      "status": "PASS",
+      "expected": "3 isolated Git worktree candidates from same base_commit, shared budget cap, PROPOSED isolation from decision_refs, approval requires Verifier + Decision Expert + human refs, honest reconstructed_fork label, v3->v4 migration",
+      "actual": "2/2 PASS in tests/test_tt_coord_experiments.py",
+      "source_test": "tests/test_tt_coord_experiments.py",
+      "blocking_reason": "LIVE_HOST_FORK_PROBE_REQUIRED"
+    },
+    {
+      "id": "SWARM-02..SWARM-03",
+      "stage": "P6",
+      "level": "OFFLINE",
+      "status": "PASS",
+      "expected": "4-Chief DAG dependencies, atomic claim CAS, shared worktree conflict detection, objection/review coordination",
+      "actual": "PASS offline in tests/test_tui_commands.py & tests/test_tt_coord_r3.py",
+      "source_test": "tests/test_tui_commands.py; tests/test_tt_coord_r3.py",
+      "blocking_reason": null
+    },
+    {
+      "id": "SWARM-01 / SWARM-04 / SWARM-05",
+      "stage": "P6",
+      "level": "NONE",
+      "status": "NOT_TESTED",
+      "expected": "3-4 live Chief OpenCode 2.5.0 sessions, sccache A/B benchmark, 30-60 min continuous run",
+      "actual": "Not executed on dev workstation (target 2.5.0 CLI, intranet model gateway, and sccache unavailable here)",
+      "source_test": null,
+      "blocking_reason": "INTRANET_2_5_0_CLI_AND_SCCACHE_REQUIRED"
+    },
+    {
+      "id": "UI-01..UI-03 / CMD-01..CMD-02",
+      "stage": "P7",
+      "level": "OFFLINE",
+      "status": "PASS",
+      "expected": "Read-only 7-view tt panel (never fakes green on blocking/unavailable), honest TUI embedded vs fallback shim, 14 validated .opencode/commands/tt-*.md without shell arg injection",
+      "actual": "4/4 PASS in tests/test_tui_commands.py; live 2.5.0 TUI slot & command discovery HOST check NOT_TESTED",
+      "source_test": "tests/test_tui_commands.py",
+      "blocking_reason": "LIVE_INTRANET_2_5_0_TUI_PROBE_REQUIRED"
+    }
+  ]
+}
