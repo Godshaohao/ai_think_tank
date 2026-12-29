@@ -98,7 +98,7 @@ function formatTaskError(t,r){
  return `ThinkTank POLICY_REJECTION ${payload}`;
 }
 const PERSISTED_KINDS=new Set([
- 'loaded','retry','failure','session_recovery_triggered','recovery_evidence','protocol_recovery',
+ 'loaded','retry','failure','session_recovery_triggered','recovery_decision','recovery_evidence','protocol_recovery',
  'dispatch_intent','dispatch_state','dispatch_reconcile','host_event',
  'task_session_registered','task_generation','task_guard_error','task_guard_protection','task_ownership',
  'context','coord_context_pack','compaction_request','code_mode_guard','quota_exceeded','output_preservation_failed','event_stream_failed',
@@ -108,6 +108,9 @@ export async function setupRuntime(ctx,{
  taskMode=process.env.THINKTANK_TASK_GUARD_MODE??'disabled',
  unboundPolicy=process.env.THINKTANK_TASK_UNBOUND_POLICY,
  strictOrchestration=/^(?:1|true)$/i.test(String(process.env.THINKTANK_STRICT_ORCHESTRATION??'')),
+ ownershipMode=process.env.THINKTANK_OWNERSHIP_MODE??null,
+ dispatchGuardMode=process.env.THINKTANK_DISPATCH_GUARD_MODE??null,
+ recoveryMode=process.env.THINKTANK_RECOVERY_MODE??null,
  report=x=>console.error('[thinktank-v2]',JSON.stringify(x)),
  config=base, quota=64*1024*1024, writeEvidence=writeFileSync,
  persistEvents=true, random=Math.random, now=Date.now,
@@ -165,17 +168,24 @@ export async function setupRuntime(ctx,{
   return gpCache.get(key);
  };
  if(!['disabled','observe','enforce'].includes(taskMode))throw Error('invalid task guard mode');
+ const effOwnershipMode=ownershipMode??(strict?'enforce':'disabled');
+ const effDispatchMode=dispatchGuardMode??(strict?'enforce':'disabled');
+ const effRecoveryMode=recoveryMode??(strict&&mode==='enforce'?'auto':'off');
+ if(!['disabled','observe','enforce'].includes(effOwnershipMode))throw Error('invalid ownership mode');
+ if(!['disabled','observe','enforce'].includes(effDispatchMode))throw Error('invalid dispatch guard mode');
+ if(!['off','observe','manual','auto'].includes(effRecoveryMode))throw Error('invalid recovery mode');
  if(strict&&taskMode==='enforce'&&mode!=='enforce')throw Error('task enforcement requires runtime enforcement');
  const taskPolicy={...(config.task_guard??{}),...(unboundPolicy?{unbound_policy:unboundPolicy}:{})};
  const recoveryPolicy={...(config.recovery??{})};
  const workspaceRoot=realpathSync(ctx.location.directory);
- const dir=mode==='enforce'||(strict&&taskMode!=='disabled')||persistEvents?privateDir(workspaceRoot):null;
- // Default lightweight core: persistent cross-session locks (ownership, cumulative task-guard pause,
- // dispatch blocking, and recovery-executor bridge) stay OFF unless THINKTANK_STRICT_ORCHESTRATION=1.
- const ownership=strict&&dir?ledger(dir,taskPolicy):null;
+ const needLedger=effOwnershipMode!=='disabled'||effDispatchMode!=='disabled'||(strict&&taskMode!=='disabled')||effRecoveryMode==='auto';
+ const dir=mode==='enforce'||needLedger||persistEvents?privateDir(workspaceRoot):null;
+ // Decoupled governance switches (P3): each capability runs at its own mode while preserving
+ // legacy lightweight defaults when strictOrchestration=false and decoupled flags are unset.
+ const ownership=(effOwnershipMode!=='disabled'||(strict&&taskMode!=='disabled'))&&dir?ledger(dir,taskPolicy):null;
  const tasks=strict&&taskMode!=='disabled'?ownership:null;
- const dispatches=strict&&dir?dispatchLedger(dir):null;
- const recovery=strict&&mode==='enforce'&&ownership?createRecoveryExecutor({
+ const dispatches=effDispatchMode!=='disabled'&&dir?dispatchLedger(dir):null;
+ const recovery=effRecoveryMode==='auto'&&mode==='enforce'&&ownership?createRecoveryExecutor({
   directory:dir,workspace:workspaceRoot,taskLedger:ownership,policy:recoveryPolicy,adapter:recoveryAdapter,now,
  }):null;
  const registrations=[],abort=new AbortController(),seen=new Set(),failures=new Map();
@@ -276,8 +286,8 @@ export async function setupRuntime(ctx,{
     verdict={blocked:true,code:'STATE_UNAVAILABLE'};
    }
    if(verdict.blocked){
-    emit({kind:'task_ownership',session:e.sessionID??null,tool:e.tool,code:verdict.code});
-    if(mode==='enforce'){
+    emit({kind:'task_ownership',session:e.sessionID??null,tool:e.tool,code:verdict.code,ownershipMode:effOwnershipMode});
+    if(mode==='enforce'&&effOwnershipMode==='enforce'){
      if(verdict.code==='STATE_UNAVAILABLE')throw Error('ThinkTank STATE_UNAVAILABLE: inspect task ownership ledger');
      throw Error(`ThinkTank POLICY_REJECTION ${verdict.code}: task ownership denies this operation`);
     }
@@ -319,8 +329,8 @@ export async function setupRuntime(ctx,{
    const callKey=e.callID??e.callId??e.toolCallID??e.toolCallId??e.id??null;
    const callHostId=e.hostInstanceID??e.instanceID??hostId;
    const reject=code=>{
-    emit({kind:'dispatch_reconcile',code,session:parentSessionId??null,hostInstanceId:callHostId});
-    if(mode==='enforce')throw Error(`ThinkTank ${code}: reconcile delegation ownership before dispatch`);
+    emit({kind:'dispatch_reconcile',code,session:parentSessionId??null,hostInstanceId:callHostId,dispatchGuardMode:effDispatchMode});
+    if(mode==='enforce'&&effDispatchMode==='enforce')throw Error(`ThinkTank ${code}: reconcile delegation ownership before dispatch`);
    };
    if(!parentSessionId||!targetAgent){reject('DISPATCH_IDENTITY_UNAVAILABLE');return;}
    if(String(callHostId)!==hostId){reject('DISPATCH_HOST_MISMATCH');return;}
@@ -586,13 +596,23 @@ export async function setupRuntime(ctx,{
   }
   if(r.retryExhausted){
    emit({kind:'session_recovery_triggered',session:sid??'unknown',category:r.category,
-    actualAttempts:r.actualAttempts??observed,mode});
-   if(mode==='enforce'&&sid){
-    await enqueueRecovery('request',{
-     session:sid,reason:r.reason,category:r.category,actualAttempts:r.actualAttempts??observed,
-    });
-    const eventId=terminalEvents.get(sid);
-    if(eventId)enqueueRecovery('terminal',{session:sid,eventId});
+    actualAttempts:r.actualAttempts??observed,mode,recoveryMode:effRecoveryMode});
+   if(effRecoveryMode==='observe'){
+    emit({kind:'recovery_decision',session:sid??'unknown',recoveryMode:effRecoveryMode,action:'OBSERVE_ONLY',reason:r.reason});
+   }else if(effRecoveryMode==='manual'){
+    emit({kind:'recovery_decision',session:sid??'unknown',recoveryMode:effRecoveryMode,action:'WAIT_APPROVAL',reason:r.reason});
+   }else if(effRecoveryMode==='auto'){
+    if(!(mode==='enforce'&&ownership&&recovery?.available)){
+     emit({kind:'recovery_decision',session:sid??'unknown',recoveryMode:effRecoveryMode,action:'BLOCKED',
+      reason:!ownership?'MISSING_OWNERSHIP_FENCING':!recovery?.available?'MISSING_VERIFIED_RECOVERY_BRIDGE':'RUNTIME_NOT_ENFORCE'});
+    }
+    if(mode==='enforce'&&recovery&&sid){
+     await enqueueRecovery('request',{
+      session:sid,reason:r.reason,category:r.category,actualAttempts:r.actualAttempts??observed,
+     });
+     const eventId=terminalEvents.get(sid);
+     if(eventId)enqueueRecovery('terminal',{session:sid,eventId});
+    }
    }
   }
  });
@@ -694,6 +714,7 @@ export async function setupRuntime(ctx,{
  }
  startupReconcile=enqueueRecovery('reconcile',{});
  emit({kind:'loaded',mode,taskMode:strict?taskMode:'disabled',strictOrchestration:strict,
+  ownershipMode:effOwnershipMode,dispatchGuardMode:effDispatchMode,recoveryMode:effRecoveryMode,
   unboundPolicy:tasks?.policy.unbound_policy??'disabled',
   maxRetries:rp.max_retries,version:ctx.app.version,recoveryExecutor:recovery?.available===true,
   coordEnabled:Boolean(coord?.enabled),coordProject:coord?.projectId??null,

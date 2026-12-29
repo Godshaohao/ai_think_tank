@@ -30,6 +30,7 @@ from .mcp_server import serve_stdio
 from .migrate import migrate_v1_to_v2
 from .review_scheduler import (
     TRIGGER_TYPES,
+    dispatch_review_via_bridge,
     reconcile_review,
     review_due_status,
     review_list,
@@ -184,10 +185,12 @@ def parse_coord_args(argv):
 
     # G1 deterministic review scheduler (default mode: observe; reuses Goal V2 review_gate semantics)
     rv = actions.add_parser('review', allow_abbrev=False)
-    rv.add_argument('sub', choices=['due', 'status', 'tick', 'list', 'show', 'reconcile', 'issues'])
+    rv.add_argument('sub', choices=['due', 'status', 'tick', 'list', 'show', 'reconcile', 'issues', 'dispatch'])
     rv.add_argument('--project', default=None)
     rv.add_argument('--scope', default=None)
     rv.add_argument('--review-id', default=None)
+    rv.add_argument('--workspace', default=None)
+    rv.add_argument('--bridge-manifest', default=None)
     rv.add_argument('--trigger', choices=list(TRIGGER_TYPES), default='PERIODIC')
     rv.add_argument('--evidence-digest', default=None)
     rv.add_argument('--candidate-ref', default=None)
@@ -403,6 +406,13 @@ def run_coord_cli(argv):
                 if not args.project:
                     raise ValueError('review issues requires --project')
                 result = list_objections(home, args.project, open_only=args.open_only, limit=args.limit)
+            elif args.sub == 'dispatch':
+                if not args.project or not args.review_id or not args.workspace or not args.bridge_manifest:
+                    raise ValueError('review dispatch requires --project, --review-id, --workspace, --bridge-manifest')
+                result = dispatch_review_via_bridge(
+                    home, args.project, args.review_id, args.workspace, args.bridge_manifest,
+                    now_iso=args.now,
+                )
             elif args.sub == 'reconcile':
                 if not args.review_id or not args.host_state:
                     raise ValueError('review reconcile requires --review-id and --host-state')

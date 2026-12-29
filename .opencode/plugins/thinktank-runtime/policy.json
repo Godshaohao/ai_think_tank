@@ -88,6 +88,7 @@
     "attempt_numbering": "1_based_initial_request_verify_on_host"
   },
   "recovery": {
+    "default_mode": "manual",
     "max_session_recoveries": 2,
     "max_task_recoveries": 2,
     "max_recovery_elapsed_ms": 1800000,

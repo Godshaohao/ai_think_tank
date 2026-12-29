@@ -312,3 +312,81 @@ def review_show(home, review_id):
         return dict(status='OK', review=d, schema_version=SCHEMA_VERSION)
     finally:
         con.close()
+
+
+def dispatch_review_via_bridge(home, project_id, review_id, workspace, bridge_manifest, *,
+                               required_roles=('decision-expert', 'challenger'),
+                               scope_version=1, now_iso=None):
+    """Execute a pending review request through the verified Goal V2 ReviewBridge subprocess (P3 §6.3)."""
+    from pathlib import Path
+    from goal_loop_v2.review_bridge import ReviewBridge
+    from .mailbox import raise_objection
+
+    pid = stable_id(project_id, 'project_id')
+    rid = stable_id(review_id, 'review_id')
+    ws = Path(workspace).resolve(strict=True)
+    shown = review_show(home, rid)
+    require(shown['status'] == 'OK', f'unknown review_id: {rid}')
+    rec = shown['review']
+    require(rec['project_id'] == pid, 'review_id belongs to a different project')
+    if rec['mode'] == 'observe':
+        return dict(status='OBSERVE_MODE_NO_DISPATCH', review_id=rid, request_status=rec['status'],
+                    schema_version=SCHEMA_VERSION)
+    if rec['status'] == 'COMPLETED':
+        return dict(status='ALREADY_COMPLETED', review_id=rid, request_status='COMPLETED',
+                    schema_version=SCHEMA_VERSION)
+
+    bridge = ReviewBridge(ws, str(bridge_manifest))
+    goal_id = rec['scope_key'].split(':', 1)[1] if ':' in rec['scope_key'] else rec['scope_key']
+    candidate = rec.get('candidate_ref') or rec.get('evidence_digest') or 'unpinned-candidate'
+    prepared = []
+    receipt = bridge.start(
+        {
+            'review_id': rid,
+            'candidate': candidate,
+            'scope': {'project': pid, 'goal_id': goal_id, 'version': scope_version},
+            'required_roles': list(required_roles),
+        },
+        on_prepared=prepared.append,
+    )
+    if receipt is None or receipt.get('status') != 'COMPLETED':
+        reconcile_review(home, rid, host_state='RESULT_UNKNOWN', detail='bridge_incomplete_or_pending', now_iso=now_iso)
+        return dict(status='RESULT_UNKNOWN', review_id=rid, receipt=receipt,
+                    prepared=len(prepared), schema_version=SCHEMA_VERSION)
+
+    quiescent = bridge.quiescent(receipt)
+    if not quiescent:
+        reconcile_review(home, rid, host_state='RESULT_UNKNOWN', detail='bridge_not_quiescent', now_iso=now_iso)
+        return dict(status='NOT_QUIESCENT', review_id=rid, receipt=receipt, schema_version=SCHEMA_VERSION)
+
+    # Record any material objections raised by independent experts into G2 objections table
+    recorded_objections = []
+    for obj in receipt.get('objections') or []:
+        if obj.get('material'):
+            oid = f"obj-{rid}-{obj['id']}"
+            try:
+                raise_objection(
+                    home, pid,
+                    raised_by_role='challenger', raised_by_session=receipt.get('chief_session_id') or 'bridge',
+                    severity='MATERIAL', claim=obj.get('detail') or f"Material objection {obj['id']}",
+                    evidence_refs=[obj.get('evidence_ref') or f'review:{rid}'],
+                    impact_refs=[f'review:{rid}'], minimal_check='Verify material objection before approval',
+                    review_id=rid, candidate_ref=candidate, objection_id=oid,
+                )
+                recorded_objections.append(oid)
+            except ValueError:
+                pass  # idempotent if already recorded
+
+    reconcile_review(home, rid, host_state='COMPLETED',
+                     detail=f"disposition={receipt.get('disposition')};sessions={len(receipt.get('sessions', []))}",
+                     now_iso=now_iso)
+    return dict(
+        status='DISPATCHED_AND_COMPLETED',
+        review_id=rid,
+        request_status='COMPLETED',
+        quiescent=True,
+        disposition=receipt.get('disposition'),
+        participants=receipt.get('participants'),
+        recorded_objections=recorded_objections,
+        schema_version=SCHEMA_VERSION,
+    )
