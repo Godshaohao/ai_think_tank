@@ -254,7 +254,8 @@ class TestCoordR4MailboxMcp(unittest.TestCase):
             s = stmt.strip()
             if s and not s.upper().startswith('PRAGMA '):
                 con.execute(s)
-        for tbl in ('mailbox_recipients', 'mailbox_messages', 'objections', 'context_packs', 'eval_runs'):
+        for tbl in ('mailbox_recipients', 'mailbox_messages', 'objections', 'context_packs', 'eval_runs',
+                    'experiment_candidates', 'experiments'):
             con.execute(f'DROP TABLE {tbl}')
         con.execute('PRAGMA user_version = 2')
         con.commit()
@@ -266,7 +267,7 @@ class TestCoordR4MailboxMcp(unittest.TestCase):
         out = json.loads(p.stdout)
         self.assertEqual(out['status'], 'MIGRATED')
         self.assertEqual(out['from_version'], 2)
-        self.assertEqual(out['schema_version'], 3)
+        self.assertEqual(out['schema_version'], 4)
         self.assertTrue(Path(out['backup_path']).is_file())
 
 

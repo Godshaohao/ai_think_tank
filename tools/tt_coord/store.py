@@ -20,7 +20,7 @@ import uuid
 from tt_build.project import digest, ident, require
 from tt_build.state import local, private
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 SCHEMA_PATH = Path(__file__).resolve().parent / 'schema.sql'
 DB_FILENAME = 'coord.sqlite'
 DEFAULT_BUSY_TIMEOUT_MS = 5000
@@ -119,7 +119,7 @@ def init_db(home):
             schema_sql = SCHEMA_PATH.read_text(encoding='utf-8')
             con.executescript(schema_sql)
             con.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
-        elif cur_ver in (1, 2):
+        elif cur_ver in (1, 2, 3):
             return dict(
                 status='MIGRATION_REQUIRED',
                 home=str(home),
@@ -521,7 +521,7 @@ def doctor(home):
                       'import_cursors', 'build_receipt_refs', 'coord_tasks',
                       'write_intents', 'decision_refs', 'review_requests',
                       'mailbox_messages', 'mailbox_recipients', 'objections',
-                      'context_packs', 'eval_runs')
+                      'context_packs', 'eval_runs', 'experiments', 'experiment_candidates')
         }
         stale_cursors = [
             dict(r) for r in con.execute(

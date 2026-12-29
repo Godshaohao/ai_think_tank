@@ -1,7 +1,7 @@
--- Canonical SQLite schema for AI Think Tank Coordination Runtime (R2.1–R6: Schema v3).
+-- Canonical SQLite schema for AI Think Tank Coordination Runtime (R2.1–R6 + P5 Experiments: Schema v4).
 -- Shared contract for current Python stdlib implementation and future Rust (rusqlite/sqlx-sqlite) port.
 -- Local filesystem ONLY (WAL mode). Do NOT place on NFS or network filesystems.
--- PRAGMA user_version = 3
+-- PRAGMA user_version = 4
 
 PRAGMA foreign_keys = ON;
 
@@ -402,3 +402,56 @@ CREATE INDEX IF NOT EXISTS idx_mailbox_rcpt_inbox ON mailbox_recipients(project_
 CREATE INDEX IF NOT EXISTS idx_objections_proj_status ON objections(project_id, status, severity);
 CREATE INDEX IF NOT EXISTS idx_context_packs_proj_task ON context_packs(project_id, task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_eval_runs_proj ON eval_runs(project_id, created_at);
+
+-- P5: Agent Fork / Experiment candidates (isolated from formal project decision_refs until approved)
+CREATE TABLE IF NOT EXISTS experiments (
+    experiment_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    goal_id TEXT,
+    parent_task_id TEXT,
+    parent_session_id TEXT,
+    base_commit TEXT NOT NULL,
+    base_context_pack_id TEXT,
+    baseline_acceptance_ref TEXT,
+    dataset_digest TEXT,
+    fork_kind TEXT NOT NULL DEFAULT 'reconstructed_fork',
+    budget_total INTEGER NOT NULL,
+    spent_total INTEGER NOT NULL DEFAULT 0,
+    created_by TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'OPEN',
+    winning_candidate_id TEXT,
+    approval_ref TEXT,
+    review_ref TEXT,
+    integration_check_ref TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE RESTRICT
+);
+
+CREATE TABLE IF NOT EXISTS experiment_candidates (
+    candidate_id TEXT PRIMARY KEY,
+    experiment_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    hypothesis TEXT NOT NULL,
+    role_model TEXT NOT NULL,
+    session_id TEXT,
+    task_id TEXT,
+    worktree_id TEXT NOT NULL,
+    branch_ref TEXT NOT NULL,
+    owner_epoch INTEGER NOT NULL DEFAULT 1,
+    allocated_budget INTEGER NOT NULL,
+    measured_usage INTEGER NOT NULL DEFAULT 0,
+    artifact_ref TEXT,
+    verification_ref TEXT,
+    metrics_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'PROPOSED',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (experiment_id, worktree_id),
+    UNIQUE (experiment_id, branch_ref),
+    FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE RESTRICT,
+    FOREIGN KEY (experiment_id) REFERENCES experiments(experiment_id) ON DELETE RESTRICT
+);
+
+CREATE INDEX IF NOT EXISTS idx_experiments_proj ON experiments(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_exp_candidates_exp ON experiment_candidates(experiment_id, status);

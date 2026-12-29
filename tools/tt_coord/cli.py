@@ -13,6 +13,15 @@ from .importer import (
 )
 from .context_pack import DEFAULT_MAX_PACK_BYTES, build_context_pack, verify_context_pack
 from .eval_harness import VALID_LEVELS, compute_eval_metrics
+from .experiments import (
+    FORK_KINDS,
+    add_candidate,
+    approve_candidate,
+    compare_experiment,
+    create_experiment,
+    list_experiments,
+    record_candidate_result,
+)
 from .mailbox import (
     MESSAGE_KINDS,
     OBJECTION_DISPOSITIONS,
@@ -272,6 +281,31 @@ def parse_coord_args(argv):
     evl.add_argument('--label', default='snapshot')
     evl.add_argument('--no-save', action='store_true')
 
+    # P5 Fork / Experiment candidate isolation & approval gate
+    ex = actions.add_parser('experiment', allow_abbrev=False)
+    ex.add_argument('sub', choices=['create', 'add-candidate', 'record-result', 'compare', 'approve', 'list'])
+    ex.add_argument('--project', required=True)
+    ex.add_argument('--experiment-id', default=None)
+    ex.add_argument('--candidate-id', default=None)
+    ex.add_argument('--base-commit', default=None)
+    ex.add_argument('--budget-total', type=int, default=None)
+    ex.add_argument('--created-by', default='chief')
+    ex.add_argument('--fork-kind', choices=list(FORK_KINDS), default='reconstructed_fork')
+    ex.add_argument('--goal', default=None)
+    ex.add_argument('--hypothesis', default=None)
+    ex.add_argument('--role-model', default='builder')
+    ex.add_argument('--worktree-id', default=None)
+    ex.add_argument('--branch-ref', default=None)
+    ex.add_argument('--allocated-budget', type=int, default=None)
+    ex.add_argument('--status', default=None)
+    ex.add_argument('--measured-usage', type=int, default=0)
+    ex.add_argument('--artifact-ref', default=None)
+    ex.add_argument('--verification-ref', default=None)
+    ex.add_argument('--approval-ref', default=None)
+    ex.add_argument('--review-ref', default=None)
+    ex.add_argument('--integration-check-ref', default=None)
+    ex.add_argument('--metrics-json', default=None)
+
     return parser.parse_args(argv)
 
 
@@ -513,6 +547,48 @@ def run_coord_cli(argv):
             result = compute_eval_metrics(
                 home, args.project, level=args.level, label=args.label, save=not args.no_save
             )
+        elif args.action == 'experiment':
+            if args.sub == 'list':
+                result = list_experiments(home, args.project)
+            elif args.sub == 'compare':
+                if not args.experiment_id:
+                    raise ValueError('experiment compare requires --experiment-id')
+                result = compare_experiment(home, args.project, args.experiment_id)
+            elif args.sub == 'create':
+                if not args.base_commit or args.budget_total is None:
+                    raise ValueError('experiment create requires --base-commit and --budget-total')
+                result = create_experiment(
+                    home, args.project, base_commit=args.base_commit,
+                    budget_total=args.budget_total, created_by=args.created_by,
+                    goal_id=args.goal, fork_kind=args.fork_kind, experiment_id=args.experiment_id,
+                )
+            elif args.sub == 'add-candidate':
+                if not args.experiment_id or not args.hypothesis or not args.worktree_id or not args.branch_ref or args.allocated_budget is None:
+                    raise ValueError('experiment add-candidate requires --experiment-id, --hypothesis, --worktree-id, --branch-ref, --allocated-budget')
+                result = add_candidate(
+                    home, args.project, args.experiment_id,
+                    hypothesis=args.hypothesis, role_model=args.role_model,
+                    worktree_id=args.worktree_id, branch_ref=args.branch_ref,
+                    allocated_budget=args.allocated_budget, candidate_id=args.candidate_id,
+                )
+            elif args.sub == 'record-result':
+                if not args.experiment_id or not args.candidate_id or not args.status:
+                    raise ValueError('experiment record-result requires --experiment-id, --candidate-id, --status')
+                metrics_obj = json.loads(args.metrics_json) if args.metrics_json else None
+                result = record_candidate_result(
+                    home, args.project, args.experiment_id, args.candidate_id,
+                    status=args.status, measured_usage=args.measured_usage,
+                    artifact_ref=args.artifact_ref, verification_ref=args.verification_ref,
+                    metrics=metrics_obj,
+                )
+            else:
+                if not args.experiment_id or not args.candidate_id or not args.approval_ref or not args.review_ref or not args.integration_check_ref:
+                    raise ValueError('experiment approve requires --experiment-id, --candidate-id, --approval-ref, --review-ref, --integration-check-ref')
+                result = approve_candidate(
+                    home, args.project, args.experiment_id, args.candidate_id,
+                    approval_ref=args.approval_ref, review_ref=args.review_ref,
+                    integration_check_ref=args.integration_check_ref,
+                )
         else:
             result = events_query(home, args.project, after_seq=args.after_seq,
                                   task_id=args.task, goal_id=args.goal,
