@@ -1,10 +1,11 @@
-"""R5 (G5) Bounded Context Pack & LLM Wiki reference linkage.
+"""R5/P2 (G5) Bounded Paginated Context Pack, Content-Addressed Cache & LLM Wiki Linkage.
 
-Keeps the four memory layers distinct:
-  1. Host Session (raw traces / usage)
-  2. SQLite hot coordination state (tasks, objections, decision_refs, mailbox)
-  3. Bounded Context Pack (references authoritative state; never grants authority)
-  4. LLM Wiki (reviewed long-term knowledge; unapproved notes are never promoted)
+Guarantees (§5.2):
+  - Never silently drops blocking objections or approved decisions behind a fixed LIMIT 10.
+  - Reports exact `total`, `returned`, `has_more`, `next_cursor`, `blocking_count`,
+    `omitted_categories`, and `budget_insufficient_for_required`.
+  - Content-addressed cache invalidates immediately on any DB/Wiki mutation (never TTL-only).
+  - Keeps `serialized_bytes` strictly distinct from verified host `tokens`.
 """
 import json
 import os
@@ -24,6 +25,7 @@ from .store import (
 )
 
 DEFAULT_MAX_PACK_BYTES = 16 * 1024
+DEFAULT_SECTION_LIMIT = 10
 
 
 def _verify_wiki_ref(ref_path):
@@ -49,12 +51,27 @@ def _verify_wiki_ref(ref_path):
     )
 
 
+def _section_page(total, items, offset, limit):
+    returned = len(items)
+    has_more = (offset + returned) < total
+    return dict(
+        total=total,
+        returned=returned,
+        offset=offset,
+        limit=limit,
+        has_more=has_more,
+        next_cursor=(offset + returned) if has_more else None,
+    )
+
+
 def _compute_pack_body(c, pid, *, task_id=None, goal_id=None, scope_ref=None,
-                       recipient=None, wiki_refs=(), max_bytes=DEFAULT_MAX_PACK_BYTES):
+                       recipient=None, wiki_refs=(), max_bytes=DEFAULT_MAX_PACK_BYTES,
+                       section_limit=DEFAULT_SECTION_LIMIT, offset=0, allow_degraded_budget=False):
     require(c.execute('SELECT 1 FROM projects WHERE project_id=?', (pid,)).fetchone() is not None,
             'unknown project_id')
+    lim = max(1, min(100, int(section_limit)))
+    off = max(0, int(offset))
 
-    # Source health flags (never hide degraded state!)
     degraded_sources = [
         dict(r) for r in c.execute(
             "SELECT source_id, source_name, status, conflict_flag, error_count "
@@ -63,7 +80,6 @@ def _compute_pack_body(c, pid, *, task_id=None, goal_id=None, scope_ref=None,
         ).fetchall()
     ]
 
-    # Active/target coord task (R3 opt-in) and projections (R2.1)
     coord_task = None
     if task_id:
         row = c.execute(
@@ -83,48 +99,72 @@ def _compute_pack_body(c, pid, *, task_id=None, goal_id=None, scope_ref=None,
                 'depends_on': json.loads(row['depends_on_json']),
             }
 
-    # Latest APPROVED decision_refs (by scope_ref if provided)
+    # Paginated APPROVED decisions (never silently drop total!)
     if scope_ref:
+        dec_total = c.execute(
+            "SELECT COUNT(*) FROM decision_refs "
+            "WHERE project_id=? AND status='APPROVED' AND (scope_ref=? OR scope_level='project')",
+            (pid, str(scope_ref)),
+        ).fetchone()[0]
         dec_rows = c.execute(
             "SELECT decision_id, scope_level, scope_ref, revision, status, approval_ref, "
             "supersedes, content_sha256, authority_path FROM decision_refs "
             "WHERE project_id=? AND status='APPROVED' AND (scope_ref=? OR scope_level='project') "
-            "ORDER BY revision DESC LIMIT 10",
-            (pid, str(scope_ref)),
+            "ORDER BY revision DESC, decision_id LIMIT ? OFFSET ?",
+            (pid, str(scope_ref), lim, off),
         ).fetchall()
     else:
+        dec_total = c.execute(
+            "SELECT COUNT(*) FROM decision_refs WHERE project_id=? AND status='APPROVED'", (pid,)
+        ).fetchone()[0]
         dec_rows = c.execute(
             "SELECT decision_id, scope_level, scope_ref, revision, status, approval_ref, "
             "supersedes, content_sha256, authority_path FROM decision_refs "
-            "WHERE project_id=? AND status='APPROVED' ORDER BY revision DESC LIMIT 10",
-            (pid,),
+            "WHERE project_id=? AND status='APPROVED' ORDER BY revision DESC, decision_id LIMIT ? OFFSET ?",
+            (pid, lim, off),
         ).fetchall()
     decisions = [dict(r) for r in dec_rows]
 
-    # Open/Deferred material & blocking objections (NEVER drop these during compaction!)
+    # Paginated OPEN/DEFERRED objections + exact blocking_count (NEVER hides blocking count!)
+    obj_total = c.execute(
+        "SELECT COUNT(*) FROM objections WHERE project_id=? AND status IN ('OPEN', 'ACKNOWLEDGED', 'DEFERRED')",
+        (pid,),
+    ).fetchone()[0]
+    blocking_count = c.execute(
+        "SELECT COUNT(*) FROM objections WHERE project_id=? AND status IN ('OPEN', 'ACKNOWLEDGED', 'DEFERRED') "
+        "AND severity IN ('BLOCKING', 'MATERIAL')",
+        (pid,),
+    ).fetchone()[0]
     obj_rows = c.execute(
         "SELECT objection_id, severity, status, claim, review_id, raised_by_role "
         "FROM objections WHERE project_id=? AND status IN ('OPEN', 'ACKNOWLEDGED', 'DEFERRED') "
-        "ORDER BY CASE severity WHEN 'BLOCKING' THEN 0 WHEN 'MATERIAL' THEN 1 ELSE 2 END, created_at DESC LIMIT 10",
-        (pid,),
+        "ORDER BY CASE severity WHEN 'BLOCKING' THEN 0 WHEN 'MATERIAL' THEN 1 ELSE 2 END, created_at DESC, objection_id "
+        "LIMIT ? OFFSET ?",
+        (pid, lim, off),
     ).fetchall()
     open_objections = [dict(r) for r in obj_rows]
 
-    # Unread critical Mailbox summaries (bounded)
+    # Paginated unread critical mailbox messages
+    msg_total = 0
     unread_critical = []
     if recipient:
         rcpt = stable_id(recipient, 'recipient')
+        msg_total = c.execute(
+            "SELECT COUNT(*) FROM mailbox_recipients r JOIN mailbox_messages m ON m.message_id = r.message_id "
+            "WHERE r.project_id=? AND r.recipient_instance=? AND r.delivery_status='PENDING' "
+            "AND m.kind IN ('DECISION_UPDATE', 'HUMAN_CORRECTION', 'OBJECTION', 'ESCALATION')",
+            (pid, rcpt),
+        ).fetchone()[0]
         m_rows = c.execute(
             "SELECT m.message_id, m.kind, m.subject, m.ref_decision_id, m.authority_origin, m.created_at "
             "FROM mailbox_recipients r JOIN mailbox_messages m ON m.message_id = r.message_id "
             "WHERE r.project_id=? AND r.recipient_instance=? AND r.delivery_status='PENDING' "
             "AND m.kind IN ('DECISION_UPDATE', 'HUMAN_CORRECTION', 'OBJECTION', 'ESCALATION') "
-            "ORDER BY m.seq DESC LIMIT 10",
-            (pid, rcpt),
+            "ORDER BY m.seq DESC LIMIT ? OFFSET ?",
+            (pid, rcpt, lim, off),
         ).fetchall()
         unread_critical = [dict(r) for r in m_rows]
 
-    # Verified v2 build receipt refs for target task
     build_refs = []
     if task_id:
         b_rows = c.execute(
@@ -137,6 +177,13 @@ def _compute_pack_body(c, pid, *, task_id=None, goal_id=None, scope_ref=None,
 
     verified_wiki = [_verify_wiki_ref(w) for w in wiki_refs]
 
+    pagination = {
+        'approved_decisions': _section_page(dec_total, decisions, off, lim),
+        'open_objections': _section_page(obj_total, open_objections, off, lim),
+        'unread_critical_messages': _section_page(msg_total, unread_critical, off, lim),
+    }
+    omitted_categories = [k for k, meta in pagination.items() if meta['has_more']]
+
     pack = {
         'schema_version': SCHEMA_VERSION,
         'project_id': pid,
@@ -147,6 +194,10 @@ def _compute_pack_body(c, pid, *, task_id=None, goal_id=None, scope_ref=None,
         'source_health': 'DEGRADED' if degraded_sources else 'OK',
         'degraded_sources': degraded_sources,
         'coord_task': coord_task,
+        'blocking_count': blocking_count,
+        'omitted_categories': omitted_categories,
+        'pagination': pagination,
+        'budget_insufficient_for_required': False,
         'approved_decisions': decisions,
         'open_objections': open_objections,
         'unread_critical_messages': unread_critical,
@@ -155,17 +206,47 @@ def _compute_pack_body(c, pid, *, task_id=None, goal_id=None, scope_ref=None,
     }
     encoded = json.dumps(pack, ensure_ascii=False, sort_keys=True)
     byte_size = len(encoded.encode('utf-8'))
-    require(byte_size <= int(max_bytes), f'context pack exceeds max_bytes ({byte_size} > {max_bytes})')
+
+    if byte_size > int(max_bytes):
+        if not allow_degraded_budget:
+            raise ValueError(
+                f'BUDGET_INSUFFICIENT_FOR_REQUIRED: context pack ({byte_size}B > {max_bytes}B); '
+                f'blocking_count={blocking_count}, decisions_total={dec_total}; paginate with smaller --limit/--offset'
+            )
+        # Degraded read-only summary: NEVER drops blocking_count or pagination totals, marks budget insufficient!
+        slim = {
+            'schema_version': SCHEMA_VERSION,
+            'project_id': pid,
+            'goal_id': pack['goal_id'],
+            'task_id': task_id,
+            'scope_ref': scope_ref,
+            'authority': 'context_snapshot_only',
+            'source_health': pack['source_health'],
+            'coord_task': coord_task,
+            'blocking_count': blocking_count,
+            'budget_insufficient_for_required': True,
+            'omitted_categories': sorted(set(omitted_categories + ['approved_decisions', 'open_objections', 'unread_critical_messages', 'wiki_refs'])),
+            'pagination': pagination,
+            'approved_decisions': [],
+            'open_objections': [],
+            'unread_critical_messages': [],
+            'build_receipts': [],
+            'wiki_refs': [],
+        }
+        encoded = json.dumps(slim, ensure_ascii=False, sort_keys=True)
+        byte_size = len(encoded.encode('utf-8'))
+        pack = slim
+
     return pack, encoded, sha256_bytes(encoded.encode('utf-8')), byte_size
 
 
 def build_context_pack(home, project_id, *, task_id=None, goal_id=None, scope_ref=None,
-                       recipient=None, wiki_refs=(), max_bytes=DEFAULT_MAX_PACK_BYTES):
+                       recipient=None, wiki_refs=(), max_bytes=DEFAULT_MAX_PACK_BYTES,
+                       section_limit=DEFAULT_SECTION_LIMIT, offset=0, allow_degraded_budget=False):
     pid = stable_id(project_id, 'project_id')
     tid = stable_id(task_id, 'task_id') if task_id else None
     gid = stable_id(goal_id, 'goal_id') if goal_id else None
     now = utc_now()
-    pack_id = f'ctx-{uuid.uuid4().hex[:12]}'
 
     con = connect(home, readonly=False)
     try:
@@ -174,17 +255,42 @@ def build_context_pack(home, project_id, *, task_id=None, goal_id=None, scope_re
             pack, encoded, csha, bsize = _compute_pack_body(
                 c, pid, task_id=tid, goal_id=gid, scope_ref=scope_ref,
                 recipient=recipient, wiki_refs=wiki_refs, max_bytes=max_bytes,
+                section_limit=section_limit, offset=offset,
+                allow_degraded_budget=allow_degraded_budget,
             )
+            # Content-addressed cache hit check (invalidated automatically when content_sha256 changes!).
+            cached = c.execute(
+                'SELECT pack_id, byte_size, created_at FROM context_packs '
+                'WHERE project_id=? AND content_sha256=? ORDER BY created_at DESC LIMIT 1',
+                (pid, csha),
+            ).fetchone()
+            if cached is not None:
+                return dict(
+                    status='BUDGET_INSUFFICIENT' if pack['budget_insufficient_for_required'] else 'BUILT',
+                    cache_hit=True,
+                    pack_id=cached['pack_id'],
+                    content_sha256=csha,
+                    byte_size=cached['byte_size'],
+                    serialized_bytes=cached['byte_size'],
+                    tokens='NOT_AVAILABLE',
+                    pack=pack,
+                    schema_version=SCHEMA_VERSION,
+                )
+
+            pack_id = f'ctx-{uuid.uuid4().hex[:12]}'
             c.execute(
                 'INSERT INTO context_packs(pack_id, project_id, goal_id, task_id, scope_ref, '
                 'content_sha256, pack_json, byte_size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 (pack_id, pid, pack['goal_id'], tid, scope_ref, csha, encoded, bsize, now),
             )
             return dict(
-                status='BUILT',
+                status='BUDGET_INSUFFICIENT' if pack['budget_insufficient_for_required'] else 'BUILT',
+                cache_hit=False,
                 pack_id=pack_id,
                 content_sha256=csha,
                 byte_size=bsize,
+                serialized_bytes=bsize,
+                tokens='NOT_AVAILABLE',
                 pack=pack,
                 schema_version=SCHEMA_VERSION,
             )
@@ -206,6 +312,7 @@ def verify_context_pack(home, project_id, pack_id, *, recipient=None):
         require(row is not None, f'unknown context pack: {pkid}')
         saved = json.loads(row['pack_json'])
         wiki_paths = [w['path'] for w in saved.get('wiki_refs') or []]
+        pg = saved.get('pagination', {}).get('open_objections', {})
         live, _, live_sha, _ = _compute_pack_body(
             con, pid,
             task_id=saved.get('task_id'),
@@ -213,11 +320,14 @@ def verify_context_pack(home, project_id, pack_id, *, recipient=None):
             scope_ref=saved.get('scope_ref'),
             recipient=recipient,
             wiki_refs=wiki_paths,
+            section_limit=pg.get('limit', DEFAULT_SECTION_LIMIT),
+            offset=pg.get('offset', 0),
         )
         drifted = live_sha != row['content_sha256']
         drift_reasons = []
         if drifted:
-            for k in ('coord_task', 'approved_decisions', 'open_objections', 'unread_critical_messages', 'build_receipts', 'wiki_refs', 'source_health'):
+            for k in ('coord_task', 'approved_decisions', 'open_objections', 'unread_critical_messages',
+                      'build_receipts', 'wiki_refs', 'source_health', 'blocking_count', 'pagination'):
                 if saved.get(k) != live.get(k):
                     drift_reasons.append(k)
         return dict(

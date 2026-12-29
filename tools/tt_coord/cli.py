@@ -257,6 +257,9 @@ def parse_coord_args(argv):
     cp.add_argument('--recipient', default=None)
     cp.add_argument('--wiki-ref', action='append', default=[])
     cp.add_argument('--max-bytes', type=int, default=DEFAULT_MAX_PACK_BYTES)
+    cp.add_argument('--limit', type=int, default=10)
+    cp.add_argument('--offset', type=int, default=0)
+    cp.add_argument('--allow-degraded-budget', action='store_true', default=False)
 
     # R6 (G6) deterministic evaluation metrics (honest NOT_AVAILABLE when live data missing)
     evl = actions.add_parser('eval', allow_abbrev=False)
@@ -489,6 +492,8 @@ def run_coord_cli(argv):
                     home, args.project,
                     task_id=args.task, goal_id=args.goal, scope_ref=args.scope_ref,
                     recipient=args.recipient, wiki_refs=args.wiki_ref, max_bytes=args.max_bytes,
+                    section_limit=args.limit, offset=args.offset,
+                    allow_degraded_budget=args.allow_degraded_budget,
                 )
             else:
                 if not args.pack_id:
