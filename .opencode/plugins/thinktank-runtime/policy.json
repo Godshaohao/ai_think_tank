@@ -99,6 +99,28 @@
     "review_after": 2,
     "stop_after": 3
   },
+  "code_mode": {
+    "mode": "readonly",
+    "max_script_bytes": 16384,
+    "max_nested_calls": 16,
+    "max_concurrency": 4,
+    "timeout_ms": 15000,
+    "require_verified_nested_hooks": true,
+    "readonly_allowed_tools": [
+      "read",
+      "grep",
+      "glob",
+      "coord_inbox",
+      "coord_decisions",
+      "coord_objection_list",
+      "coord_task_list",
+      "coord_task_show",
+      "coord_events_query",
+      "coord_review_list",
+      "coord_dag_status",
+      "coord_context_pack"
+    ]
+  },
   "model_profiles": {
     "default": {
       "execution_mode": "native",

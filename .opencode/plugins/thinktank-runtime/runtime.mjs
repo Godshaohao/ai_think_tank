@@ -9,6 +9,7 @@ import {ledger,TaskGuardStateError} from './task-guard.mjs';
 import {appendRuntimeEvent,dispatchLedger} from './dispatch.mjs';
 import {createRecoveryExecutor} from './recovery-executor.mjs';
 import {createCoordClient} from './coord-client.mjs';
+import {assessCodeModeCall,normalizeCodeModePolicy} from './code-mode.mjs';
 import {loadAdapterConfig,setupTransportAdapter} from './transport/adapter.mjs';
 import {isWasmLoaded,getActiveWasmHandles} from './transport/codecs/dsml-transcoder.mjs';
 const base=JSON.parse(readFileSync(new URL('./policy.json',import.meta.url),'utf8'));
@@ -124,6 +125,8 @@ export async function setupRuntime(ctx,{
  coordHome=process.env.TT_COORD_HOME??null,
  coordProject=process.env.TT_COORD_PROJECT??null,
  coordClient=null,
+ codeMode=process.env.THINKTANK_CODE_MODE??null,
+ codeModeNestedHooksVerified=false,
 }={}){
  const isProxyActive=Boolean(proxyActive);
  const transportCfg=loadAdapterConfig(transportEnv,{
@@ -160,6 +163,7 @@ export async function setupRuntime(ctx,{
  if(!Number.isSafeInteger(quota)||quota<0)throw Error('invalid evidence quota');
  for(const [t,lim] of Object.entries(config.output??{})){if(!Number.isSafeInteger(lim)||lim<128)throw Error('invalid output limit '+t);}
  const gp=generationPolicy(config.generation),cp=contextPolicy(config.context),rp=normalizeRetryPolicy(config.retry);
+ const cmPolicy=normalizeCodeModePolicy(config.code_mode??{},codeMode);
  const mp=normalizeModelProfiles(config.model_profiles);
  const gpCache=new Map();
  const getGpForProfile=(key,prof)=>{
@@ -272,6 +276,13 @@ export async function setupRuntime(ctx,{
 
  try{
  await hook(ctx.tool,'execute.before',e=>{
+  const cmVerdict=assessCodeModeCall(e,cmPolicy,{nestedHooksVerified:Boolean(codeModeNestedHooksVerified)});
+  if(cmVerdict){
+   emit({kind:'code_mode_guard',session:e.sessionID??null,tool:e.tool,...cmVerdict});
+   if(!cmVerdict.allowed&&mode==='enforce'){
+    throw Error(`ThinkTank ${cmVerdict.code} ${JSON.stringify(cmVerdict)}: ${cmVerdict.reason}`);
+   }
+  }
   if(targetsProtectedState(e.tool,e.input,workspaceRoot,dir)){
    const detail={code:'PROTECTED_STATE_WRITE',tool:e.tool,session:e.sessionID??null};
    emit({kind:'task_guard_protection',...detail});
