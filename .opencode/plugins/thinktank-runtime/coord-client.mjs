@@ -74,7 +74,7 @@ export function createCoordClient({
       return res;
     },
 
-    queryContextPack({taskId = null, goalId = null, scopeRef = null, recipient = null, limit = 10, offset = 0, allowDegradedBudget = true} = {}) {
+    queryContextPack({taskId = null, goalId = null, scopeRef = null, recipient = null, limit = 10, offset = 0, allowDegradedBudget = true, persist = false} = {}) {
       if (!enabled) return {status: 'DISABLED'};
       const args = ['context-pack', 'build', '--project', projectId, '--limit', String(limit), '--offset', String(offset)];
       if (taskId) args.push('--task', String(taskId));
@@ -82,6 +82,7 @@ export function createCoordClient({
       if (scopeRef) args.push('--scope-ref', String(scopeRef));
       if (recipient) args.push('--recipient', String(recipient));
       if (allowDegradedBudget) args.push('--allow-degraded-budget');
+      if (!persist) args.push('--no-persist');
       return invoke(args, {mutate: false});
     },
 

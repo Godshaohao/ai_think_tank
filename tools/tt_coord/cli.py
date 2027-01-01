@@ -41,6 +41,12 @@ from .mailbox import (
 )
 from .mcp_server import serve_stdio
 from .migrate import migrate_v1_to_v2
+from .recovery import (
+    approve_recovery_request,
+    create_recovery_request,
+    list_recovery_requests,
+    reject_recovery_request,
+)
 from .review_scheduler import (
     TRIGGER_TYPES,
     dispatch_review_via_bridge,
@@ -294,6 +300,24 @@ def parse_coord_args(argv):
     cp.add_argument('--limit', type=int, default=10)
     cp.add_argument('--offset', type=int, default=0)
     cp.add_argument('--allow-degraded-budget', action='store_true', default=False)
+    cp.add_argument('--no-persist', dest='persist', action='store_false', default=True)
+
+    # E2 durable manual/auto recovery requests
+    rc = actions.add_parser('recovery', allow_abbrev=False)
+    rc.add_argument('sub', choices=['create', 'approve', 'reject', 'list'])
+    rc.add_argument('--project', required=True)
+    rc.add_argument('--recovery-id', default=None)
+    rc.add_argument('--session', default=None)
+    rc.add_argument('--task', default=None)
+    rc.add_argument('--goal', default=None)
+    rc.add_argument('--failure-category', default='PROVIDER_TRANSPORT_ERROR')
+    rc.add_argument('--mode', choices=['off', 'observe', 'manual', 'auto'], default='manual')
+    rc.add_argument('--approval-ref', default=None)
+    rc.add_argument('--approver', default=None)
+    rc.add_argument('--new-session', default=None)
+    rc.add_argument('--reason', default='')
+    rc.add_argument('--status', default=None)
+    rc.add_argument('--limit', type=int, default=20)
 
     # R6 (G6) deterministic evaluation metrics (honest NOT_AVAILABLE when live data missing)
     evl = actions.add_parser('eval', allow_abbrev=False)
@@ -632,11 +656,37 @@ def run_coord_cli(argv):
                     recipient=args.recipient, wiki_refs=args.wiki_ref, max_bytes=args.max_bytes,
                     section_limit=args.limit, offset=args.offset,
                     allow_degraded_budget=args.allow_degraded_budget,
+                    persist=args.persist,
                 )
             else:
                 if not args.pack_id:
                     raise ValueError('context-pack verify requires --pack-id')
                 result = verify_context_pack(home, args.project, args.pack_id, recipient=args.recipient)
+        elif args.action == 'recovery':
+            if args.sub == 'list':
+                result = list_recovery_requests(home, args.project, status=args.status, limit=args.limit)
+            elif args.sub == 'create':
+                if not args.session:
+                    raise ValueError('recovery create requires --session')
+                result = create_recovery_request(
+                    home, args.project, session_id=args.session,
+                    failure_category=args.failure_category, recovery_mode=args.mode,
+                    goal_id=args.goal, task_id=args.task, recovery_id=args.recovery_id,
+                )
+            elif args.sub == 'approve':
+                if not args.recovery_id or not args.approval_ref or not args.approver:
+                    raise ValueError('recovery approve requires --recovery-id, --approval-ref, --approver')
+                result = approve_recovery_request(
+                    home, args.project, args.recovery_id,
+                    approval_ref=args.approval_ref, approver=args.approver,
+                    new_session_id=args.new_session,
+                )
+            else:
+                if not args.recovery_id or not args.approver or not args.reason:
+                    raise ValueError('recovery reject requires --recovery-id, --approver, --reason')
+                result = reject_recovery_request(
+                    home, args.project, args.recovery_id, approver=args.approver, reason=args.reason,
+                )
         elif args.action == 'eval':
             result = compute_eval_metrics(
                 home, args.project, level=args.level, label=args.label, save=not args.no_save

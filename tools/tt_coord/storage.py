@@ -174,55 +174,130 @@ def rotate_and_archive_segment(home, project_id, source_id, archive_root, *, app
     os.umask(0o077)
     private(ar_root)
     proj_ar.mkdir(mode=0o700, parents=True, exist_ok=True)
-    sealed_path = src_path.with_name(f'{src_path.name}.{seg_id}.sealed')
-    os.rename(src_path, sealed_path)
-    # Create fresh active file so concurrent/future appends start on a new inode cleanly (detected as rotation).
-    fd = os.open(str(src_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    os.close(fd)
 
-    orig_bytes = sealed_path.read_bytes()
-    orig_sha = sha256_bytes(orig_bytes)
+    # Acquire exclusive non-blocking rotation lock so concurrent rotators never collide (E3).
+    import fcntl
+    import hashlib
+    lock_path = src_path.with_name(f'{src_path.name}.rotate.lock')
+    lock_fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError('ROTATION_LOCK_BUSY: another rotator holds the segment lock') from exc
 
-    tmp_gz = proj_ar / f'.{sid}-{seg_id}.jsonl.gz.tmp'
-    with gzip.open(tmp_gz, 'wb', compresslevel=6) as gz:
-        gz.write(orig_bytes)
-    os.chmod(tmp_gz, 0o600)
+        # Re-stat under lock to ensure inode/size still valid before atomic rename.
+        st_locked = os.lstat(src_path)
+        require(st_locked.st_ino == st.st_ino, 'ROTATION_INODE_CHANGED: source rotated concurrently')
+        require(st_locked.st_size >= cur['byte_offset'], 'ROTATION_TRUNCATED: file shrank below cursor offset')
 
-    # Verify decompressed SHA-256 matches original byte-for-byte BEFORE promoting/reclaiming!
-    with gzip.open(tmp_gz, 'rb') as gz:
-        decomp = gz.read()
-    require(sha256_bytes(decomp) == orig_sha, 'ARCHIVE_VERIFY_FAILED: decompressed SHA-256 mismatch')
+        sealed_path = src_path.with_name(f'{src_path.name}.{seg_id}.sealed')
+        os.rename(src_path, sealed_path)
+        # Immediately create fresh active file so concurrent/future appends land on a new inode cleanly.
+        fd_new = os.open(str(src_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd_new)
 
-    ar_sha = sha256_bytes(tmp_gz.read_bytes())
-    os.replace(tmp_gz, gz_target)
-    manifest = dict(
-        schema_version=1,
-        project_id=pid,
-        worktree_id=src['worktree_id'],
-        host_instance_id=src['host_instance_id'],
-        source_id=sid,
-        generation=cur['generation'],
-        segment_id=seg_id,
-        original_bytes=len(orig_bytes),
-        archive_bytes=gz_target.stat().st_size,
-        original_sha256=orig_sha,
-        archive_sha256=ar_sha,
-        archive_file=gz_target.name,
-        closed_at=utc_now(),
-        imports_confirmed=True,
-        confirmed_offset=cur['byte_offset'],
-    )
-    mf_target.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-    os.chmod(mf_target, 0o600)
-    sealed_path.unlink()
+        # Post-seal check (E3): if a writer appended bytes between cursor read and rename, NEVER lose them!
+        sealed_size = os.lstat(sealed_path).st_size
+        trailing_captured = 0
+        if sealed_size > cur['byte_offset']:
+            # Verify trailing bytes end with clean newline; otherwise keep sealed file intact for recovery!
+            with sealed_path.open('rb') as sf:
+                sf.seek(cur['byte_offset'])
+                tail = sf.read()
+            if not tail.endswith(b'\n'):
+                raise ValueError(
+                    f'PARTIAL_CONCURRENT_TAIL: {len(tail)} unterminated bytes appended before seal; '
+                    f'keeping sealed file intact at {sealed_path}'
+                )
+            # Import trailing lines via the standard importer against the sealed file (or append to active + re-import)
+            # Cleanest zero-loss approach: import trailing JSONL lines directly into event_projection with same source_id!
+            from .importer import import_events_jsonl
+            # Re-point importer cleanly by checking valid JSON lines first; if any bad JSON, abort and preserve sealed_path!
+            for raw_ln in tail.splitlines():
+                if raw_ln.strip():
+                    json.loads(raw_ln.decode('utf-8'))
+            # Append trailing clean lines onto the fresh active file so standard importer ingests them on next import!
+            with src_path.open('ab') as af:
+                af.write(tail)
+                af.flush()
+                os.fsync(af.fileno())
+            # Truncate sealed file back to the exact confirmed_offset so sealed archive contains ONLY already-imported bytes!
+            with sealed_path.open('r+b') as sf:
+                sf.truncate(cur['byte_offset'])
+                sf.flush()
+                os.fsync(sf.fileno())
+            trailing_captured = len(tail)
 
-    return dict(
-        status='ARCHIVED',
-        applied=True,
-        archive_path=str(gz_target),
-        manifest_path=str(mf_target),
-        manifest=manifest,
-    )
+        # Streaming SHA-256 + streaming gzip compression (zero whole-file RAM load, E3!).
+        orig_hasher = hashlib.sha256()
+        orig_len = 0
+        tmp_gz = proj_ar / f'.{sid}-{seg_id}.jsonl.gz.tmp'
+        with sealed_path.open('rb') as src_f, gzip.open(tmp_gz, 'wb', compresslevel=6) as gz:
+            while True:
+                chunk = src_f.read(65536)
+                if not chunk:
+                    break
+                orig_hasher.update(chunk)
+                orig_len += len(chunk)
+                gz.write(chunk)
+        os.chmod(tmp_gz, 0o600)
+        orig_sha = orig_hasher.hexdigest()
+
+        # Streaming decompression SHA-256 verification BEFORE promoting/deleting sealed file!
+        dec_hasher = hashlib.sha256()
+        with gzip.open(tmp_gz, 'rb') as gz:
+            while True:
+                chunk = gz.read(65536)
+                if not chunk:
+                    break
+                dec_hasher.update(chunk)
+        require(dec_hasher.hexdigest() == orig_sha, 'ARCHIVE_VERIFY_FAILED: decompressed SHA-256 mismatch')
+
+        ar_hasher = hashlib.sha256()
+        with tmp_gz.open('rb') as gzf:
+            while True:
+                chunk = gzf.read(65536)
+                if not chunk:
+                    break
+                ar_hasher.update(chunk)
+        ar_sha = ar_hasher.hexdigest()
+        os.replace(tmp_gz, gz_target)
+        manifest = dict(
+            schema_version=2,
+            project_id=pid,
+            worktree_id=src['worktree_id'],
+            host_instance_id=src['host_instance_id'],
+            source_id=sid,
+            generation=cur['generation'],
+            segment_id=seg_id,
+            original_bytes=orig_len,
+            archive_bytes=gz_target.stat().st_size,
+            original_sha256=orig_sha,
+            archive_sha256=ar_sha,
+            archive_file=gz_target.name,
+            closed_at=utc_now(),
+            imports_confirmed=True,
+            confirmed_offset=cur['byte_offset'],
+            trailing_bytes_preserved_to_active=trailing_captured,
+        )
+        mf_target.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        os.chmod(mf_target, 0o600)
+        sealed_path.unlink()
+
+        return dict(
+            status='ARCHIVED',
+            applied=True,
+            archive_path=str(gz_target),
+            manifest_path=str(mf_target),
+            trailing_bytes_preserved=trailing_captured,
+            manifest=manifest,
+        )
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
 
 
 def backup_coord_db(home, backup_root, *, apply=False):

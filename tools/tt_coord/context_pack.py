@@ -99,48 +99,73 @@ def _compute_pack_body(c, pid, *, task_id=None, goal_id=None, scope_ref=None,
                 'depends_on': json.loads(row['depends_on_json']),
             }
 
-    # Paginated APPROVED decisions (never silently drop total!)
-    if scope_ref:
+    # Paginated VERIFIED_HUMAN APPROVED decisions with actual decision summary & scope precedence (E1).
+    # Quarantined/unverified legacy rows are counted separately and NEVER injected as trusted decisions!
+    quarantined_decisions = c.execute(
+        "SELECT COUNT(*) FROM decision_refs WHERE project_id=? AND status='APPROVED' "
+        "AND trust_status!='VERIFIED_HUMAN'",
+        (pid,),
+    ).fetchone()[0]
+    eff_goal = goal_id or (coord_task['goal_id'] if coord_task else None)
+    eff_scope = scope_ref or eff_goal
+    if eff_scope:
         dec_total = c.execute(
             "SELECT COUNT(*) FROM decision_refs "
-            "WHERE project_id=? AND status='APPROVED' AND (scope_ref=? OR scope_level='project')",
-            (pid, str(scope_ref)),
+            "WHERE project_id=? AND status='APPROVED' AND trust_status='VERIFIED_HUMAN' "
+            "AND (scope_ref=? OR scope_level='project' OR (? IS NOT NULL AND scope_ref=?))",
+            (pid, str(eff_scope), eff_goal, eff_goal),
         ).fetchone()[0]
         dec_rows = c.execute(
-            "SELECT decision_id, scope_level, scope_ref, revision, status, approval_ref, "
-            "supersedes, content_sha256, authority_path FROM decision_refs "
-            "WHERE project_id=? AND status='APPROVED' AND (scope_ref=? OR scope_level='project') "
-            "ORDER BY revision DESC, decision_id LIMIT ? OFFSET ?",
-            (pid, str(scope_ref), lim, off),
+            "SELECT decision_id, scope_level, scope_ref, revision, status, trust_status, approval_ref, "
+            "approver, principal, decision_summary, evidence_refs_json, supersedes, content_sha256, authority_path "
+            "FROM decision_refs "
+            "WHERE project_id=? AND status='APPROVED' AND trust_status='VERIFIED_HUMAN' "
+            "AND (scope_ref=? OR scope_level='project' OR (? IS NOT NULL AND scope_ref=?)) "
+            "ORDER BY CASE scope_level WHEN 'task' THEN 0 WHEN 'goal' THEN 1 ELSE 2 END, revision DESC, decision_id "
+            "LIMIT ? OFFSET ?",
+            (pid, str(eff_scope), eff_goal, eff_goal, lim, off),
         ).fetchall()
     else:
         dec_total = c.execute(
-            "SELECT COUNT(*) FROM decision_refs WHERE project_id=? AND status='APPROVED'", (pid,)
+            "SELECT COUNT(*) FROM decision_refs WHERE project_id=? AND status='APPROVED' AND trust_status='VERIFIED_HUMAN'",
+            (pid,),
         ).fetchone()[0]
         dec_rows = c.execute(
-            "SELECT decision_id, scope_level, scope_ref, revision, status, approval_ref, "
-            "supersedes, content_sha256, authority_path FROM decision_refs "
-            "WHERE project_id=? AND status='APPROVED' ORDER BY revision DESC, decision_id LIMIT ? OFFSET ?",
+            "SELECT decision_id, scope_level, scope_ref, revision, status, trust_status, approval_ref, "
+            "approver, principal, decision_summary, evidence_refs_json, supersedes, content_sha256, authority_path "
+            "FROM decision_refs WHERE project_id=? AND status='APPROVED' AND trust_status='VERIFIED_HUMAN' "
+            "ORDER BY CASE scope_level WHEN 'task' THEN 0 WHEN 'goal' THEN 1 ELSE 2 END, revision DESC, decision_id "
+            "LIMIT ? OFFSET ?",
             (pid, lim, off),
         ).fetchall()
-    decisions = [dict(r) for r in dec_rows]
+    decisions = []
+    for r in dec_rows:
+        d = dict(r)
+        d['evidence_refs'] = json.loads(d.pop('evidence_refs_json') or '[]')
+        decisions.append(d)
 
-    # Paginated OPEN/DEFERRED objections + exact blocking_count (NEVER hides blocking count!)
-    obj_total = c.execute(
-        "SELECT COUNT(*) FROM objections WHERE project_id=? AND status IN ('OPEN', 'ACKNOWLEDGED', 'DEFERRED')",
-        (pid,),
-    ).fetchone()[0]
+    # Paginated OPEN/DEFERRED objections + exact blocking_count (scoped to current goal when goal_id is set so
+    # another Goal's objections don't falsely block this Goal's context pack, E1!).
+    if eff_goal:
+        obj_where = (
+            "project_id=? AND status IN ('OPEN', 'ACKNOWLEDGED', 'DEFERRED') "
+            "AND (impact_refs_json LIKE ? OR impact_refs_json='[]' OR impact_refs_json NOT LIKE '%goal:%')"
+        )
+        obj_params = (pid, f'%goal:{eff_goal}%')
+    else:
+        obj_where = "project_id=? AND status IN ('OPEN', 'ACKNOWLEDGED', 'DEFERRED')"
+        obj_params = (pid,)
+    obj_total = c.execute(f'SELECT COUNT(*) FROM objections WHERE {obj_where}', obj_params).fetchone()[0]
     blocking_count = c.execute(
-        "SELECT COUNT(*) FROM objections WHERE project_id=? AND status IN ('OPEN', 'ACKNOWLEDGED', 'DEFERRED') "
-        "AND severity IN ('BLOCKING', 'MATERIAL')",
-        (pid,),
+        f"SELECT COUNT(*) FROM objections WHERE {obj_where} AND severity IN ('BLOCKING', 'MATERIAL')",
+        obj_params,
     ).fetchone()[0]
     obj_rows = c.execute(
-        "SELECT objection_id, severity, status, claim, review_id, raised_by_role "
-        "FROM objections WHERE project_id=? AND status IN ('OPEN', 'ACKNOWLEDGED', 'DEFERRED') "
+        f"SELECT objection_id, severity, status, claim, review_id, raised_by_role "
+        f"FROM objections WHERE {obj_where} "
         "ORDER BY CASE severity WHEN 'BLOCKING' THEN 0 WHEN 'MATERIAL' THEN 1 ELSE 2 END, created_at DESC, objection_id "
         "LIMIT ? OFFSET ?",
-        (pid, lim, off),
+        (*obj_params, lim, off),
     ).fetchall()
     open_objections = [dict(r) for r in obj_rows]
 
@@ -195,6 +220,7 @@ def _compute_pack_body(c, pid, *, task_id=None, goal_id=None, scope_ref=None,
         'degraded_sources': degraded_sources,
         'coord_task': coord_task,
         'blocking_count': blocking_count,
+        'quarantined_decisions_count': quarantined_decisions,
         'omitted_categories': omitted_categories,
         'pagination': pagination,
         'budget_insufficient_for_required': False,
@@ -242,41 +268,87 @@ def _compute_pack_body(c, pid, *, task_id=None, goal_id=None, scope_ref=None,
 
 def build_context_pack(home, project_id, *, task_id=None, goal_id=None, scope_ref=None,
                        recipient=None, wiki_refs=(), max_bytes=DEFAULT_MAX_PACK_BYTES,
-                       section_limit=DEFAULT_SECTION_LIMIT, offset=0, allow_degraded_budget=False):
+                       section_limit=DEFAULT_SECTION_LIMIT, offset=0, allow_degraded_budget=False,
+                       persist=True):
+    """Build or fetch a content-addressed Context Pack.
+
+    Read-path discipline (E1): ALWAYS computes & checks cache inside a READ-ONLY connection first!
+    On cache hit OR `persist=False`, performs ZERO SQLite write transactions (`BEGIN IMMEDIATE`).
+    """
     pid = stable_id(project_id, 'project_id')
     tid = stable_id(task_id, 'task_id') if task_id else None
     gid = stable_id(goal_id, 'goal_id') if goal_id else None
-    now = utc_now()
 
+    # Step 1: Pure read-only computation & cache-hit lookup (zero write lock!).
+    con_ro = connect(home, readonly=True)
+    try:
+        _require_schema_v2(con_ro)
+        pack, encoded, csha, bsize = _compute_pack_body(
+            con_ro, pid, task_id=tid, goal_id=gid, scope_ref=scope_ref,
+            recipient=recipient, wiki_refs=wiki_refs, max_bytes=max_bytes,
+            section_limit=section_limit, offset=offset,
+            allow_degraded_budget=allow_degraded_budget,
+        )
+        cached = con_ro.execute(
+            'SELECT pack_id, byte_size, created_at FROM context_packs '
+            'WHERE project_id=? AND content_sha256=? ORDER BY created_at DESC LIMIT 1',
+            (pid, csha),
+        ).fetchone()
+    finally:
+        con_ro.close()
+
+    if cached is not None:
+        return dict(
+            status='BUDGET_INSUFFICIENT' if pack['budget_insufficient_for_required'] else 'BUILT',
+            cache_hit=True,
+            persisted=True,
+            pack_id=cached['pack_id'],
+            content_sha256=csha,
+            byte_size=cached['byte_size'],
+            serialized_bytes=cached['byte_size'],
+            tokens='NOT_AVAILABLE',
+            pack=pack,
+            schema_version=SCHEMA_VERSION,
+        )
+
+    if not persist:
+        return dict(
+            status='BUDGET_INSUFFICIENT' if pack['budget_insufficient_for_required'] else 'BUILT',
+            cache_hit=False,
+            persisted=False,
+            pack_id=f'ephem-{csha[:12]}',
+            content_sha256=csha,
+            byte_size=bsize,
+            serialized_bytes=bsize,
+            tokens='NOT_AVAILABLE',
+            pack=pack,
+            schema_version=SCHEMA_VERSION,
+        )
+
+    # Step 2: Explicit checkpoint persistence (short write tx, double-checks cache under lock).
+    now = utc_now()
     con = connect(home, readonly=False)
     try:
         def op(c):
             _require_schema_v2(c)
-            pack, encoded, csha, bsize = _compute_pack_body(
-                c, pid, task_id=tid, goal_id=gid, scope_ref=scope_ref,
-                recipient=recipient, wiki_refs=wiki_refs, max_bytes=max_bytes,
-                section_limit=section_limit, offset=offset,
-                allow_degraded_budget=allow_degraded_budget,
-            )
-            # Content-addressed cache hit check (invalidated automatically when content_sha256 changes!).
-            cached = c.execute(
-                'SELECT pack_id, byte_size, created_at FROM context_packs '
+            ex = c.execute(
+                'SELECT pack_id, byte_size FROM context_packs '
                 'WHERE project_id=? AND content_sha256=? ORDER BY created_at DESC LIMIT 1',
                 (pid, csha),
             ).fetchone()
-            if cached is not None:
+            if ex is not None:
                 return dict(
                     status='BUDGET_INSUFFICIENT' if pack['budget_insufficient_for_required'] else 'BUILT',
                     cache_hit=True,
-                    pack_id=cached['pack_id'],
+                    persisted=True,
+                    pack_id=ex['pack_id'],
                     content_sha256=csha,
-                    byte_size=cached['byte_size'],
-                    serialized_bytes=cached['byte_size'],
+                    byte_size=ex['byte_size'],
+                    serialized_bytes=ex['byte_size'],
                     tokens='NOT_AVAILABLE',
                     pack=pack,
                     schema_version=SCHEMA_VERSION,
                 )
-
             pack_id = f'ctx-{uuid.uuid4().hex[:12]}'
             c.execute(
                 'INSERT INTO context_packs(pack_id, project_id, goal_id, task_id, scope_ref, '
@@ -286,6 +358,7 @@ def build_context_pack(home, project_id, *, task_id=None, goal_id=None, scope_re
             return dict(
                 status='BUDGET_INSUFFICIENT' if pack['budget_insufficient_for_required'] else 'BUILT',
                 cache_hit=False,
+                persisted=True,
                 pack_id=pack_id,
                 content_sha256=csha,
                 byte_size=bsize,
