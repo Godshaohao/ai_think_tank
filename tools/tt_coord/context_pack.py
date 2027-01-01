@@ -108,22 +108,33 @@ def _compute_pack_body(c, pid, *, task_id=None, goal_id=None, scope_ref=None,
     ).fetchone()[0]
     eff_goal = goal_id or (coord_task['goal_id'] if coord_task else None)
     eff_scope = scope_ref or eff_goal
-    if eff_scope:
+    if eff_goal or task_id or eff_scope:
+        # §2.3: Typed exact scope filtering (project + goal + task), zero prefix/LIKE collision!
+        scope_clauses = ["(scope_level='project' AND scope_ref=?)"]
+        scope_params = [pid]
+        if eff_goal:
+            scope_clauses.append("(scope_level='goal' AND scope_ref=?)")
+            scope_params.append(str(eff_goal))
+        if task_id:
+            scope_clauses.append("(scope_level='task' AND scope_ref=?)")
+            scope_params.append(str(task_id))
+        if scope_ref and str(scope_ref) not in (pid, eff_goal, task_id):
+            scope_clauses.append("(scope_level='goal' AND scope_ref=?)")
+            scope_params.append(str(scope_ref))
+        scope_sql = ' OR '.join(scope_clauses)
         dec_total = c.execute(
-            "SELECT COUNT(*) FROM decision_refs "
-            "WHERE project_id=? AND status='APPROVED' AND trust_status='VERIFIED_HUMAN' "
-            "AND (scope_ref=? OR scope_level='project' OR (? IS NOT NULL AND scope_ref=?))",
-            (pid, str(eff_scope), eff_goal, eff_goal),
+            f"SELECT COUNT(*) FROM decision_refs "
+            f"WHERE project_id=? AND status='APPROVED' AND trust_status='VERIFIED_HUMAN' AND ({scope_sql})",
+            (pid, *scope_params),
         ).fetchone()[0]
         dec_rows = c.execute(
-            "SELECT decision_id, scope_level, scope_ref, revision, status, trust_status, approval_ref, "
-            "approver, principal, decision_summary, evidence_refs_json, supersedes, content_sha256, authority_path "
-            "FROM decision_refs "
-            "WHERE project_id=? AND status='APPROVED' AND trust_status='VERIFIED_HUMAN' "
-            "AND (scope_ref=? OR scope_level='project' OR (? IS NOT NULL AND scope_ref=?)) "
-            "ORDER BY CASE scope_level WHEN 'task' THEN 0 WHEN 'goal' THEN 1 ELSE 2 END, revision DESC, decision_id "
-            "LIMIT ? OFFSET ?",
-            (pid, str(eff_scope), eff_goal, eff_goal, lim, off),
+            f"SELECT decision_id, scope_level, scope_ref, revision, status, trust_status, approval_ref, "
+            f"approver, principal, decision_summary, evidence_refs_json, supersedes, content_sha256, authority_path "
+            f"FROM decision_refs "
+            f"WHERE project_id=? AND status='APPROVED' AND trust_status='VERIFIED_HUMAN' AND ({scope_sql}) "
+            f"ORDER BY CASE scope_level WHEN 'task' THEN 0 WHEN 'goal' THEN 1 ELSE 2 END, revision DESC, decision_id "
+            f"LIMIT ? OFFSET ?",
+            (pid, *scope_params, lim, off),
         ).fetchall()
     else:
         dec_total = c.execute(
@@ -144,30 +155,31 @@ def _compute_pack_body(c, pid, *, task_id=None, goal_id=None, scope_ref=None,
         d['evidence_refs'] = json.loads(d.pop('evidence_refs_json') or '[]')
         decisions.append(d)
 
-    # Paginated OPEN/DEFERRED objections + exact blocking_count (scoped to current goal when goal_id is set so
-    # another Goal's objections don't falsely block this Goal's context pack, E1!).
-    if eff_goal:
-        obj_where = (
-            "project_id=? AND status IN ('OPEN', 'ACKNOWLEDGED', 'DEFERRED') "
-            "AND (impact_refs_json LIKE ? OR impact_refs_json='[]' OR impact_refs_json NOT LIKE '%goal:%')"
-        )
-        obj_params = (pid, f'%goal:{eff_goal}%')
-    else:
-        obj_where = "project_id=? AND status IN ('OPEN', 'ACKNOWLEDGED', 'DEFERRED')"
-        obj_params = (pid,)
-    obj_total = c.execute(f'SELECT COUNT(*) FROM objections WHERE {obj_where}', obj_params).fetchone()[0]
-    blocking_count = c.execute(
-        f"SELECT COUNT(*) FROM objections WHERE {obj_where} AND severity IN ('BLOCKING', 'MATERIAL')",
-        obj_params,
-    ).fetchone()[0]
-    obj_rows = c.execute(
-        f"SELECT objection_id, severity, status, claim, review_id, raised_by_role "
-        f"FROM objections WHERE {obj_where} "
-        "ORDER BY CASE severity WHEN 'BLOCKING' THEN 0 WHEN 'MATERIAL' THEN 1 ELSE 2 END, created_at DESC, objection_id "
-        "LIMIT ? OFFSET ?",
-        (*obj_params, lim, off),
-    ).fetchall()
-    open_objections = [dict(r) for r in obj_rows]
+    # Paginated OPEN/DEFERRED objections + exact blocking_count with exact goal token matching (no goal:G1 vs goal:G10 prefix collision!).
+    all_open_objs = [dict(r) for r in c.execute(
+        "SELECT objection_id, severity, status, claim, review_id, raised_by_role, impact_refs_json "
+        "FROM objections WHERE project_id=? AND status IN ('OPEN', 'ACKNOWLEDGED', 'DEFERRED') "
+        "ORDER BY CASE severity WHEN 'BLOCKING' THEN 0 WHEN 'MATERIAL' THEN 1 ELSE 2 END, created_at DESC, objection_id",
+        (pid,),
+    ).fetchall()]
+    scoped_objs = []
+    for ob in all_open_objs:
+        irefs = json.loads(ob['impact_refs_json'] or '[]')
+        if eff_goal:
+            goal_tokens = [x for x in irefs if isinstance(x, str) and x.startswith('goal:')]
+            if goal_tokens and f'goal:{eff_goal}' not in goal_tokens:
+                continue
+        scoped_objs.append({
+            'objection_id': ob['objection_id'],
+            'severity': ob['severity'],
+            'status': ob['status'],
+            'claim': ob['claim'],
+            'review_id': ob['review_id'],
+            'raised_by_role': ob['raised_by_role'],
+        })
+    obj_total = len(scoped_objs)
+    blocking_count = sum(1 for ob in scoped_objs if ob['severity'] in ('BLOCKING', 'MATERIAL'))
+    open_objections = scoped_objs[off:off + lim]
 
     # Paginated unread critical mailbox messages
     msg_total = 0

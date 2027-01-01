@@ -32,6 +32,9 @@
 - 仅本入口参与共享预算。采用短时锁配合有限等待，不承诺严格 FIFO 或无饥饿。-j 与测试线程限制不能阻止脚本、链接器或其他会话独立消耗资源。内存按申报值准入（**已于 2026-12-28 R0 移除强制门槛**），磁盘按启动前余量检查，无 OS 级强制配额。wait4 的 RSS 为单个进程高水位，磁盘为结束时占用，均非全机合计峰值。日志观察到等待不代表精确计时。
 - 指纹覆盖 Git HEAD、受跟踪改动、普通未跟踪文件、根锁文件、所选环境和配置。不覆盖被忽略文件、外部生成物、子模块内部完整状态或运行中改动又还原的内容。预检、运行和结束之间不是原子源码快照。重要候选应使用独立受控 worktree 和外部验收。
 - 支持的日志关键词为启发式分类。过滤常见凭据后仍可能包含敏感路径或业务文本，不得直接对外发送。只提供清理预览，无自动过期或删除，无 sccache 实验。异常退出保留记录，子进程脱离后需人工核对。依赖缓存、构建脚本、端口、数据库及共享目录都需单独审查。
+- **v1.5-R 独立复审六项反例与生产闭环修复后的边界说明（2027-01-01，基于 `c068e4f` 增量提交 Batches K1–K3）**：
+  - `V15R-01..06` 及 §2.1–§2.3 三条生产链路均已完成动态复现、针对性修复与跨进程集成验证，详见 [docs/evidence/v1_5_r_acceptance.json](docs/evidence/v1_5_r_acceptance.json)。
+  - **仍为 `NOT_TESTED`（严禁混作实机通过）**：内网 OpenCode 2.5.0 CLI 实机 K4 渐进试点（先 2 Chief + 1 Monitor，稳定后再扩至 4 Chief + 1 Monitor）、真实 DeepSeek 网关下独立专家评审与长会话恢复、内网 4-way Cargo / `sccache` A/B 及实时 Superhao/WezTerm 终端联动。
 - **v1.5 生产协作闭环补充修复后的边界说明（2027-01-01，基于 `40bc4fc` 增量提交 Batches G–J）**：
   - `CL-01..CL-06` 的生产调用链与证据可信边界已在离线/跨进程真实类集成测试中闭环（未 monkeypatch `ReviewBridge`，双独立 Node 进程共享本地 SQLite 验证写冲突与 fail-closed，操作者授权 `verify_verifier_acceptance_receipt` 与恢复批准/执行分离）；详见 [docs/evidence/v1_5_acceptance.json](docs/evidence/v1_5_acceptance.json)。
   - **仍为 `NOT_TESTED`（严禁混作实机通过）**：公司内网真实 OpenCode 2.5.0 CLI（`/tools/dk/tools/opencode/2.5.0/opencode.bin`）上的 4 Chief + Monitor 实机联调、真实 DeepSeek 网关下独立子专家会话回执（`G07`）、内网真实 4-way Cargo 工作站验收（GitHub CI 仅覆盖 2-way smoke）、8 小时 soak 与可选 Superhao/WezTerm 终端联动。

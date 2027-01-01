@@ -1,5 +1,17 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2027-01-01 v1.5-R 独立复审收口（Batches K1–K3：`V15R-01..06` 与生产闭环 §2.1–§2.3）
+
+- **分支与基线**：`codex/chief-collab-p0`（基线 `c068e4f5972ff0f0b961e34153caa6e77b9b85bc`；`main` @ `b3c6524` 与 Draft PR #1 @ `ff6419e` 保持未动；维持 **14 Agent / 37 Skill / 1 生产插件入口**，无新数据库、无 Super Chief、无记忆配额）。
+- **前置动态复现**：在 `c068e4f` 上逐项运行动态反例，全部复现 `V15R-01..06` 原始缺陷，见 [docs/evidence/v1_5_r_acceptance.json](docs/evidence/v1_5_r_acceptance.json)。
+- **增量修复（3 批独立提交）**：
+  - **Batch K1 (`5847d13`, `V15R-01..04`)**：统一 `verify_operator_authorization`（强制 `project_id`/`action`/`version>=1`/非空 `verifiers`/`host_scope`/精确 `goal_id` 匹配与单描述符防 TOCTOU）；恢复 `create/approve/execute` 全链校验权威 `owner_session`/`owner_epoch`/活动状态与 `candidate`/`plan` 绑定，`runtime.mjs` 从 SQLite 查真实 `owner_epoch >= 1`；`agent_heartbeat` 拒绝活跃跨宿主改写（`HOST_INSTANCE_CONFLICT`）与 `UNKNOWN` 降级权威角色，`runtime.mjs` 仅追踪确认注册成功的 `liveSessions`（`tests/test_batch_k1_auth_recovery_host.py`）。
+  - **Batch K2 (`cc02dd0`, `V15R-05..06` + §2.2)**：`project_decision_ref` 收口至 `sync_decision_from_review_record` 单一原子覆盖路径并拦截无 `task_id` 改标、复活 `REVOKED`/`SUPERSEDED` 及草稿覆盖 `VERIFIED_HUMAN`；空 `write_paths` 认领原子写入 `['*']` 写意图、`update_task_scope` 补写缺失意图、`ownershipMode=enforce` 绕过缓存实时查库；新增 opt-in `THINKTANK_AUTO_COORD_CLAIM=1` 与 `THINKTANK_REQUIRE_COORD_CLAIM=1` 接通派发→认领→范围守卫→`session.deleted` 释放闭环（`tests/test_batch_k2_decisions_and_intents.py`）。
+  - **Batch K3 (§2.1 + §2.3)**：按作用域累计活跃时间并接通 `reviewMode=enforce` 生产自动评审链（缺 `THINKTANK_REVIEW_BRIDGE_MANIFEST` 显式报 `BLOCKED_UNVERIFIED_BRIDGE` 绝不静默降级，配置清单后双竞态 Chief 进程经真实 `ReviewBridge` 仅触发 1 次 `START`）；`context_pack.py` 改为类型化精确 `(scope_level, scope_ref)` 与精确 `goal:<id>` token 匹配消除 `goal:G1`/`goal:G10` 前缀串扰；`runtime.mjs` 在 `enforce` 下对截断 >5 条批准决定触发 `DECISION_CONTEXT_INCOMPLETE` 写门禁；验证 Chief A→B 离线 `TASK_REQUEST`→读取不自动 ACK→`respondTaskRequest`→认领→显式 `ackMessage` 闭环（`tests/test_batch_k3_review_and_mailbox_chains.py`）。
+- **验证分级（严格诚实）**：
+  - `OFFLINE_PASS` / `INTEGRATION_PASS`：`python3 -B tools/run_all_tests.py --with-graphviz` 全量 **64/64** 套件通过（0 FAIL，含 `SHA256SUMS.txt` 全量校验与 `git diff --check` 无告警）。
+  - `NOT_TESTED`：公司内网 OpenCode 2.5.0 CLI（`/tools/dk/tools/opencode/2.5.0/opencode.bin`）K4 渐进试点（2 Chief + 1 Monitor → 4 Chief + 1 Monitor）、真实 DeepSeek 网关独立评审子会话、内网 4-way Cargo 与 `sccache` A/B、实时 Superhao/WezTerm 终端联调。
+
 ## 2027-01-01 v1.5 Follow-up（生产协作闭环补充修复 Batches G–J：`CL-01..CL-07`）
 
 - **分支与基线**：`codex/chief-collab-p0`（基线 `40bc4fcdfc835c1a4d4e2c78aec8a9b7cbb5cdc7`；保持 `main` @ `b3c6524` 与 Draft PR #1 @ `ff6419e` 不变；维持 **14 Agent / 37 Skill / 1 生产插件入口**）。

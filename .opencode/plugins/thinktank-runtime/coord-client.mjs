@@ -225,6 +225,46 @@ export function createCoordClient({
       return invoke(args, {mutate: false});
     },
 
+    ackMessage({messageId, recipient, note = null} = {}) {
+      if (!enabled || !messageId || !recipient) return {status: 'DISABLED'};
+      const args = ['mail', 'ack', '--project', projectId, '--message-id', String(messageId), '--recipient', String(recipient)];
+      if (note) args.push('--note', String(note));
+      return invoke(args, {mutate: true});
+    },
+
+    respondTaskRequest({messageId, recipient, decision, reason = '', senderRole = 'chief'} = {}) {
+      if (!enabled || !messageId || !recipient || !decision) return {status: 'DISABLED'};
+      const args = [
+        'mail', 'respond', '--project', projectId, '--message-id', String(messageId),
+        '--recipient', String(recipient), '--decision', String(decision),
+        '--sender-role', String(senderRole || 'chief'), '--reason', String(reason || ''),
+      ];
+      return invoke(args, {mutate: true});
+    },
+
+    promoteReview({reviewId, expectedCandidateRef = null, nowIso = null} = {}) {
+      if (!enabled || !reviewId) return {status: 'DISABLED'};
+      const args = ['review', 'promote', '--project', projectId, '--review-id', String(reviewId)];
+      if (expectedCandidateRef) args.push('--candidate-ref', String(expectedCandidateRef));
+      if (nowIso) args.push('--now', String(nowIso));
+      return invoke(args, {mutate: true});
+    },
+
+    dispatchReview({reviewId, workspace, bridgeManifest, requiredRoles = null, scopeVersion = 1, expectedCandidateRef = null, claimedBy = 'runtime-v2', nowIso = null} = {}) {
+      if (!enabled || !reviewId || !workspace || !bridgeManifest) return {status: 'DISABLED'};
+      const args = [
+        'review', 'dispatch', '--project', projectId, '--review-id', String(reviewId),
+        '--workspace', String(workspace), '--bridge-manifest', String(bridgeManifest),
+        '--scope-version', String(scopeVersion), '--claimed-by', String(claimedBy),
+      ];
+      if (Array.isArray(requiredRoles)) {
+        for (const r of requiredRoles) args.push('--required-role', String(r));
+      }
+      if (expectedCandidateRef) args.push('--candidate-ref', String(expectedCandidateRef));
+      if (nowIso) args.push('--now', String(nowIso));
+      return invoke(args, {mutate: true});
+    },
+
     reviewTick({scopeKey, trigger = 'PERIODIC', evidenceDigest = null, issueId = null, candidateRef = null, activeDeltaSeconds = 0, mode = 'observe', intervalActiveMinutes = null, minIntervalMinutes = null, nowIso = null} = {}) {
       if (!enabled || !scopeKey) return {status: 'DISABLED'};
       const args = [

@@ -57,6 +57,9 @@ def offline_suites(with_graphviz=False, with_opencode_e2e=False):
     yield 'v15-batch-g-review-bridge', [*PYTHON, '-m', 'unittest', 'tests/test_batch_g_review_bridge.py']
     yield 'v15-batch-h-verified-done-recovery', [*PYTHON, '-m', 'unittest', 'tests/test_batch_h_verified_done_recovery.py']
     yield 'v15-batch-j-monitor-e2e', [*PYTHON, '-m', 'unittest', 'tests/test_batch_j_monitor_e2e.py']
+    yield 'v15r-batch-k1-auth-recovery-host', [*PYTHON, '-m', 'unittest', 'tests/test_batch_k1_auth_recovery_host.py']
+    yield 'v15r-batch-k2-decisions-intents', [*PYTHON, '-m', 'unittest', 'tests/test_batch_k2_decisions_and_intents.py']
+    yield 'v15r-batch-k3-review-mailbox', [*PYTHON, '-m', 'unittest', 'tests/test_batch_k3_review_and_mailbox_chains.py']
     yield 'runtime-guard-python', [*PYTHON, 'tests/test_runtime_guard.py']
     for name in ('test_controller', 'test_v2_adapter', 'test_review_records'):
         yield name, [*PYTHON, '-m', 'unittest', 'discover', '-s', 'tests', '-p', f'{name}.py']

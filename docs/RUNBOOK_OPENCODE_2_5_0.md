@@ -145,3 +145,17 @@ python3 -B tools/tt storage restore --backup-file /var/tmp/thinktank-$(id -u)/ba
    - Close one Chief session, confirm Monitor transitions it to `EXITED` (or `STALE` if killed abruptly), then relaunch cleanly.
 6. **Evidence capture**:
    - Record OpenCode version, Git SHA, sanitized env config, project/host/session/task/review IDs, event cursor before/after, latency, LLM call count (`0` for watch/observe), and mark any unexecuted step `NOT_TESTED`.
+
+## 6.1 Graduated Intranet Pilot Order (v1.5-R Batch K4 — 2 Chiefs first, then 4 Chiefs)
+
+Before running a 4-Chief stress pilot on intranet OpenCode 2.5.0, execute the two-step rollout on an isolated Git test repo:
+
+1. **Stage 1 (2 Chiefs + 1 Monitor Chief)**:
+   - Run Chief A & Chief B on the same worktree + Monitor Chief (`THINKTANK_CHIEF_MODE=monitor`).
+   - Verify optional production-chain flags when opting in:
+     - `THINKTANK_AUTO_COORD_CLAIM=1` (opt-in dispatch → SQLite `coord_task` claim/write-intent → `session.deleted` release)
+     - `THINKTANK_REQUIRE_COORD_CLAIM=1` (optional strict gate requiring an active claimed coord task before writes in `ownershipMode=enforce`)
+     - `THINKTANK_REVIEW_BRIDGE_MANIFEST=/path/to/verified_review_bridge.json` (required whenever `THINKTANK_REVIEW_MODE=enforce`; omitting it explicitly emits `BLOCKED_UNVERIFIED_BRIDGE` instead of silently downgrading to `observe`)
+   - Confirm: whole-worktree vs path-scoped write conflict enforcement, Chief A→B offline `TASK_REQUEST` → `ACCEPTED` → claim → explicit `ACK`, scoped Context Pack (`goal:G1` isolated from `goal:G10`), and single-START enforce review dispatch.
+2. **Stage 2 (Scale to 4 Chiefs + 1 Monitor Chief)**:
+   - Only after Stage 1 passes with zero unresolved anomalies, add `wt-c` and `wt-d` Chiefs and run §6 steps 1–6 end-to-end.

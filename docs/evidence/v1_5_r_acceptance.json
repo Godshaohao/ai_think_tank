@@ -1,0 +1,124 @@
+{
+  "schema": "ai_think_tank.v1_5_r_acceptance.v1",
+  "generated_at": "2027-01-01T04:22:00Z",
+  "branch": "codex/chief-collab-p0",
+  "audit_baseline": "c068e4f5972ff0f0b961e34153caa6e77b9b85bc",
+  "untouched_refs": {
+    "main": "b3c6524",
+    "codex/p0-1-cargo-build-isolation": "ff6419e"
+  },
+  "package_boundary": {
+    "agents": 14,
+    "skills": 37,
+    "production_plugin_entries": 1,
+    "new_databases": 0,
+    "super_chief": false,
+    "memory_admission_quotas": false
+  },
+  "batches": {
+    "K1": {
+      "commit": "5847d13",
+      "scope": "V15R-01..04 (operator authorization scope & TOCTOU, recovery epoch & owner CAS, cross-host heartbeat & liveSessions)",
+      "suite": "tests/test_batch_k1_auth_recovery_host.py",
+      "status": "INTEGRATION_PASS"
+    },
+    "K2": {
+      "commit": "cc02dd0",
+      "scope": "V15R-05..06 + §2.2 (single atomic decision supersede projection, whole-worktree wildcard intents, enforce no-cache conflict gate, opt-in autoCoordClaim chain)",
+      "suite": "tests/test_batch_k2_decisions_and_intents.py",
+      "status": "INTEGRATION_PASS"
+    },
+    "K3": {
+      "commit": "HEAD",
+      "scope": "§2.1 + §2.3 (enforce auto-review bridge chain with explicit BLOCKED_UNVERIFIED_BRIDGE & 2-Chief single START, typed exact Context Pack without goal:G1/G10 collision, DECISION_CONTEXT_INCOMPLETE write gate, Chief A->B offline TASK_REQUEST->respond->claim->ACK loop)",
+      "suite": "tests/test_batch_k3_review_and_mailbox_chains.py",
+      "status": "INTEGRATION_PASS"
+    }
+  },
+  "items": [
+    {
+      "id": "V15R-01",
+      "title": "Cross-goal operator authorization & single-fd TOCTOU hardening",
+      "before_c068e4f": "G2 operator authorization verified G1 task A1 -> {\"status\": \"OK\", \"state\": \"DONE\", \"unlocked\": [\"B1\"]}",
+      "after": "Unified verify_operator_authorization enforces project_id, action, version>=1, non-empty verifiers allowlist, host_scope, exact goal_id match (project drilldown only with allow_project_drilldown=True), and single-descriptor read+hash. Cross-goal verifier receipt and decision approval rejected with VERIFIER_RECEIPT_INVALID / REVIEW_RECORD_INVALID; G1 stays IN_PROGRESS and B1 remains BLOCKED.",
+      "verification": "tests/test_batch_k1_auth_recovery_host.py::test_v15r_01_cross_goal_operator_authorization_rejected",
+      "status": "INTEGRATION_PASS",
+      "host_status": "NOT_TESTED"
+    },
+    {
+      "id": "V15R-02",
+      "title": "Recovery old_owner_epoch verification & real SQLite owner_epoch lookup in Runtime",
+      "before_c068e4f": "execute_approved_recovery accepted mismatched old_owner_epoch (expected 1, passed 999) -> {\"status\": \"EXECUTED\", \"new_session\": \"ses-new-2\"}; runtime.mjs hardcoded ownerEpoch: 0.",
+      "after": "execute_approved_recovery validates receipt task_id, goal_id, approval_ref, strategy, old_owner_epoch, and scope authorization; runtime.mjs resolves authoritative owner_epoch >= 1 from SQLite (never hardcodes 0).",
+      "verification": "tests/test_batch_k1_auth_recovery_host.py::test_v15r_02_recovery_epoch_validation_and_runtime_real_owner_epoch",
+      "status": "INTEGRATION_PASS",
+      "host_status": "NOT_TESTED"
+    },
+    {
+      "id": "V15R-03",
+      "title": "Authoritative task owner verification across recovery create, approve, and execute",
+      "before_c068e4f": "Non-owner session with matching epoch 1 hijacked T3 -> {\"status\": \"EXECUTED\", \"t3_owner_after\": \"ses-hijack-3\"}.",
+      "after": "create_recovery_request, approve_recovery_request, and execute_approved_recovery all verify authoritative owner_session, owner_epoch, active state, and candidate/plan bindings in SQLite CAS.",
+      "verification": "tests/test_batch_k1_auth_recovery_host.py::test_v15r_03_non_owner_session_cannot_hijack_via_recovery",
+      "status": "INTEGRATION_PASS",
+      "host_status": "NOT_TESTED"
+    },
+    {
+      "id": "V15R-04",
+      "title": "Cross-host heartbeat conflict, UNKNOWN role protection & liveSessions tracking",
+      "before_c068e4f": "agent_heartbeat from host-B overwrote active host-A -> {\"status\": \"HEARTBEAT_RECORDED\", \"host_after\": \"host-B\"}.",
+      "after": "agent_heartbeat rejects cross-host mutation on active sessions with HOST_INSTANCE_CONFLICT, forbids UNKNOWN from overwriting an authoritative role, and runtime.mjs only tracks confirmed registrations in liveSessions.",
+      "verification": "tests/test_batch_k1_auth_recovery_host.py::test_v15r_04_cross_host_heartbeat_rejected_and_role_preserved",
+      "status": "INTEGRATION_PASS",
+      "host_status": "NOT_TESTED"
+    },
+    {
+      "id": "V15R-05",
+      "title": "Single atomic decision supersede path & tamper rejection",
+      "before_c068e4f": "project_decision_ref bypassed sync_decision_from_review_record supersede -> {\"approved_revs\": [2, 1]}.",
+      "after": "project_decision_ref delegates to sync_decision_from_review_record (single atomic supersede path); forbids arbitrary goal->task relabeling without real task_id, reviving REVOKED/SUPERSEDED, or DRAFT/PROPOSAL overwriting VERIFIED_HUMAN.",
+      "verification": "tests/test_batch_k2_decisions_and_intents.py::test_v15r_05_project_decision_ref_supersedes_v1_and_blocks_tampering",
+      "status": "INTEGRATION_PASS",
+      "host_status": "NOT_TESTED"
+    },
+    {
+      "id": "V15R-06",
+      "title": "Whole-worktree wildcard write_intents, update_task_scope upsert & no-cache enforce conflict gate",
+      "before_c068e4f": "Empty write_paths claim created 0 write_intents and update_task_scope left 0 rows -> {\"intents_on_claim\": 0, \"intents_after_scope_update\": 0}.",
+      "after": "claim_task atomically writes ['*'] intent when write_paths is empty; update_task_scope upserts missing intents; check_write_conflicts synthesizes missing legacy intents; runtime.mjs bypasses intent cache in ownershipMode=enforce and enforces claimed scope + optional requireCoordClaim.",
+      "verification": "tests/test_batch_k2_decisions_and_intents.py::test_v15r_06_whole_worktree_claim_scope_update_and_no_cache_enforce",
+      "status": "INTEGRATION_PASS",
+      "host_status": "NOT_TESTED"
+    },
+    {
+      "id": "CHAIN-REVIEW",
+      "title": "§2.1 Production auto-review chain (enforce -> real ReviewBridge, explicit BLOCKED_UNVERIFIED_BRIDGE, 0 LLM in observe/monitor)",
+      "after": "Per-scope active time accumulation; reviewMode=enforce without THINKTANK_REVIEW_BRIDGE_MANIFEST emits explicit BLOCKED_UNVERIFIED_BRIDGE (never silently downgrades to observe); with verified manifest, 2 racing production Runtime V2 Chief processes produce exactly 1 ReviewBridge START and COMPLETED review with 3 child sessions; observe/monitor trigger 0 LLM calls.",
+      "verification": "tests/test_batch_k3_review_and_mailbox_chains.py::test_k3_1_enforce_auto_review_blocks_without_bridge_and_dispatches_once_across_two_chiefs",
+      "status": "INTEGRATION_PASS",
+      "host_status": "NOT_TESTED"
+    },
+    {
+      "id": "CHAIN-TASK",
+      "title": "§2.2 Opt-in autoCoordClaim chain (dispatch -> SQLite claim/write_intent -> scope enforcement -> release on session.deleted)",
+      "after": "With autoCoordClaim=true (THINKTANK_AUTO_COORD_CLAIM=1), subagent/task dispatch registers & claims coord_task with write_intents; Builder writes inside scope allowed, outside scope rejected (TASK_SCOPE_VIOLATION), peer Chief colliding write rejected (SHARED_WORKTREE_WRITE_CONFLICT), and session.deleted releases ownership/intents cleanly.",
+      "verification": "tests/test_batch_k2_decisions_and_intents.py::test_k2_auto_coord_claim_dispatch_scope_and_release_chain",
+      "status": "INTEGRATION_PASS",
+      "host_status": "NOT_TESTED"
+    },
+    {
+      "id": "CHAIN-CONTEXT-MAILBOX",
+      "title": "§2.3 Typed exact scoped Context Pack + DECISION_CONTEXT_INCOMPLETE gate + Chief A->B offline TASK_REQUEST loop",
+      "after": "Typed exact (scope_level, scope_ref) filtering + exact goal token matching eliminates goal:G1 vs goal:G10 prefix collision; >5 approved decisions in enforce mode sets requiredDecisionsTruncated and blocks protected writes with DECISION_CONTEXT_INCOMPLETE; Chief A->B offline TASK_REQUEST -> read (no auto-ACK) -> respondTaskRequest(ACCEPTED) -> claimCoordTask -> explicit ackMessage (ACKED -> ALREADY_ACKED) -> Chief A sees correlated RESPONSE.",
+      "verification": "tests/test_batch_k3_review_and_mailbox_chains.py::test_k3_2 & test_k3_3",
+      "status": "INTEGRATION_PASS",
+      "host_status": "NOT_TESTED"
+    }
+  ],
+  "not_tested_on_this_workstation": [
+    "Company intranet OpenCode 2.5.0 CLI (/tools/dk/tools/opencode/2.5.0/opencode.bin) graduated 2-Chief -> 4-Chief + Monitor live pilot (K4)",
+    "Real DeepSeek gateway model calls & independent sub-expert review receipt execution",
+    "Intranet 4-way Cargo workstation run & sccache A/B comparison",
+    "Live WezTerm / Superhao terminal pane control"
+  ]
+}
