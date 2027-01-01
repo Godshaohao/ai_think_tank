@@ -226,11 +226,15 @@ def review_tick(home, project_id, scope_key, *, trigger_type='PERIODIC', evidenc
         con.close()
 
 
-def reconcile_review(home, review_id, *, host_state, detail=None, now_iso=None):
-    """Reconcile an existing review request without re-dispatching unknown work (REV-04)."""
+def reconcile_review(home, review_id, *, host_state, detail=None, disposition=None,
+                     child_sessions=None, participants=None, now_iso=None):
+    """Reconcile an existing review request without re-dispatching unknown work (REV-04 / A3)."""
     rid = stable_id(review_id, 'review_id')
-    require(host_state in ('COMPLETED', 'RESULT_UNKNOWN', 'SUPERSEDED', 'DEFERRED'),
-            f'invalid host_state: {host_state}')
+    require(
+        host_state in ('COMPLETED', 'RESULT_UNKNOWN', 'SUPERSEDED', 'DEFERRED',
+                       'PREPARED', 'STARTED', 'EXECUTING', 'EXISTS', 'VERIFIED_NOT_CREATED'),
+        f'invalid host_state: {host_state}',
+    )
     now = _parse_iso(now_iso).isoformat()
     con = connect(home, readonly=False)
     try:
@@ -240,18 +244,63 @@ def reconcile_review(home, review_id, *, host_state, detail=None, now_iso=None):
             require(row is not None, f'unknown review_id: {rid}')
             if row['status'] == 'COMPLETED':
                 return dict(status='ALREADY_COMPLETED', review_id=rid,
-                            request_status='COMPLETED', schema_version=SCHEMA_VERSION)
-            new_status = 'COMPLETED' if host_state in ('COMPLETED', 'SUPERSEDED', 'DEFERRED') else 'RESULT_UNKNOWN'
-            disp = host_state if host_state in ('SUPERSEDED', 'DEFERRED') else None
+                            request_status='COMPLETED', can_redispatch=False, schema_version=SCHEMA_VERSION)
+            if host_state in ('COMPLETED', 'SUPERSEDED', 'DEFERRED'):
+                new_status = 'COMPLETED'
+                disp = disposition or (host_state if host_state in ('SUPERSEDED', 'DEFERRED') else row['disposition'])
+            else:
+                new_status = host_state
+                disp = disposition or row['disposition']
             merged = json.loads(row['detail_json'] or '{}')
             if detail:
                 merged['reconcile'] = str(detail)[:256]
+            cs_json = json.dumps(list(child_sessions)) if child_sessions is not None else row['child_sessions_json']
+            part_json = json.dumps(list(participants)) if participants is not None else row['participants_json']
             c.execute(
-                'UPDATE review_requests SET status=?, disposition=?, detail_json=?, updated_at=? WHERE review_id=?',
-                (new_status, disp, json.dumps(merged), now, rid),
+                'UPDATE review_requests SET status=?, disposition=?, detail_json=?, '
+                'child_sessions_json=?, participants_json=?, updated_at=? WHERE review_id=?',
+                (new_status, disp, json.dumps(merged), cs_json, part_json, now, rid),
             )
-            return dict(status='RECONCILED', review_id=rid, request_status=new_status,
-                        disposition=disp, can_redispatch=False, schema_version=SCHEMA_VERSION)
+            return dict(
+                status='RECONCILED', review_id=rid, request_status=new_status,
+                disposition=disp, can_redispatch=(new_status == 'VERIFIED_NOT_CREATED'),
+                schema_version=SCHEMA_VERSION,
+            )
+        return write_tx(con, op)
+    finally:
+        con.close()
+
+
+def promote_observe_review(home, project_id, review_id, *, expected_candidate_ref=None,
+                           expected_plan_revision=None, now_iso=None):
+    """Explicitly promote a historical observe-mode review request to enforce `DUE` after candidate verification (A3)."""
+    pid = stable_id(project_id, 'project_id')
+    rid = stable_id(review_id, 'review_id')
+    now = _parse_iso(now_iso).isoformat()
+    con = connect(home, readonly=False)
+    try:
+        def op(c):
+            _require_schema_v2(c)
+            row = c.execute('SELECT * FROM review_requests WHERE review_id=?', (rid,)).fetchone()
+            require(row is not None, f'unknown review_id: {rid}')
+            require(row['project_id'] == pid, 'review_id belongs to a different project')
+            require(row['mode'] == 'observe', f"review {rid} is already mode={row['mode']}")
+            require(row['status'] in ('DUE', 'NOT_DISPATCHED'), f"cannot promote review in status={row['status']}")
+            if expected_candidate_ref is not None and row['candidate_ref'] and row['candidate_ref'] != expected_candidate_ref:
+                raise ValueError(f"STALE_CANDIDATE: stored={row['candidate_ref']} != expected={expected_candidate_ref}")
+            eff_plan_rev = int(expected_plan_revision) if expected_plan_revision is not None else int(row['plan_revision'] or 1)
+            merged = json.loads(row['detail_json'] or '{}')
+            merged['promoted_from_observe_at'] = now
+            c.execute(
+                "UPDATE review_requests SET mode='enforce', status='DUE', plan_revision=?, detail_json=?, updated_at=? "
+                "WHERE review_id=? AND mode='observe'",
+                (eff_plan_rev, json.dumps(merged), now, rid),
+            )
+            return dict(
+                status='PROMOTED_TO_ENFORCE', review_id=rid, project_id=pid,
+                mode='enforce', request_status='DUE', plan_revision=eff_plan_rev,
+                schema_version=SCHEMA_VERSION,
+            )
         return write_tx(con, op)
     finally:
         con.close()
@@ -314,52 +363,10 @@ def review_show(home, review_id):
         con.close()
 
 
-def dispatch_review_via_bridge(home, project_id, review_id, workspace, bridge_manifest, *,
-                               required_roles=('decision-expert', 'challenger'),
-                               scope_version=1, now_iso=None):
-    """Execute a pending review request through the verified Goal V2 ReviewBridge subprocess (P3 §6.3)."""
-    from pathlib import Path
-    from goal_loop_v2.review_bridge import ReviewBridge
+def _record_receipt_objections_and_complete(home, pid, rid, candidate, receipt, *, now_iso=None):
+    """Record material objections from a verified quiescent ReviewBridge receipt and complete the review."""
     from .mailbox import raise_objection
 
-    pid = stable_id(project_id, 'project_id')
-    rid = stable_id(review_id, 'review_id')
-    ws = Path(workspace).resolve(strict=True)
-    shown = review_show(home, rid)
-    require(shown['status'] == 'OK', f'unknown review_id: {rid}')
-    rec = shown['review']
-    require(rec['project_id'] == pid, 'review_id belongs to a different project')
-    if rec['mode'] == 'observe':
-        return dict(status='OBSERVE_MODE_NO_DISPATCH', review_id=rid, request_status=rec['status'],
-                    schema_version=SCHEMA_VERSION)
-    if rec['status'] == 'COMPLETED':
-        return dict(status='ALREADY_COMPLETED', review_id=rid, request_status='COMPLETED',
-                    schema_version=SCHEMA_VERSION)
-
-    bridge = ReviewBridge(ws, str(bridge_manifest))
-    goal_id = rec['scope_key'].split(':', 1)[1] if ':' in rec['scope_key'] else rec['scope_key']
-    candidate = rec.get('candidate_ref') or rec.get('evidence_digest') or 'unpinned-candidate'
-    prepared = []
-    receipt = bridge.start(
-        {
-            'review_id': rid,
-            'candidate': candidate,
-            'scope': {'project': pid, 'goal_id': goal_id, 'version': scope_version},
-            'required_roles': list(required_roles),
-        },
-        on_prepared=prepared.append,
-    )
-    if receipt is None or receipt.get('status') != 'COMPLETED':
-        reconcile_review(home, rid, host_state='RESULT_UNKNOWN', detail='bridge_incomplete_or_pending', now_iso=now_iso)
-        return dict(status='RESULT_UNKNOWN', review_id=rid, receipt=receipt,
-                    prepared=len(prepared), schema_version=SCHEMA_VERSION)
-
-    quiescent = bridge.quiescent(receipt)
-    if not quiescent:
-        reconcile_review(home, rid, host_state='RESULT_UNKNOWN', detail='bridge_not_quiescent', now_iso=now_iso)
-        return dict(status='NOT_QUIESCENT', review_id=rid, receipt=receipt, schema_version=SCHEMA_VERSION)
-
-    # Record any material objections raised by independent experts into G2 objections table
     recorded_objections = []
     for obj in receipt.get('objections') or []:
         if obj.get('material'):
@@ -367,26 +374,210 @@ def dispatch_review_via_bridge(home, project_id, review_id, workspace, bridge_ma
             try:
                 raise_objection(
                     home, pid,
-                    raised_by_role='challenger', raised_by_session=receipt.get('chief_session_id') or 'bridge',
-                    severity='MATERIAL', claim=obj.get('detail') or f"Material objection {obj['id']}",
+                    raised_by_role=obj.get('role') or 'challenger',
+                    raised_by_session=receipt.get('chief_session_id') or 'bridge',
+                    severity='MATERIAL',
+                    claim=obj.get('detail') or f"Material objection {obj['id']}",
                     evidence_refs=[obj.get('evidence_ref') or f'review:{rid}'],
-                    impact_refs=[f'review:{rid}'], minimal_check='Verify material objection before approval',
-                    review_id=rid, candidate_ref=candidate, objection_id=oid,
+                    impact_refs=[f'review:{rid}'],
+                    minimal_check=obj.get('minimal_check') or 'Verify material objection before approval',
+                    review_id=rid,
+                    candidate_ref=candidate,
+                    objection_id=oid,
                 )
                 recorded_objections.append(oid)
             except ValueError:
-                pass  # idempotent if already recorded
-
-    reconcile_review(home, rid, host_state='COMPLETED',
-                     detail=f"disposition={receipt.get('disposition')};sessions={len(receipt.get('sessions', []))}",
-                     now_iso=now_iso)
+                pass
+    sessions = list(receipt.get('sessions') or [])
+    participants = list(receipt.get('participants') or [])
+    reconcile_review(
+        home, rid, host_state='COMPLETED',
+        disposition=receipt.get('disposition'),
+        child_sessions=sessions,
+        participants=participants,
+        detail=f"disposition={receipt.get('disposition')};sessions={len(sessions)}",
+        now_iso=now_iso,
+    )
     return dict(
         status='DISPATCHED_AND_COMPLETED',
         review_id=rid,
         request_status='COMPLETED',
         quiescent=True,
         disposition=receipt.get('disposition'),
-        participants=receipt.get('participants'),
+        participants=participants,
+        child_sessions=sessions,
         recorded_objections=recorded_objections,
         schema_version=SCHEMA_VERSION,
     )
+
+
+def dispatch_review_via_bridge(home, project_id, review_id, workspace, bridge_manifest, *,
+                               required_roles=('decision-expert', 'challenger'),
+                               scope_version=1, expected_candidate_ref=None,
+                               claimed_by='review-scheduler',
+                               allow_retry_after_verified_not_created=False,
+                               now_iso=None):
+    """Execute or reconcile a review request through the verified Goal V2 ReviewBridge (A3 / P3).
+
+    Guarantees:
+      - Atomic short-tx CAS claim before any external subprocess call (prevents dual-scheduler duplicate START).
+      - When state is PREPARED/STARTED/EXECUTING/EXISTS/RESULT_UNKNOWN/DISPATCHED, NEVER calls bridge.start();
+        only runs bridge.lookup() to reconcile!
+      - Only starts a new attempt if bridge.lookup() proves VERIFIED_NOT_CREATED and caller explicitly allows retry.
+      - Rejects observe-mode requests, stale plan_revision/candidate mismatch, and bridges lacking lookup/quiescent.
+    """
+    from pathlib import Path
+    from goal_loop_v2.review_bridge import ReviewBridge
+
+    pid = stable_id(project_id, 'project_id')
+    rid = stable_id(review_id, 'review_id')
+    ws = Path(workspace).resolve(strict=True)
+    now = _parse_iso(now_iso).isoformat()
+
+    # Step 1: Read current review state (read-only) and verify project/mode/candidate/plan_revision.
+    shown = review_show(home, rid)
+    require(shown['status'] == 'OK', f'unknown review_id: {rid}')
+    rec = shown['review']
+    require(rec['project_id'] == pid, 'review_id belongs to a different project')
+    if rec['mode'] == 'observe':
+        return dict(status='OBSERVE_MODE_NO_DISPATCH', review_id=rid, request_status=rec['status'],
+                    start_called=False, schema_version=SCHEMA_VERSION)
+    if rec['status'] == 'COMPLETED':
+        return dict(status='ALREADY_COMPLETED', review_id=rid, request_status='COMPLETED',
+                    start_called=False, schema_version=SCHEMA_VERSION)
+    if expected_candidate_ref is not None and rec.get('candidate_ref') and rec['candidate_ref'] != expected_candidate_ref:
+        return dict(status='STALE_CANDIDATE_REJECTED', review_id=rid,
+                    stored_candidate=rec.get('candidate_ref'), expected_candidate=expected_candidate_ref,
+                    start_called=False, schema_version=SCHEMA_VERSION)
+    if rec.get('plan_revision') is not None and int(scope_version) < int(rec['plan_revision']):
+        return dict(status='STALE_PLAN_REVISION_REJECTED', review_id=rid,
+                    stored_plan_revision=rec.get('plan_revision'), incoming_scope_version=int(scope_version),
+                    start_called=False, schema_version=SCHEMA_VERSION)
+
+    bridge = ReviewBridge(ws, str(bridge_manifest))
+    if not (callable(getattr(bridge, 'lookup', None)) and callable(getattr(bridge, 'quiescent', None))
+            and callable(getattr(bridge, 'start', None))):
+        return dict(status='BLOCKED_UNVERIFIED_BRIDGE', review_id=rid,
+                    reason='bridge lacks lookup/quiescent/start contract',
+                    start_called=False, schema_version=SCHEMA_VERSION)
+
+    goal_id = rec['scope_key'].split(':', 1)[1] if ':' in rec['scope_key'] else rec['scope_key']
+    candidate = rec.get('candidate_ref') or rec.get('evidence_digest') or 'unpinned-candidate'
+
+    # Step 2: If already in-flight or RESULT_UNKNOWN, NEVER call bridge.start() — reconcile via lookup ONLY!
+    in_flight_states = ('PREPARED', 'STARTED', 'EXECUTING', 'EXISTS', 'RESULT_UNKNOWN', 'DISPATCHED')
+    if rec['status'] in in_flight_states:
+        try:
+            looked = bridge.lookup(rid)
+        except Exception as exc:  # noqa: BLE001
+            reconcile_review(home, rid, host_state='RESULT_UNKNOWN',
+                             detail=f'lookup_error:{exc.__class__.__name__}', now_iso=now_iso)
+            return dict(status='RESULT_UNKNOWN', review_id=rid, lookup_error=str(exc)[:200],
+                        start_called=False, schema_version=SCHEMA_VERSION)
+
+        if isinstance(looked, dict) and looked.get('status') == 'COMPLETED':
+            if not bridge.quiescent(looked):
+                reconcile_review(home, rid, host_state='RESULT_UNKNOWN', detail='lookup_not_quiescent', now_iso=now_iso)
+                return dict(status='NOT_QUIESCENT', review_id=rid, receipt=looked,
+                            start_called=False, schema_version=SCHEMA_VERSION)
+            if looked.get('candidate') and rec.get('candidate_ref') and looked['candidate'] != rec['candidate_ref']:
+                return dict(status='STALE_RECEIPT_REJECTED', review_id=rid,
+                            receipt_candidate=looked.get('candidate'), expected_candidate=rec.get('candidate_ref'),
+                            start_called=False, schema_version=SCHEMA_VERSION)
+            done = _record_receipt_objections_and_complete(home, pid, rid, candidate, looked, now_iso=now_iso)
+            done['reconciled_via_lookup'] = True
+            done['start_called'] = False
+            return done
+
+        if isinstance(looked, dict) and looked.get('status') == 'NOT_FOUND' and looked.get('verified_not_created') is True:
+            reconcile_review(home, rid, host_state='VERIFIED_NOT_CREATED',
+                             detail='host_confirmed_not_created', now_iso=now_iso)
+            if not allow_retry_after_verified_not_created:
+                return dict(status='VERIFIED_NOT_CREATED', review_id=rid, can_redispatch=True,
+                            start_called=False, schema_version=SCHEMA_VERSION)
+            # Fall through to controlled CAS claim for a new attempt!
+        else:
+            next_st = 'EXECUTING' if (isinstance(looked, dict) and looked.get('status') in ('RUNNING', 'STARTED', 'PENDING')) else 'RESULT_UNKNOWN'
+            reconcile_review(home, rid, host_state=next_st,
+                             detail='lookup_pending_no_duplicate_start', now_iso=now_iso)
+            return dict(status='RECONCILED_PENDING_NO_DUPLICATE_START', review_id=rid,
+                        request_status=next_st, receipt=looked, start_called=False,
+                        schema_version=SCHEMA_VERSION)
+
+    # Step 3: Atomic short-tx CAS claim BEFORE invoking bridge.start() (prevents concurrent double-start!).
+    con = connect(home, readonly=False)
+    try:
+        def cas_claim(c):
+            _require_schema_v2(c)
+            row = c.execute('SELECT * FROM review_requests WHERE review_id=?', (rid,)).fetchone()
+            if row is None:
+                return dict(claimed=False, reason='NOT_FOUND')
+            if row['mode'] == 'observe':
+                return dict(claimed=False, reason='OBSERVE_MODE_NO_DISPATCH')
+            if row['status'] == 'COMPLETED':
+                return dict(claimed=False, reason='ALREADY_COMPLETED')
+            if row['status'] not in ('DUE', 'NOT_DISPATCHED', 'VERIFIED_NOT_CREATED'):
+                return dict(claimed=False, reason='CONCURRENT_CLAIM_OR_IN_FLIGHT', current_status=row['status'])
+            new_attempt = int(row['attempt_no'] or 0) + 1
+            new_epoch = int(row['lease_epoch'] or 0) + 1
+            idem_key = f'{rid}:a{new_attempt}:p{int(scope_version)}'
+            cur = c.execute(
+                "UPDATE review_requests SET status='PREPARED', attempt_no=?, lease_epoch=?, "
+                "plan_revision=?, claimed_by=?, idempotency_key=?, updated_at=? "
+                "WHERE review_id=? AND status IN ('DUE', 'NOT_DISPATCHED', 'VERIFIED_NOT_CREATED') AND lease_epoch=?",
+                (new_attempt, new_epoch, int(scope_version), claimed_by, idem_key, now, rid, row['lease_epoch']),
+            )
+            if cur.rowcount != 1:
+                return dict(claimed=False, reason='CAS_RACE_LOST')
+            return dict(claimed=True, attempt_no=new_attempt, lease_epoch=new_epoch, idempotency_key=idem_key)
+        claim_res = write_tx(con, cas_claim)
+    finally:
+        con.close()
+
+    if not claim_res['claimed']:
+        return dict(
+            status=claim_res['reason'], review_id=rid,
+            current_status=claim_res.get('current_status'),
+            start_called=False, schema_version=SCHEMA_VERSION,
+        )
+
+    # Step 4: Execute bridge.start() OUTSIDE SQLite transaction with durable on_prepared callback.
+    prepared = []
+
+    def _on_prepared(prep_payload):
+        prepared.append(prep_payload)
+        reconcile_review(home, rid, host_state='STARTED',
+                         detail=f"prepared_attempt={claim_res['attempt_no']}", now_iso=now_iso)
+
+    try:
+        receipt = bridge.start(
+            {
+                'review_id': rid,
+                'attempt_no': claim_res['attempt_no'],
+                'idempotency_key': claim_res['idempotency_key'],
+                'candidate': candidate,
+                'scope': {'project': pid, 'goal_id': goal_id, 'version': scope_version},
+                'required_roles': list(required_roles),
+            },
+            on_prepared=_on_prepared,
+        )
+    except Exception as exc:  # noqa: BLE001
+        reconcile_review(home, rid, host_state='RESULT_UNKNOWN',
+                         detail=f'bridge_start_error:{exc.__class__.__name__}', now_iso=now_iso)
+        return dict(status='RESULT_UNKNOWN', review_id=rid, error=str(exc)[:200],
+                    prepared=len(prepared), start_called=True, schema_version=SCHEMA_VERSION)
+
+    if receipt is None or receipt.get('status') != 'COMPLETED':
+        reconcile_review(home, rid, host_state='RESULT_UNKNOWN', detail='bridge_incomplete_or_pending', now_iso=now_iso)
+        return dict(status='RESULT_UNKNOWN', review_id=rid, receipt=receipt,
+                    prepared=len(prepared), start_called=True, schema_version=SCHEMA_VERSION)
+
+    if not bridge.quiescent(receipt):
+        reconcile_review(home, rid, host_state='RESULT_UNKNOWN', detail='bridge_not_quiescent', now_iso=now_iso)
+        return dict(status='NOT_QUIESCENT', review_id=rid, receipt=receipt,
+                    start_called=True, schema_version=SCHEMA_VERSION)
+
+    done = _record_receipt_objections_and_complete(home, pid, rid, candidate, receipt, now_iso=now_iso)
+    done['start_called'] = True
+    done['attempt_no'] = claim_res['attempt_no']
+    return done

@@ -206,7 +206,7 @@ class TestCoordProjectionV2(unittest.TestCase):
     def test_identity_worktrees_cross_project_isolation_and_4_process_reads(self):
         init = self.cli('init')
         self.assertEqual(init['journal_mode'], 'wal')
-        self.assertEqual(init['schema_version'], 4)
+        self.assertEqual(init['schema_version'], 5)
         self.assertEqual(init['authority'], 'projection_only')
 
         pa = self.cli('register-project', '--root', str(self.repo_a), '--project-id', 'proj-alpha', '--alias', 'alpha')

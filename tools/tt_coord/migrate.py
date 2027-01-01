@@ -61,9 +61,9 @@ def migrate_v1_to_v2(home, *, backup_dir=None, _fault_after_copy=False):
         cur_ver = con.execute('PRAGMA user_version').fetchone()[0]
         if cur_ver == SCHEMA_VERSION:
             return dict(status='ALREADY_MIGRATED', schema_version=SCHEMA_VERSION, db=str(p))
-        if cur_ver in (2, 3):
+        if cur_ver in (2, 3, 4):
             return _migrate_additive_to_latest(con, p, from_ver=cur_ver, backup_dir=backup_dir)
-        require(cur_ver == 1, f'unsupported source schema user_version={cur_ver}; only v1/v2/v3 -> v{SCHEMA_VERSION} is supported')
+        require(cur_ver == 1, f'unsupported source schema user_version={cur_ver}; only v1/v2/v3/v4 -> v{SCHEMA_VERSION} is supported')
 
         backup_path = _backup_db(p, backup_dir=backup_dir)
         started_at = utc_now()
@@ -309,26 +309,83 @@ def migrate_v1_to_v2(home, *, backup_dir=None, _fault_after_copy=False):
         con.close()
 
 
+_V5_ADDITIVE_COLUMNS = (
+    ('agents', 'mode', "TEXT NOT NULL DEFAULT 'execution'"),
+    ('agents', 'model', 'TEXT'),
+    ('agents', 'worktree_id', 'TEXT'),
+    ('agents', 'heartbeat_at', 'TEXT'),
+    ('agents', 'read_only', 'INTEGER NOT NULL DEFAULT 0'),
+    ('coord_tasks', 'candidate_ref', 'TEXT'),
+    ('coord_tasks', 'verification_ref', 'TEXT'),
+    ('coord_tasks', 'verification_kind', 'TEXT'),
+    ('coord_tasks', 'verification_digest', 'TEXT'),
+    ('coord_tasks', 'verified_by', 'TEXT'),
+    ('decision_refs', 'trust_status', "TEXT NOT NULL DEFAULT 'VERIFIED_HUMAN'"),
+    ('decision_refs', 'approver', 'TEXT'),
+    ('decision_refs', 'principal', 'TEXT'),
+    ('decision_refs', 'decision_summary', 'TEXT'),
+    ('decision_refs', 'evidence_refs_json', "TEXT NOT NULL DEFAULT '[]'"),
+    ('review_requests', 'attempt_no', 'INTEGER NOT NULL DEFAULT 0'),
+    ('review_requests', 'plan_revision', 'INTEGER NOT NULL DEFAULT 1'),
+    ('review_requests', 'idempotency_key', 'TEXT'),
+    ('review_requests', 'child_sessions_json', "TEXT NOT NULL DEFAULT '[]'"),
+    ('review_requests', 'participants_json', "TEXT NOT NULL DEFAULT '[]'"),
+    ('mailbox_messages', 'parent_message_id', 'TEXT'),
+    ('mailbox_messages', 'correlation_id', 'TEXT'),
+    ('mailbox_messages', 'topic', 'TEXT'),
+    ('mailbox_messages', 'scope_level', 'TEXT'),
+    ('mailbox_messages', 'scope_ref', 'TEXT'),
+    ('mailbox_messages', 'severity', 'TEXT'),
+    ('mailbox_messages', 'visibility', "TEXT NOT NULL DEFAULT 'direct'"),
+    ('mailbox_messages', 'goal_id', 'TEXT'),
+    ('mailbox_messages', 'task_id', 'TEXT'),
+    ('mailbox_recipients', 'handling_status', "TEXT NOT NULL DEFAULT 'PENDING'"),
+    ('mailbox_recipients', 'handled_at', 'TEXT'),
+    ('mailbox_recipients', 'response_message_id', 'TEXT'),
+)
+
+
 def _migrate_additive_to_latest(con, p, *, from_ver, backup_dir=None):
-    """Additive backup-first forward migration from schema v2/v3 -> latest (v4)."""
+    """Additive backup-first forward migration from schema v2/v3/v4 -> latest (v5)."""
     backup_path = _backup_db(p, backup_dir=backup_dir)
     started_at = utc_now()
     schema_sql = SCHEMA_PATH.read_text(encoding='utf-8')
     cleaned_sql = '\n'.join(ln for ln in schema_sql.splitlines() if not ln.strip().startswith('--'))
     con.execute('BEGIN IMMEDIATE')
     try:
-        for stmt in cleaned_sql.split(';'):
-            s = stmt.strip()
-            if not s or s.upper().startswith('PRAGMA '):
-                continue
-            con.execute(s)
+        # 1. Create any new tables first (before adding columns/indexes that depend on them).
+        stmts = [s.strip() for s in cleaned_sql.split(';') if s.strip() and not s.strip().upper().startswith('PRAGMA ')]
+        for s in stmts:
+            if s.upper().startswith('CREATE TABLE'):
+                con.execute(s)
+        # 2. Add v5 additive columns idempotently.
+        added_cols = []
+        for tbl, col, ddl in _V5_ADDITIVE_COLUMNS:
+            existing_cols = {r[1] for r in con.execute(f'PRAGMA table_info({tbl})').fetchall()}
+            if col not in existing_cols:
+                con.execute(f'ALTER TABLE {tbl} ADD COLUMN {col} {ddl}')
+                added_cols.append(f'{tbl}.{col}')
+        # 3. Create any new indexes.
+        for s in stmts:
+            if not s.upper().startswith('CREATE TABLE'):
+                con.execute(s)
+        # 4. Quarantine pre-v5 APPROVED decision_refs rows as QUARANTINED_UNVERIFIED until re-verified (A2).
+        quarantined = 0
+        if from_ver < 5:
+            cur = con.execute(
+                "UPDATE decision_refs SET trust_status='QUARANTINED_UNVERIFIED' "
+                "WHERE status='APPROVED' AND trust_status='VERIFIED_HUMAN'"
+            )
+            quarantined = cur.rowcount
         fk_errs = con.execute('PRAGMA foreign_key_check').fetchall()
         require(not fk_errs, f'foreign_key_check failed after v{from_ver}->v{SCHEMA_VERSION} migration: {fk_errs}')
         finished_at = utc_now()
         con.execute(
             'INSERT INTO migration_log(from_version, to_version, status, backup_path, detail_json, started_at, finished_at) '
             'VALUES (?, ?, ?, ?, ?, ?, ?)',
-            (from_ver, SCHEMA_VERSION, 'OK', str(backup_path), json.dumps({'additive': True}), started_at, finished_at),
+            (from_ver, SCHEMA_VERSION, 'OK', str(backup_path),
+             json.dumps({'additive': True, 'added_columns': added_cols, 'quarantined_legacy_decisions': quarantined}),
+             started_at, finished_at),
         )
         con.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
         con.execute('COMMIT')
@@ -337,6 +394,8 @@ def _migrate_additive_to_latest(con, p, *, from_ver, backup_dir=None):
             from_version=from_ver,
             schema_version=SCHEMA_VERSION,
             backup_path=str(backup_path),
+            added_columns=added_cols,
+            quarantined_legacy_decisions=quarantined,
         )
     except BaseException:
         if con.in_transaction:

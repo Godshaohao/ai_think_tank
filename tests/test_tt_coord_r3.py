@@ -155,40 +155,60 @@ class TestCoordR3AndG3(unittest.TestCase):
                  '--next-state', 'SUBMITTED', '--owner-epoch', str(ep), '--owner-session', 's1')
         self.cli('coord-task', 'transition', '--project', 'proj-r3', '--task', 'T1',
                  '--next-state', 'VERIFYING', '--owner-epoch', str(ep), '--owner-session', 's1')
-        # DONE without verification_ref rejected
+        # DONE without verification_ref or with unbacked fake string rejected
         self.cli('coord-task', 'transition', '--project', 'proj-r3', '--task', 'T1',
                  '--next-state', 'DONE', '--owner-epoch', str(ep), '--owner-session', 's1', expect_code=2)
+        self.cli('coord-task', 'transition', '--project', 'proj-r3', '--task', 'T1',
+                 '--next-state', 'DONE', '--owner-epoch', str(ep), '--owner-session', 's1',
+                 '--verification-ref', 'verify:ac-1:pass', expect_code=2)
+        from tests._trusted_fixtures import make_verifier_receipt
+        vref = make_verifier_receipt(self.base, project_id='proj-r3', task_id='T1', owner_epoch=ep)
         done = self.cli('coord-task', 'transition', '--project', 'proj-r3', '--task', 'T1',
                         '--next-state', 'DONE', '--owner-epoch', str(ep), '--owner-session', 's1',
-                        '--verification-ref', 'verify:ac-1:pass')
+                        '--verification-ref', vref)
         self.assertEqual(done['unlocked_tasks'], ['T2'])
 
     def test_g3_decision_refs_read_only_projection_and_doc_alignment(self):
-        # APPROVED decision without approval_ref rejected
+        # APPROVED decision without trusted authorization rejected (anti-forgery A2)
         self.cli('decision-ref', 'project', '--project', 'proj-r3', '--decision-id', 'D1',
                  '--scope-level', 'project', '--scope-ref', 'proj-r3', '--revision', '1',
                  '--status', 'APPROVED', '--content-sha256', 'aaa',
                  '--authority-path', '/srv/records/D1.json', expect_code=2)
 
+        from tests._trusted_fixtures import make_trusted_approval
+        auth1, rec1, _ = make_trusted_approval(
+            self.base, self.repo, project_id='proj-r3', goal_id=None,
+            decision_id='D1', decision_text='Keep SQLite WAL local', version=1,
+            approval_ref='operator:op-1',
+        )
         ok = self.cli('decision-ref', 'project', '--project', 'proj-r3', '--decision-id', 'D1',
                       '--scope-level', 'project', '--scope-ref', 'proj-r3', '--revision', '1',
                       '--status', 'APPROVED', '--approval-ref', 'operator:op-1',
-                      '--content-sha256', 'aaa', '--authority-path', '/srv/records/D1.json')
+                      '--content-sha256', 'ignored-verified-from-file', '--authority-path', rec1,
+                      '--authorization', auth1)
         self.assertEqual(ok['status'], 'PROJECTED')
+        self.assertEqual(ok['trust_status'], 'VERIFIED_HUMAN')
         self.assertEqual(ok['authority'], 'reference_only')
 
         # Identical replay is UNCHANGED
         rep = self.cli('decision-ref', 'project', '--project', 'proj-r3', '--decision-id', 'D1',
                        '--scope-level', 'project', '--scope-ref', 'proj-r3', '--revision', '1',
                        '--status', 'APPROVED', '--approval-ref', 'operator:op-1',
-                       '--content-sha256', 'aaa', '--authority-path', '/srv/records/D1.json')
+                       '--content-sha256', 'ignored-verified-from-file', '--authority-path', rec1,
+                       '--authorization', auth1)
         self.assertEqual(rep['status'], 'UNCHANGED')
 
-        # Same (decision_id, revision) with different hash -> DECISION_CONFLICT
+        # Same (decision_id, revision) with different approved receipt content -> DECISION_CONFLICT
+        auth_b, rec_b, _ = make_trusted_approval(
+            self.base / 'alt', self.repo, project_id='proj-r3', goal_id=None,
+            decision_id='D1', decision_text='Different content for rev 1', version=1,
+            approval_ref='operator:op-2',
+        )
         conf = self.cli('decision-ref', 'project', '--project', 'proj-r3', '--decision-id', 'D1',
                         '--scope-level', 'project', '--scope-ref', 'proj-r3', '--revision', '1',
                         '--status', 'APPROVED', '--approval-ref', 'operator:op-2',
-                        '--content-sha256', 'bbb', '--authority-path', '/srv/records/D1.json', expect_code=2)
+                        '--content-sha256', 'bbb', '--authority-path', rec_b,
+                        '--authorization', auth_b, expect_code=2)
         self.assertEqual(conf['status'], 'DECISION_CONFLICT')
 
         # Verify G3 authority wording alignment across agent/skill/AGENTS docs

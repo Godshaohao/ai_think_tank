@@ -5,9 +5,103 @@ import {relative, resolve, isAbsolute} from 'node:path';
 
 const COORDINATION_FILES = new Set(['GOAL.md', 'PLAN.md', 'DISPATCH.md', 'DECISIONS.md']);
 const READ_TOOLS = new Set(['read', 'glob', 'grep', 'list', 'skill']);
+const READONLY_MCP_TOOLS = new Set([
+  'coord_panel_snapshot', 'coord_blackboard_list', 'coord_conflicts',
+  'coord_inbox', 'coord_objection_list', 'coord_task_list', 'coord_task_show',
+  'coord_events_query', 'coord_decisions', 'coord_review_list', 'coord_dag_status',
+  'coord_context_pack',
+]);
 const COORDINATION_TOOLS = new Set(['subagent', 'task', 'todowrite', 'todoread']);
 const SHELL_TOOLS = new Set(['bash', 'shell']);
+const WRITE_TOOLS = new Set(['write', 'edit', 'apply_patch']);
 const PATH_KEYS = ['path', 'filePath', 'file_path', 'target'];
+
+function isReadOnlyMcp(tool) {
+  if (typeof tool !== 'string') return false;
+  if (READONLY_MCP_TOOLS.has(tool)) return true;
+  const tail = tool.includes('__') ? tool.split('__').at(-1) : (tool.includes(':') ? tool.split(':').at(-1) : null);
+  return Boolean(tail && READONLY_MCP_TOOLS.has(tail));
+}
+
+export function assessMonitorMode(tool, args, {chiefMode = 'execution'} = {}) {
+  if (chiefMode !== 'monitor') return null;
+  if (READ_TOOLS.has(tool) || isReadOnlyMcp(tool)) {
+    return {allowed: true, code: 'MONITOR_READ_ALLOWED', chiefMode};
+  }
+  if (SHELL_TOOLS.has(tool) && readonlyDiagnostic(args)) {
+    return {allowed: true, code: 'MONITOR_READONLY_DIAG_ALLOWED', chiefMode};
+  }
+  return {
+    allowed: false,
+    code: 'MONITOR_READONLY_VIOLATION',
+    chiefMode,
+    tool,
+    reason: 'Monitor Chief runs in strict read-only mode; write, dispatch, shell mutation, ACK, review tick, and approval tools are prohibited.',
+  };
+}
+
+function pathsOverlap(a, b) {
+  if (!a || !b) return false;
+  return a === b || a.startsWith(b + '/') || b.startsWith(a + '/');
+}
+
+export function assessSharedWorktreeConflict(tool, args, workspace, {session = null, worktreeId = null, activeIntents = []} = {}) {
+  if (!worktreeId || !Array.isArray(activeIntents) || !activeIntents.length) return null;
+  const others = activeIntents.filter(it =>
+    it && it.status === 'ACTIVE' && it.worktree_id === worktreeId && it.owner_session !== session);
+  if (!others.length) return null;
+
+  if (WRITE_TOOLS.has(tool)) {
+    const rawPaths = directWritePaths(tool, args || {});
+    const canonical = [];
+    for (const p of rawPaths) {
+      const dest = destination(workspace, p);
+      if (!dest) {
+        return {
+          blocked: true,
+          code: 'UNSAFE_WRITE_PATH',
+          worktreeId,
+          path: p,
+          reason: 'Rejected symlink, path traversal, or non-canonical write path in shared worktree.',
+        };
+      }
+      canonical.push(dest);
+    }
+    for (const other of others) {
+      const oPaths = Array.isArray(other.paths) && other.paths.length ? other.paths : ['*'];
+      const overlaps = [];
+      for (const cp of canonical) {
+        if (oPaths.includes('*') || oPaths.some(op => pathsOverlap(cp, op))) overlaps.push(cp);
+      }
+      if (overlaps.length) {
+        return {
+          blocked: true,
+          code: 'SHARED_WORKTREE_WRITE_CONFLICT',
+          worktreeId,
+          overlappingPaths: [...new Set(overlaps)],
+          conflictTaskId: other.task_id ?? null,
+          conflictOwnerAgent: other.owner_agent ?? null,
+          conflictOwnerSession: other.owner_session ?? null,
+          resolutionOptions: ['wait_for_completion', 'negotiate_scope', 'use_separate_worktree', 'merge_later'],
+          reason: 'Canonical target path overlaps with another active writer in the same physical worktree.',
+        };
+      }
+    }
+    return {blocked: false, code: 'SHARED_WORKTREE_DISJOINT_ALLOWED', worktreeId};
+  }
+
+  if (SHELL_TOOLS.has(tool) && !readonlyDiagnostic(args)) {
+    return {
+      blocked: true,
+      code: 'SHARED_WORKTREE_SHELL_UNCONTROLLED',
+      worktreeId,
+      activeConflictTasks: others.map(o => o.task_id).filter(Boolean),
+      resolutionOptions: ['use_separate_worktree', 'wait_for_completion'],
+      reason: 'Uncontrolled shell execution cannot be safely path-isolated in a shared worktree with another active writer; use an isolated git worktree.',
+    };
+  }
+  return null;
+}
 
 export function safeRelativePath(path) {
   return typeof path === 'string' && path !== '' && !isAbsolute(path) && !/[\\\r\n\0]/.test(path)
@@ -75,14 +169,22 @@ function readonlyDiagnostic(args) {
   const [bin, ...operands] = command.split(' ');
   if (bin === 'pwd') return operands.length === 0;
   if (bin === 'git') {
-    return ['rev-parse', 'ls-files'].includes(operands[0])
+    return ['rev-parse', 'ls-files', 'status'].includes(operands[0])
       && operands.length === 1;
+  }
+  if (bin === 'python3' && operands[0] === '-B' && operands[1]?.endsWith('tools/tt')
+      && ['panel', 'doctor', 'status'].includes(operands[2])) {
+    return true;
   }
   return ['ls', 'cat', 'wc', 'stat', 'head', 'tail', 'sha256sum'].includes(bin)
     && operands.every(part => !part.startsWith('-'));
 }
 
-export function ownershipVerdict(state, session, {role, parentSession, tool, args, workspace}) {
+export function ownershipVerdict(state, session, {role, parentSession, tool, args, workspace, chiefMode = 'execution'}) {
+  if (chiefMode === 'monitor') {
+    const mon = assessMonitorMode(tool, args, {chiefMode});
+    return mon?.allowed ? {blocked: false, code: mon.code} : {blocked: true, code: 'MONITOR_READONLY_VIOLATION'};
+  }
   const rec = session && Object.hasOwn(state.sessions, session) ? state.sessions[session] : null;
   const task = rec && state.tasks[rec.task_id];
   const knownRole = rec?.agent === 'unknown' ? null : rec?.agent;

@@ -144,13 +144,15 @@ console.log('OK');
                            '--owner-agent', 'builder', '--owner-session', 'chief_3')['status'],
             'NOT_READY',
         )
+        from tests._trusted_fixtures import make_verifier_receipt
         for tid, sess, ep in (('T_PARSE', 'chief_1', c1['owner_epoch']), ('T_STORE', 'chief_2', c2['owner_epoch'])):
             for st in ('WORKING', 'SUBMITTED', 'VERIFYING'):
                 self.coord_cli('coord-task', 'transition', '--project', 'proj-ui', '--task', tid,
                                '--next-state', st, '--owner-epoch', str(ep), '--owner-session', sess)
+            vref = make_verifier_receipt(self.base, project_id='proj-ui', task_id=tid, owner_epoch=ep)
             self.coord_cli('coord-task', 'transition', '--project', 'proj-ui', '--task', tid,
                            '--next-state', 'DONE', '--owner-epoch', str(ep), '--owner-session', sess,
-                           '--verification-ref', f'verify:{tid}:pass')
+                           '--verification-ref', vref)
         c3 = self.coord_cli('coord-task', 'claim', '--project', 'proj-ui', '--task', 'T_INT',
                             '--owner-agent', 'builder', '--owner-session', 'chief_3')
         self.assertEqual(c3['status'], 'CLAIMED')

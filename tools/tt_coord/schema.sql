@@ -1,7 +1,7 @@
--- Canonical SQLite schema for AI Think Tank Coordination Runtime (R2.1–R6 + P5 Experiments: Schema v4).
+-- Canonical SQLite schema for AI Think Tank Coordination Runtime (R2.1–R6 + P5 + v1.4 Monitor/Blackboard: Schema v5).
 -- Shared contract for current Python stdlib implementation and future Rust (rusqlite/sqlx-sqlite) port.
 -- Local filesystem ONLY (WAL mode). Do NOT place on NFS or network filesystems.
--- PRAGMA user_version = 4
+-- PRAGMA user_version = 5
 
 PRAGMA foreign_keys = ON;
 
@@ -53,8 +53,13 @@ CREATE TABLE IF NOT EXISTS agents (
     agent_instance_id TEXT NOT NULL,
     alias TEXT,
     role TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'execution',
+    model TEXT,
+    worktree_id TEXT,
     host_instance_id TEXT,
     status TEXT NOT NULL DEFAULT 'UNKNOWN',
+    read_only INTEGER NOT NULL DEFAULT 0,
+    heartbeat_at TEXT,
     last_seen TEXT,
     source_id TEXT,
     source TEXT NOT NULL DEFAULT 'projection',
@@ -232,6 +237,11 @@ CREATE TABLE IF NOT EXISTS coord_tasks (
     write_paths_json TEXT NOT NULL DEFAULT '[]',
     lease_expires_at TEXT,
     claim_receipt_id TEXT,
+    candidate_ref TEXT,
+    verification_ref TEXT,
+    verification_kind TEXT,
+    verification_digest TEXT,
+    verified_by TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (project_id, task_id),
@@ -260,7 +270,12 @@ CREATE TABLE IF NOT EXISTS decision_refs (
     scope_ref TEXT NOT NULL,
     revision INTEGER NOT NULL,
     status TEXT NOT NULL,
+    trust_status TEXT NOT NULL DEFAULT 'VERIFIED_HUMAN',
     approval_ref TEXT,
+    approver TEXT,
+    principal TEXT,
+    decision_summary TEXT,
+    evidence_refs_json TEXT NOT NULL DEFAULT '[]',
     supersedes TEXT,
     content_sha256 TEXT NOT NULL,
     authority_path TEXT NOT NULL,
@@ -282,6 +297,11 @@ CREATE TABLE IF NOT EXISTS review_requests (
     disposition TEXT,
     claimed_by TEXT,
     lease_epoch INTEGER NOT NULL DEFAULT 0,
+    attempt_no INTEGER NOT NULL DEFAULT 0,
+    plan_revision INTEGER NOT NULL DEFAULT 1,
+    idempotency_key TEXT,
+    child_sessions_json TEXT NOT NULL DEFAULT '[]',
+    participants_json TEXT NOT NULL DEFAULT '[]',
     slot_key TEXT,
     detail_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
@@ -316,12 +336,21 @@ CREATE INDEX IF NOT EXISTS idx_coord_tasks_state ON coord_tasks(project_id, stat
 CREATE INDEX IF NOT EXISTS idx_write_intents_wt ON write_intents(project_id, worktree_id, status);
 CREATE INDEX IF NOT EXISTS idx_review_req_proj_status ON review_requests(project_id, status, updated_at);
 
--- R4 (G2/G4): SQLite Mailbox, Objections, Decision Sync Outbox (no file Mailbox dual-write)
+-- R4/v1.4 (G2/G4 + Blackboard): SQLite Mailbox, Blackboard Projection, Objections, Decision Outbox
 CREATE TABLE IF NOT EXISTS mailbox_messages (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     message_id TEXT NOT NULL UNIQUE,
     project_id TEXT NOT NULL,
     thread_id TEXT,
+    parent_message_id TEXT,
+    correlation_id TEXT,
+    topic TEXT,
+    scope_level TEXT,
+    scope_ref TEXT,
+    severity TEXT,
+    visibility TEXT NOT NULL DEFAULT 'direct',
+    goal_id TEXT,
+    task_id TEXT,
     kind TEXT NOT NULL,
     sender_instance TEXT NOT NULL,
     sender_role TEXT NOT NULL,
@@ -340,12 +369,54 @@ CREATE TABLE IF NOT EXISTS mailbox_recipients (
     message_id TEXT NOT NULL,
     recipient_instance TEXT NOT NULL,
     delivery_status TEXT NOT NULL DEFAULT 'PENDING',
+    handling_status TEXT NOT NULL DEFAULT 'PENDING',
     acked_at TEXT,
+    handled_at TEXT,
+    response_message_id TEXT,
     ack_note TEXT,
     created_at TEXT NOT NULL,
     PRIMARY KEY (project_id, message_id, recipient_instance),
     FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE RESTRICT,
     FOREIGN KEY (message_id) REFERENCES mailbox_messages(message_id) ON DELETE RESTRICT
+);
+
+CREATE TABLE IF NOT EXISTS decision_outbox (
+    outbox_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    decision_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    content_sha256 TEXT NOT NULL,
+    targets_json TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PENDING',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    delivered_at TEXT,
+    FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE RESTRICT
+);
+
+CREATE TABLE IF NOT EXISTS recovery_requests (
+    recovery_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    goal_id TEXT,
+    task_id TEXT,
+    session_id TEXT NOT NULL,
+    dispatch_id TEXT,
+    owner_epoch INTEGER NOT NULL DEFAULT 0,
+    worktree_id TEXT,
+    recovery_mode TEXT NOT NULL DEFAULT 'manual',
+    failure_category TEXT NOT NULL,
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'WAIT_APPROVAL',
+    approval_ref TEXT,
+    approver TEXT,
+    new_session_id TEXT,
+    strategy TEXT,
+    reason TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE RESTRICT
 );
 
 CREATE TABLE IF NOT EXISTS objections (
@@ -455,3 +526,7 @@ CREATE TABLE IF NOT EXISTS experiment_candidates (
 
 CREATE INDEX IF NOT EXISTS idx_experiments_proj ON experiments(project_id, status);
 CREATE INDEX IF NOT EXISTS idx_exp_candidates_exp ON experiment_candidates(experiment_id, status);
+CREATE INDEX IF NOT EXISTS idx_mailbox_msg_vis ON mailbox_messages(project_id, visibility, seq);
+CREATE INDEX IF NOT EXISTS idx_mailbox_msg_topic ON mailbox_messages(project_id, topic, seq);
+CREATE INDEX IF NOT EXISTS idx_recovery_req_proj ON recovery_requests(project_id, status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_decision_outbox_proj ON decision_outbox(project_id, status);

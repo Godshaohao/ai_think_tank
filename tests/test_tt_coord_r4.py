@@ -131,40 +131,36 @@ class TestCoordR4MailboxMcp(unittest.TestCase):
         self.assertEqual(self.cli('review', 'issues', '--project', 'proj-a', '--open')['objections'], [])
 
     def test_g4_human_correction_sync_across_chiefs_and_supersedes(self):
-        approvals = self.base / 'approvals'
-        approvals.mkdir(mode=0o700)
-        d1 = approvals / 'D-mem-v1.json'
-        d1.write_text(json.dumps({
-            'schema_version': 1, 'approved': True, 'minutes_revision': 1,
-            'scope': {'project': 'proj-a', 'principal': 'owner', 'goal_id': 'G1', 'version': 1},
-            'decision': {
-                'decision_id': 'D-mem-v1', 'review_id': 'R-1',
-                'decision': 'Legacy memory note', 'approver': 'owner',
-                'approval_ref': 'operator:apr-1', 'effective_version': 1,
-                'supersedes': None,
-            },
-        }), encoding='utf-8')
-        d2 = approvals / 'D-mem-v2.json'
-        d2.write_text(json.dumps({
-            'schema_version': 1, 'approved': True, 'minutes_revision': 2,
-            'scope': {'project': 'proj-a', 'principal': 'owner', 'goal_id': 'G1', 'version': 2},
-            'decision': {
-                'decision_id': 'D-mem-v2', 'review_id': 'R-2',
-                'decision': 'Do NOT enforce memory admission quotas',
-                'approver': 'owner', 'approval_ref': 'operator:apr-2',
-                'effective_version': 2, 'supersedes': 'D-mem-v1',
-            },
-        }), encoding='utf-8')
+        from tests._trusted_fixtures import make_trusted_approval
+        rdir = self.base / 'rr_records_proj_a'
+        adir = self.base / 'rr_approvals_proj_a'
+        auth1, d1, _ = make_trusted_approval(
+            self.base, self.repo_a, project_id='proj-a', goal_id=None,
+            decision_id='D-mem-v1', decision_text='Legacy memory note',
+            version=1, review_id='R-1', approval_ref='operator:apr-1',
+            records_dir=rdir, approval_dir=adir,
+        )
+        # Approve D-mem-v2 superseding D-mem-v1 in the same project scope (via real review_records API)
+        auth2, d2, _ = make_trusted_approval(
+            self.base, self.repo_a, project_id='proj-a', goal_id=None,
+            decision_id='D-mem-v2', decision_text='Do NOT enforce memory admission quotas',
+            version=1, supersedes='D-mem-v1', review_id='R-2', approval_ref='operator:apr-2',
+            records_dir=rdir, approval_dir=adir,
+        )
 
-        r1 = self.cli('decision-ref', 'sync', '--project', 'proj-a', '--scope-level', 'project', '--approval-file', str(d1))
+        r1 = self.cli('decision-ref', 'sync', '--project', 'proj-a', '--scope-level', 'project',
+                      '--approval-file', str(d1), '--authorization', auth1)
         self.assertEqual(r1['status'], 'PROJECTED')
-        r2 = self.cli('decision-ref', 'sync', '--project', 'proj-a', '--scope-level', 'project', '--approval-file', str(d2))
+        r2 = self.cli('decision-ref', 'sync', '--project', 'proj-a', '--scope-level', 'project',
+                      '--approval-file', str(d2), '--authorization', auth2)
         self.assertEqual(r2['status'], 'PROJECTED')
 
         # Replay is idempotent (no duplicate messages)
-        r2_rep = self.cli('decision-ref', 'sync', '--project', 'proj-a', '--scope-level', 'project', '--approval-file', str(d2))
+        r2_rep = self.cli('decision-ref', 'sync', '--project', 'proj-a', '--scope-level', 'project',
+                          '--approval-file', str(d2), '--authorization', auth2)
         self.assertEqual(r2_rep['status'], 'UNCHANGED')
-        self.assertEqual(r2_rep['notification']['status'], 'IDEMPOTENT_REPLAY')
+        self.assertEqual(len(self.cli('mail', 'inbox', '--project', 'proj-a', '--recipient', 'chief_c',
+                                      '--kind', 'DECISION_UPDATE')['messages']), 2)
 
         # D-mem-v1 is now SUPERSEDED, D-mem-v2 is APPROVED
         decs = {d['decision_id']: d['status'] for d in self.cli('decision-ref', 'list', '--project', 'proj-a')['decisions']}
@@ -178,9 +174,10 @@ class TestCoordR4MailboxMcp(unittest.TestCase):
         self.assertEqual(self.cli('mail', 'inbox', '--project', 'proj-b', '--recipient', 'chief_other')['messages'], [])
 
         # Unapproved draft rejected
-        draft = approvals / 'draft.json'
+        draft = adir / 'draft.json'
         draft.write_text(json.dumps({'approved': False, 'decision': {'decision_id': 'D-bad'}}))
-        self.cli('decision-ref', 'sync', '--project', 'proj-a', '--approval-file', str(draft), expect_code=2)
+        self.cli('decision-ref', 'sync', '--project', 'proj-a', '--approval-file', str(draft),
+                 '--authorization', auth1, expect_code=2)
 
     def test_mcp_stdio_jsonrpc_same_api_and_privilege_boundaries(self):
         requests = [
@@ -255,8 +252,8 @@ class TestCoordR4MailboxMcp(unittest.TestCase):
             if s and not s.upper().startswith('PRAGMA '):
                 con.execute(s)
         for tbl in ('mailbox_recipients', 'mailbox_messages', 'objections', 'context_packs', 'eval_runs',
-                    'experiment_candidates', 'experiments'):
-            con.execute(f'DROP TABLE {tbl}')
+                    'experiment_candidates', 'experiments', 'decision_outbox', 'recovery_requests'):
+            con.execute(f'DROP TABLE IF EXISTS {tbl}')
         con.execute('PRAGMA user_version = 2')
         con.commit()
         con.close()
@@ -267,7 +264,7 @@ class TestCoordR4MailboxMcp(unittest.TestCase):
         out = json.loads(p.stdout)
         self.assertEqual(out['status'], 'MIGRATED')
         self.assertEqual(out['from_version'], 2)
-        self.assertEqual(out['schema_version'], 4)
+        self.assertEqual(out['schema_version'], 5)
         self.assertTrue(Path(out['backup_path']).is_file())
 
 

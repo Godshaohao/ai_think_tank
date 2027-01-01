@@ -20,9 +20,12 @@ NETWORK_FS_TYPES = frozenset({
 
 SAFE_ENV_WHITELIST = (
     'TT_COORD_HOME',
+    'TT_COORD_PROJECT',
+    'TT_WORKTREE_ID',
     'TT_STATE_HOME',
     'TT_BUILD_HOME',
     'THINKTANK_RUNTIME_MODE',
+    'THINKTANK_CHIEF_MODE',
     'THINKTANK_TASK_GUARD_MODE',
     'THINKTANK_TASK_UNBOUND_POLICY',
     'THINKTANK_STRICT_ORCHESTRATION',
@@ -44,11 +47,13 @@ SAFE_ENV_WHITELIST = (
 )
 
 VALID_RUNTIME_MODES = ('disabled', 'observe', 'enforce')
-VALID_GUARD_MODES = ('observe', 'enforce')
+VALID_GUARD_MODES = ('off', 'observe', 'enforce')
 VALID_TASK_MODES = ('light', 'strict', 'disabled', 'observe', 'enforce')
 VALID_RECOVERY_MODES = ('off', 'observe', 'manual', 'auto')
 VALID_REVIEW_MODES = ('observe', 'manual', 'auto', 'enforce')
 VALID_CODE_MODES = ('off', 'readonly', 'controlled')
+VALID_CHIEF_MODES = ('execution', 'monitor', 'coordination')
+_SYSTEM_UID = Path('/').stat().st_uid
 
 
 def utc_now():
@@ -246,8 +251,30 @@ def load_project_config(workspace_root):
     return dict(found=True, path=str(cfg_path), config=merged)
 
 
-def check_private_local_dir(path, *, _override_fstype=None):
-    """Inspect a candidate local root without modifying it (read-only)."""
+def _ancestor_symlink_issues(p: Path):
+    """Detect symlinks on p or any existing ancestor without following symlinks."""
+    issues = []
+    cur = p
+    visited = set()
+    while str(cur) not in visited:
+        visited.add(str(cur))
+        try:
+            st = os.lstat(cur)
+            if stat.S_ISLNK(st.st_mode):
+                issues.append(f'ANCESTOR_SYMLINK:{cur}')
+        except FileNotFoundError:
+            pass
+        if cur == cur.parent:
+            break
+        cur = cur.parent
+    return issues
+
+
+def check_local_parent_dir(path, *, _override_fstype=None):
+    """Validate an approved local parent directory (allows sticky root-owned /var/tmp or private self-owned dir).
+
+    Never chmods or modifies the parent directory. Rejects symlinks, NFS/network mounts, and foreign non-sticky dirs.
+    """
     p = Path(path)
     issues = []
     if not p.is_absolute():
@@ -256,6 +283,59 @@ def check_private_local_dir(path, *, _override_fstype=None):
         issues.append('PATH_TRAVERSAL')
     if p.is_symlink():
         issues.append('IS_SYMLINK')
+    else:
+        issues.extend(_ancestor_symlink_issues(p))
+    mount = detect_mount(p, _override_fstype=_override_fstype)
+    if not mount['is_local']:
+        issues.append(f"NETWORK_OR_UNTRUSTED_FS:{mount['fstype']}")
+    exists = p.exists()
+    kind = 'MISSING'
+    uid_ok = True
+    mode_ok = True
+    if exists:
+        st = os.lstat(p)
+        if not stat.S_ISDIR(st.st_mode):
+            issues.append('NOT_A_DIRECTORY')
+            kind = 'NOT_DIR'
+        else:
+            is_sticky_public = st.st_uid in (0, _SYSTEM_UID) and bool(st.st_mode & stat.S_ISVTX)
+            is_self_private = st.st_uid == os.getuid() and not (st.st_mode & 0o022)
+            if is_sticky_public:
+                kind = 'STICKY_PUBLIC_PARENT'
+            elif is_self_private:
+                kind = 'PRIVATE_USER_PARENT'
+            else:
+                kind = 'UNSAFE_PARENT'
+                if st.st_uid != os.getuid():
+                    uid_ok = False
+                    issues.append(f'FOREIGN_OWNER_UID:{st.st_uid}')
+                if st.st_mode & 0o022:
+                    mode_ok = False
+                    issues.append(f'PERMISSIONS_TOO_OPEN:{oct(st.st_mode & 0o7777)}')
+    return dict(
+        path=str(p),
+        exists=exists,
+        kind=kind,
+        mount=mount,
+        uid_ok=uid_ok,
+        mode_ok=mode_ok,
+        ok=len(issues) == 0,
+        issues=issues,
+    )
+
+
+def check_private_local_dir(path, *, _override_fstype=None):
+    """Inspect a candidate private local state directory (must be 0700 owned by current UID, no symlinks, local FS)."""
+    p = Path(path)
+    issues = []
+    if not p.is_absolute():
+        issues.append('NOT_ABSOLUTE')
+    if '..' in p.parts:
+        issues.append('PATH_TRAVERSAL')
+    if p.is_symlink():
+        issues.append('IS_SYMLINK')
+    else:
+        issues.extend(_ancestor_symlink_issues(p))
     mount = detect_mount(p, _override_fstype=_override_fstype)
     if not mount['is_local']:
         issues.append(f"NETWORK_OR_UNTRUSTED_FS:{mount['fstype']}")
@@ -280,4 +360,143 @@ def check_private_local_dir(path, *, _override_fstype=None):
         mode_ok=mode_ok,
         ok=len(issues) == 0,
         issues=issues,
+    )
+
+
+def resolve_workspace_identity(workspace_root):
+    """Resolve canonical workspace root, git common-dir key, and deterministic worktree_id."""
+    ws = Path(workspace_root).resolve(strict=True)
+    ws_hash = hashlib.sha256(str(ws).encode('utf-8')).hexdigest()[:16]
+    git_common = None
+    git_dir = None
+    try:
+        out = subprocess.check_output(
+            ['git', '-C', str(ws), 'rev-parse', '--path-format=absolute', '--git-common-dir', '--git-dir'],
+            stderr=subprocess.DEVNULL, text=True, timeout=5,
+        ).splitlines()
+        if len(out) >= 2:
+            git_common = str(Path(out[0].strip()).resolve())
+            git_dir = str(Path(out[1].strip()).resolve())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    worktree_id = f"wt-{hashlib.sha256(git_dir.encode('utf-8')).hexdigest()[:12]}" if git_dir else f'wt-{ws_hash}'
+    common_project_fallback = f"ws-{ws_hash}"
+    return dict(
+        workspace=str(ws),
+        ws_hash=ws_hash,
+        git_common_dir=git_common,
+        git_dir=git_dir,
+        worktree_id=worktree_id,
+        default_project_slug=common_project_fallback,
+    )
+
+
+def compute_runtime_state_dir(workspace_root, *, state_home=None, project_id=None, worktree_id=None):
+    """Exact cross-language equivalent of runtime.mjs `resolveRuntimeStatePath`."""
+    ws = Path(workspace_root).resolve(strict=True)
+    ws_hash = hashlib.sha256(str(ws).encode('utf-8')).hexdigest()[:16]
+    if state_home and str(state_home).strip():
+        base = Path(str(state_home).strip())
+        valid_re = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$')
+        pid = project_id if (project_id and valid_re.match(str(project_id))) else f'ws-{ws_hash}'
+        wid = worktree_id if (worktree_id and valid_re.match(str(worktree_id))) else f'wt-{ws_hash}'
+        return str(base / 'projects' / pid / 'worktrees' / wid)
+    return str(ws / '.thinktank' / 'runtime-v2')
+
+
+def resolve_effective_config(*, workspace=None, cli_overrides=None, env=None, _override_fstype=None):
+    """Single deterministic config resolver shared by setup, start, doctor, runtime, coord, and build (A1).
+
+    Precedence: trusted operator CLI overrides > explicit env vars > project .thinktank/config.toml > safe defaults.
+    Explicitly detects and reports configuration conflicts rather than silently swallowing them.
+    """
+    e = dict(os.environ) if env is None else dict(env)
+    cli = dict(cli_overrides or {})
+    ws = Path(workspace).resolve() if workspace else Path.cwd().resolve()
+    ws_ident = resolve_workspace_identity(ws) if ws.exists() else {
+        'workspace': str(ws), 'ws_hash': hashlib.sha256(str(ws).encode('utf-8')).hexdigest()[:16],
+        'git_common_dir': None, 'git_dir': None, 'worktree_id': None, 'default_project_slug': None,
+    }
+
+    proj_cfg_info = {'found': False, 'path': str(ws / '.thinktank' / 'config.toml'), 'config': default_project_config()}
+    cfg_error = None
+    try:
+        if ws.exists():
+            proj_cfg_info = load_project_config(ws)
+    except Exception as exc:  # noqa: BLE001
+        cfg_error = str(exc)
+    cfg = proj_cfg_info['config'] or default_project_config()
+
+    conflicts = []
+    if cfg_error:
+        conflicts.append(f'PROJECT_CONFIG_INVALID:{cfg_error}')
+
+    # Project ID resolution & explicit conflict detection
+    cli_pid = cli.get('project_id')
+    env_pid = e.get('TT_COORD_PROJECT') or None
+    cfg_pid = cfg.get('project', {}).get('id') if isinstance(cfg, dict) else None
+    if cli_pid and env_pid and cli_pid != env_pid:
+        conflicts.append(f'PROJECT_ID_CONFLICT:cli={cli_pid}!=env={env_pid}')
+    if env_pid and cfg_pid and env_pid != cfg_pid:
+        conflicts.append(f'PROJECT_ID_CONFLICT:env={env_pid}!=config={cfg_pid}')
+    project_id = cli_pid or env_pid or cfg_pid
+
+    worktree_id = cli.get('worktree_id') or e.get('TT_WORKTREE_ID') or ws_ident.get('worktree_id')
+
+    strict_legacy = str(e.get('THINKTANK_STRICT_ORCHESTRATION', '')).lower() in ('1', 'true')
+    def _pick(key, env_key, cfg_sec, valid_vals, default_val):
+        c_val = cli.get(key)
+        e_val = e.get(env_key) or None
+        f_val = cfg.get(cfg_sec, {}).get('mode') if proj_cfg_info['found'] else None
+        val = c_val or e_val or f_val or default_val
+        if val not in valid_vals:
+            conflicts.append(f'INVALID_MODE:{key}={val}')
+        return val
+
+    runtime_mode = _pick('runtime_mode', 'THINKTANK_RUNTIME_MODE', 'runtime', VALID_RUNTIME_MODES, 'disabled')
+    ownership_default = 'enforce' if strict_legacy else 'observe'
+    ownership_mode = _pick('ownership_mode', 'THINKTANK_OWNERSHIP_MODE', 'ownership', VALID_GUARD_MODES, ownership_default)
+    dispatch_default = 'enforce' if strict_legacy else 'observe'
+    dispatch_guard_mode = _pick('dispatch_guard_mode', 'THINKTANK_DISPATCH_GUARD_MODE', 'dispatch_guard', VALID_GUARD_MODES, dispatch_default)
+    recovery_default = 'auto' if (strict_legacy and e.get('THINKTANK_RECOVERY_CONFIG')) else 'manual'
+    recovery_mode = _pick('recovery_mode', 'THINKTANK_RECOVERY_MODE', 'recovery', VALID_RECOVERY_MODES, recovery_default)
+    review_mode = _pick('review_mode', 'THINKTANK_REVIEW_MODE', 'review', VALID_REVIEW_MODES, 'observe')
+    code_mode = _pick('code_mode', 'THINKTANK_CODE_MODE', 'code_mode', VALID_CODE_MODES, 'readonly')
+    chief_mode = cli.get('chief_mode') or e.get('THINKTANK_CHIEF_MODE') or 'execution'
+    if chief_mode not in VALID_CHIEF_MODES:
+        conflicts.append(f'INVALID_MODE:chief_mode={chief_mode}')
+
+    coord_home_val = cli.get('coord_home') or e.get('TT_COORD_HOME') or str(Path.home() / '.tt-coord')
+    state_home_val = cli.get('state_home') or e.get('TT_STATE_HOME') or None
+    build_home_val = cli.get('build_home') or e.get('TT_BUILD_HOME') or None
+
+    runtime_dir = compute_runtime_state_dir(
+        ws, state_home=state_home_val, project_id=project_id, worktree_id=worktree_id,
+    ) if ws.exists() else (str(Path(state_home_val) / 'projects') if state_home_val else str(ws / '.thinktank' / 'runtime-v2'))
+
+    return dict(
+        schema_version=1,
+        workspace=str(ws),
+        workspace_identity=ws_ident,
+        project_id=project_id,
+        worktree_id=worktree_id,
+        project_config=proj_cfg_info,
+        homes=dict(
+            coord_home=coord_home_val,
+            state_home=state_home_val,
+            build_home=build_home_val,
+            runtime_dir=runtime_dir,
+        ),
+        modes=dict(
+            runtime=runtime_mode,
+            ownership=ownership_mode,
+            dispatch_guard=dispatch_guard_mode,
+            recovery=recovery_mode,
+            review=review_mode,
+            code_mode=code_mode,
+            chief_mode=chief_mode,
+            strict_legacy=strict_legacy,
+        ),
+        conflicts=conflicts,
+        ok=len(conflicts) == 0,
     )

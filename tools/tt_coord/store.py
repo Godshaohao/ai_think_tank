@@ -20,7 +20,7 @@ import uuid
 from tt_build.project import digest, ident, require
 from tt_build.state import local, private
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 SCHEMA_PATH = Path(__file__).resolve().parent / 'schema.sql'
 DB_FILENAME = 'coord.sqlite'
 DEFAULT_BUSY_TIMEOUT_MS = 5000

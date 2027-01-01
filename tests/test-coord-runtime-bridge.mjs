@@ -25,18 +25,21 @@ const ttCoord = (...args) => JSON.parse(execFileSync('python3', ['-B', TT, 'coor
 ttCoord('init');
 ttCoord('register-project', '--root', ws, '--project-id', 'proj-bridge');
 
-// Seed an authoritative approved decision via review_records format -> decision-ref sync
-const aprPath = join(base, 'D-bridge-1.json');
-writeFileSync(aprPath, JSON.stringify({
-  schema_version: 1, approved: true, minutes_revision: 1,
-  scope: {project: 'proj-bridge', principal: 'owner', goal_id: 'G1', version: 1},
-  decision: {
-    decision_id: 'D-bridge-1', review_id: 'R-1',
-    decision: 'Keep SQLite WAL on local disk',
-    approver: 'owner', approval_ref: 'operator:op-100', effective_version: 1,
-  },
-}));
-ttCoord('decision-ref', 'sync', '--project', 'proj-bridge', '--scope-level', 'project', '--approval-file', aprPath);
+// Seed an authoritative approved decision via real review_records API -> decision-ref sync
+const seedInfo = JSON.parse(execFileSync('python3', ['-B', '-c', `
+import json, sys
+from pathlib import Path
+sys.path.insert(0, ${JSON.stringify(REPO_ROOT)})
+from tests._trusted_fixtures import make_trusted_approval
+auth, apr, _ = make_trusted_approval(
+    Path(${JSON.stringify(base)}), Path(${JSON.stringify(ws)}),
+    project_id='proj-bridge', goal_id=None, decision_id='D-bridge-1',
+    decision_text='Keep SQLite WAL on local disk', version=1, approval_ref='operator:op-100',
+)
+print(json.dumps({'auth': auth, 'apr': apr}))
+`], {env: gitEnv, encoding: 'utf8'}));
+ttCoord('decision-ref', 'sync', '--project', 'proj-bridge', '--scope-level', 'project',
+  '--approval-file', seedInfo.apr, '--authorization', seedInfo.auth);
 ttCoord('objection', 'raise', '--project', 'proj-bridge', '--objection-id', 'obj-b1',
   '--role', 'challenger', '--session', 'ch_1', '--severity', 'BLOCKING',
   '--claim', 'Watch WAL growth', '--evidence-ref', 'ev:wal', '--minimal-check', 'check wal');

@@ -27,6 +27,7 @@ from .mailbox import (
     OBJECTION_DISPOSITIONS,
     OBJECTION_SEVERITIES,
     ack_message,
+    flush_decision_outbox,
     inbox,
     list_objections,
     raise_objection,
@@ -40,6 +41,7 @@ from .migrate import migrate_v1_to_v2
 from .review_scheduler import (
     TRIGGER_TYPES,
     dispatch_review_via_bridge,
+    promote_observe_review,
     reconcile_review,
     review_due_status,
     review_list,
@@ -64,6 +66,7 @@ from .store import (
     task_show,
 )
 from .tasks import (
+    check_write_conflicts,
     claim_coord_task,
     dag_status,
     declare_write_intent,
@@ -71,6 +74,7 @@ from .tasks import (
     project_decision_ref,
     register_coord_task,
     transition_coord_task,
+    update_task_scope,
 )
 
 ERROR_STATUSES = {
@@ -160,7 +164,7 @@ def parse_coord_args(argv):
 
     # R3 opt-in atomic coordination task / DAG / write_intent
     ct = actions.add_parser('coord-task', allow_abbrev=False)
-    ct.add_argument('sub', choices=['register', 'claim', 'transition', 'dag', 'intent'])
+    ct.add_argument('sub', choices=['register', 'claim', 'transition', 'dag', 'intent', 'scope-update', 'conflicts'])
     ct.add_argument('--project', required=True)
     ct.add_argument('--task', default=None)
     ct.add_argument('--goal', default=None)
@@ -173,28 +177,31 @@ def parse_coord_args(argv):
     ct.add_argument('--owner-epoch', type=int, default=None)
     ct.add_argument('--next-state', default=None)
     ct.add_argument('--verification-ref', default=None)
+    ct.add_argument('--candidate-ref', default=None)
     ct.add_argument('--lease-seconds', type=int, default=600)
     ct.add_argument('--claim-receipt-id', default=None)
 
     # G3 read-only decision_refs projection (authoritative record stays in review_records.py)
     dr = actions.add_parser('decision-ref', allow_abbrev=False)
-    dr.add_argument('sub', choices=['project', 'list', 'sync'])
+    dr.add_argument('sub', choices=['project', 'list', 'sync', 'flush-outbox'])
     dr.add_argument('--project', required=True)
     dr.add_argument('--decision-id', default=None)
-    dr.add_argument('--scope-level', choices=['goal', 'project', 'task'], default='goal')
+    dr.add_argument('--scope-level', choices=['goal', 'project', 'task'], default=None)
     dr.add_argument('--scope-ref', default=None)
     dr.add_argument('--revision', type=int, default=1)
-    dr.add_argument('--status', choices=['DRAFT', 'APPROVED', 'SUPERSEDED', 'REVOKED'], default='APPROVED')
+    dr.add_argument('--status', choices=['DRAFT', 'PROPOSAL', 'APPROVED', 'SUPERSEDED', 'REVOKED'], default='APPROVED')
     dr.add_argument('--approval-ref', default=None)
     dr.add_argument('--supersedes', default=None)
     dr.add_argument('--content-sha256', default=None)
     dr.add_argument('--authority-path', default=None)
     dr.add_argument('--approval-file', default=None)
+    dr.add_argument('--authorization', default=None)
+    dr.add_argument('--workspace', default=None)
     dr.add_argument('--notify-chief', action='append', default=[])
 
     # G1 deterministic review scheduler (default mode: observe; reuses Goal V2 review_gate semantics)
     rv = actions.add_parser('review', allow_abbrev=False)
-    rv.add_argument('sub', choices=['due', 'status', 'tick', 'list', 'show', 'reconcile', 'issues', 'dispatch'])
+    rv.add_argument('sub', choices=['due', 'status', 'tick', 'list', 'show', 'reconcile', 'issues', 'dispatch', 'promote'])
     rv.add_argument('--project', default=None)
     rv.add_argument('--scope', default=None)
     rv.add_argument('--review-id', default=None)
@@ -401,6 +408,16 @@ def run_coord_cli(argv):
                     worktree_id=args.worktree_id, owner_agent=args.owner_agent,
                     owner_session=args.owner_session, paths=args.write_path,
                 )
+            elif args.sub == 'conflicts':
+                result = check_write_conflicts(home, args.project)
+            elif args.sub == 'scope-update':
+                if not args.task or args.owner_epoch is None or not args.owner_session:
+                    raise ValueError('coord-task scope-update requires --task, --owner-epoch, --owner-session')
+                result = update_task_scope(
+                    home, args.project, args.task,
+                    owner_epoch=args.owner_epoch, owner_session=args.owner_session,
+                    write_paths=args.write_path,
+                )
             else:
                 if not args.task or not args.next_state or args.owner_epoch is None or not args.owner_session:
                     raise ValueError('coord-task transition requires --task, --next-state, --owner-epoch, --owner-session')
@@ -408,16 +425,23 @@ def run_coord_cli(argv):
                     home, args.project, args.task, args.next_state,
                     owner_epoch=args.owner_epoch, owner_session=args.owner_session,
                     verification_ref=args.verification_ref,
+                    candidate_ref=args.candidate_ref,
                 )
         elif args.action == 'decision-ref':
             if args.sub == 'list':
                 result = list_decision_refs(home, args.project, scope_ref=args.scope_ref)
+            elif args.sub == 'flush-outbox':
+                result = flush_decision_outbox(home, args.project)
             elif args.sub == 'sync':
                 if not args.approval_file:
                     raise ValueError('decision-ref sync requires --approval-file')
                 result = sync_decision_from_review_record(
                     home, args.project, args.approval_file,
-                    notify_chiefs=args.notify_chief, scope_level=args.scope_level,
+                    authorization=args.authorization,
+                    workspace=args.workspace,
+                    decision_id=args.decision_id,
+                    notify_chiefs=args.notify_chief,
+                    scope_level=args.scope_level,
                 )
             else:
                 for req_name in ('decision_id', 'scope_ref', 'content_sha256', 'authority_path'):
@@ -425,17 +449,27 @@ def run_coord_cli(argv):
                         raise ValueError(f'decision-ref project requires --{req_name.replace("_", "-")}')
                 result = project_decision_ref(
                     home, args.project,
-                    decision_id=args.decision_id, scope_level=args.scope_level,
+                    decision_id=args.decision_id, scope_level=args.scope_level or 'goal',
                     scope_ref=args.scope_ref, revision=args.revision,
                     status=args.status, approval_ref=args.approval_ref,
                     supersedes=args.supersedes, content_sha256=args.content_sha256,
                     authority_path=args.authority_path,
+                    authorization=args.authorization,
+                    workspace=args.workspace,
                 )
         elif args.action == 'review':
             if args.sub == 'show':
                 if not args.review_id:
                     raise ValueError('review show requires --review-id')
                 result = review_show(home, args.review_id)
+            elif args.sub == 'promote':
+                if not args.project or not args.review_id:
+                    raise ValueError('review promote requires --project and --review-id')
+                result = promote_observe_review(
+                    home, args.project, args.review_id,
+                    expected_candidate_ref=args.candidate_ref,
+                    now_iso=args.now,
+                )
             elif args.sub == 'issues':
                 if not args.project:
                     raise ValueError('review issues requires --project')

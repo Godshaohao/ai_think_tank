@@ -350,41 +350,47 @@ def list_objections(home, project_id, *, open_only=False, severity=None, limit=D
 
 
 def sync_decision_from_review_record(home, project_id, approval_file, *,
-                                     notify_chiefs=(), scope_level='goal'):
-    """Read an authoritative `review_records.py` approval JSON, project into `decision_refs`,
-    and emit idempotent `DECISION_UPDATE` Mailbox notifications to affected Chiefs (G4).
+                                     authorization=None, workspace=None, decision_id=None,
+                                     notify_chiefs=(), scope_level=None,
+                                     _simulate_outbox_interrupt=False):
+    """Verify an authoritative `review_records.py` approval receipt against operator authorization,
+    project into `decision_refs` with `VERIFIED_HUMAN` provenance, enqueue an idempotent outbox entry,
+    and deliver `DECISION_UPDATE` Mailbox notifications to affected Chiefs (A2 / G4).
     """
-    pid = stable_id(project_id, 'project_id')
-    require(scope_level in ('goal', 'project', 'task'), f'invalid scope_level: {scope_level}')
-    ap = Path(approval_file)
-    require(ap.is_absolute() and '..' not in ap.parts, 'approval_file must be canonical absolute')
-    fd, _ = open_regular_nofollow(ap)
-    try:
-        chunks = []
-        while True:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            chunks.append(chunk)
-        raw = b''.join(chunks)
-    finally:
-        os.close(fd)
+    from goal_loop_v2.review_records import verify_approved_decision_record
 
-    csha = sha256_bytes(raw)
-    data = json.loads(raw.decode('utf-8'))
-    require(isinstance(data, dict) and data.get('approved') is True,
-            'approval file must be an approved review_records receipt (approved=true)')
-    dec = data.get('decision')
-    require(isinstance(dec, dict), 'approval file missing decision object')
-    did = stable_id(dec.get('decision_id'), 'decision_id')
-    approval_ref = dec.get('approval_ref')
-    require(isinstance(approval_ref, str) and approval_ref.strip(),
-            'approved decision requires non-empty approval_ref')
-    scope = data.get('scope') or {}
-    scope_ref = str(scope.get('project') if scope_level == 'project' else (scope.get('goal_id') or scope.get('project')))
-    rev = int(dec.get('effective_version') or data.get('minutes_revision') or 1)
-    supersedes = dec.get('supersedes')
+    pid = stable_id(project_id, 'project_id')
+    if scope_level is not None:
+        require(scope_level in ('goal', 'project', 'task'), f'invalid scope_level: {scope_level}')
+
+    # Resolve canonical project workspace from SQLite if caller did not pass workspace explicitly.
+    con_ro = connect(home, readonly=True)
+    try:
+        _require_schema_v2(con_ro)
+        prow = con_ro.execute('SELECT canonical_root FROM projects WHERE project_id=?', (pid,)).fetchone()
+        require(prow is not None, f'unknown project_id: {pid}')
+        eff_ws = str(Path(workspace).resolve()) if workspace else prow['canonical_root']
+    finally:
+        con_ro.close()
+
+    verified = verify_approved_decision_record(
+        approval_file=approval_file,
+        expected_project=pid,
+        authorization=authorization,
+        workspace=eff_ws,
+        decision_id=decision_id,
+        expected_scope_level=scope_level,
+    )
+    did = stable_id(verified['decision_id'], 'decision_id')
+    eff_scope_level = verified['scope_level']
+    eff_scope_ref = verified['scope_ref']
+    rev = int(verified['revision'])
+    csha = verified['content_sha256']
+    supersedes = verified['supersedes']
+    approval_ref = verified['approval_ref']
     now = utc_now()
+    mid = f"dec-{did}-r{rev}-{csha[:8]}"
+    outbox_id = f"out-{did}-r{rev}-{csha[:8]}"
 
     con = connect(home, readonly=False)
     try:
@@ -392,6 +398,18 @@ def sync_decision_from_review_record(home, project_id, approval_file, *,
             _require_schema_v2(c)
             require(c.execute('SELECT 1 FROM projects WHERE project_id=?', (pid,)).fetchone() is not None,
                     'unknown project_id')
+
+            # Reject stale revision replay when a newer verified revision already exists for (pid, did).
+            max_row = c.execute(
+                "SELECT MAX(revision) AS max_rev FROM decision_refs "
+                "WHERE project_id=? AND decision_id=? AND trust_status='VERIFIED_HUMAN'",
+                (pid, did),
+            ).fetchone()
+            if max_row and max_row['max_rev'] is not None and rev < int(max_row['max_rev']):
+                raise ValueError(
+                    f"STALE_REVISION_REPLAY: incoming revision {rev} < existing revision {max_row['max_rev']} for {did}"
+                )
+
             ex = c.execute(
                 'SELECT * FROM decision_refs WHERE project_id=? AND decision_id=? AND revision=?',
                 (pid, did, rev),
@@ -400,35 +418,72 @@ def sync_decision_from_review_record(home, project_id, approval_file, *,
                 if ex['content_sha256'] != csha:
                     return dict(status='DECISION_CONFLICT', project_id=pid, decision_id=did,
                                 revision=rev, existing_sha256=ex['content_sha256'], incoming_sha256=csha)
-                proj_status = 'UNCHANGED'
+                # Re-verify quarantined legacy row if exact content digest matches trusted approval!
+                if ex['trust_status'] != 'VERIFIED_HUMAN':
+                    c.execute(
+                        "UPDATE decision_refs SET trust_status='VERIFIED_HUMAN', approver=?, principal=?, "
+                        "decision_summary=?, evidence_refs_json=?, observed_at=? "
+                        "WHERE project_id=? AND decision_id=? AND revision=?",
+                        (verified['approver'], verified['principal'], verified['decision_summary'],
+                         json.dumps(verified['evidence_refs'], ensure_ascii=False), now, pid, did, rev),
+                    )
+                    proj_status = 'REVERIFIED'
+                else:
+                    proj_status = 'UNCHANGED'
             else:
                 if supersedes:
+                    sup_rows = c.execute(
+                        "SELECT decision_id, scope_level, scope_ref, status FROM decision_refs "
+                        "WHERE project_id=? AND decision_id=?",
+                        (pid, str(supersedes)),
+                    ).fetchall()
+                    for sr in sup_rows:
+                        if sr['scope_level'] != eff_scope_level or sr['scope_ref'] != eff_scope_ref:
+                            raise ValueError(
+                                f"CROSS_SCOPE_SUPERSEDE_REJECTED: {did} ({eff_scope_level}:{eff_scope_ref}) "
+                                f"cannot supersede {supersedes} ({sr['scope_level']}:{sr['scope_ref']})"
+                            )
                     c.execute(
                         "UPDATE decision_refs SET status='SUPERSEDED' "
-                        "WHERE project_id=? AND decision_id=? AND status='APPROVED'",
-                        (pid, str(supersedes)),
+                        "WHERE project_id=? AND decision_id=? AND scope_level=? AND scope_ref=? AND status='APPROVED'",
+                        (pid, str(supersedes), eff_scope_level, eff_scope_ref),
                     )
                 c.execute(
                     'INSERT INTO decision_refs(project_id, decision_id, scope_level, scope_ref, revision, '
-                    'status, approval_ref, supersedes, content_sha256, authority_path, observed_at) '
-                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                    (pid, did, scope_level, scope_ref, rev, 'APPROVED',
-                     approval_ref, supersedes, csha, str(ap), now),
+                    'status, trust_status, approval_ref, approver, principal, decision_summary, '
+                    'evidence_refs_json, supersedes, content_sha256, authority_path, observed_at) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    (pid, did, eff_scope_level, eff_scope_ref, rev, verified['status'],
+                     'VERIFIED_HUMAN', approval_ref, verified['approver'], verified['principal'],
+                     verified['decision_summary'], json.dumps(verified['evidence_refs'], ensure_ascii=False),
+                     supersedes, csha, verified['authority_path'], now),
                 )
                 proj_status = 'PROJECTED'
 
-            # Resolve target chiefs: explicit list or all registered chiefs in project
             if notify_chiefs:
                 targets = sorted({stable_id(t, 'chief_instance') for t in notify_chiefs})
             else:
                 targets = [
                     r['agent_instance_id'] for r in c.execute(
-                        "SELECT agent_instance_id FROM agents WHERE project_id=? AND role='chief'", (pid,)
+                        "SELECT agent_instance_id FROM agents WHERE project_id=? AND role='chief' AND COALESCE(read_only, 0)=0",
+                        (pid,),
                     ).fetchall()
                 ]
-            return dict(status=proj_status, project_id=pid, decision_id=did,
-                        revision=rev, scope_level=scope_level, scope_ref=scope_ref,
-                        supersedes=supersedes, content_sha256=csha, targets=targets)
+            if targets:
+                c.execute(
+                    'INSERT OR IGNORE INTO decision_outbox(outbox_id, project_id, decision_id, revision, '
+                    'content_sha256, targets_json, message_id, status, attempts, created_at) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)',
+                    (outbox_id, pid, did, rev, csha, json.dumps(targets), mid, 'PENDING', now),
+                )
+            return dict(
+                status=proj_status, project_id=pid, decision_id=did,
+                revision=rev, scope_level=eff_scope_level, scope_ref=eff_scope_ref,
+                trust_status='VERIFIED_HUMAN', approver=verified['approver'], principal=verified['principal'],
+                decision_summary=verified['decision_summary'], evidence_refs=verified['evidence_refs'],
+                supersedes=supersedes, content_sha256=csha, targets=targets,
+                outbox_id=outbox_id if targets else None,
+            )
         res = write_tx(con, op)
     finally:
         con.close()
@@ -436,28 +491,83 @@ def sync_decision_from_review_record(home, project_id, approval_file, *,
     if res['status'] == 'DECISION_CONFLICT':
         return res
 
-    # Emit idempotent DECISION_UPDATE notification (deterministic message_id per decision/revision/sha!)
-    if res['targets']:
-        mid = f"dec-{did}-r{rev}-{csha[:8]}"
-        msg = send_message(
-            home, pid,
-            sender_instance='review-records-sync', sender_role='system',
-            recipients=res['targets'],
-            kind='DECISION_UPDATE',
-            subject=f"Decision {did} (rev {rev}) [{scope_level}:{scope_ref}]",
-            body={
-                'decision_id': did, 'revision': rev, 'scope_level': scope_level,
-                'scope_ref': scope_ref, 'decision': str(dec.get('decision', ''))[:512],
-                'approval_ref': approval_ref, 'supersedes': supersedes,
-                'content_sha256': csha, 'authority_path': str(ap),
-            },
-            authority_origin='trusted_human',
-            ref_decision_id=did,
-            ref_review_id=dec.get('review_id'),
-            message_id=mid,
-            _trusted_sync=True,
-        )
-        res['notification'] = msg
+    if res['targets'] and not _simulate_outbox_interrupt:
+        flushed = flush_decision_outbox(home, pid, outbox_id=outbox_id, review_id=verified.get('review_id'))
+        if flushed['delivered']:
+            res['notification'] = flushed['delivered'][0]['message']
+    elif res['targets'] and _simulate_outbox_interrupt:
+        res['outbox_status'] = 'PENDING_REPLAY'
+
     res['authority'] = 'reference_only'
     res['schema_version'] = SCHEMA_VERSION
     return res
+
+
+def flush_decision_outbox(home, project_id, *, outbox_id=None, review_id=None):
+    """Idempotently deliver pending `decision_outbox` entries to Chief mailboxes (A2 reliable outbox)."""
+    pid = stable_id(project_id, 'project_id')
+    con = connect(home, readonly=True)
+    try:
+        _require_schema_v2(con)
+        if outbox_id:
+            rows = [dict(r) for r in con.execute(
+                "SELECT o.*, d.scope_level, d.scope_ref, d.approval_ref, d.approver, d.principal, "
+                "d.decision_summary, d.supersedes, d.authority_path, d.evidence_refs_json "
+                "FROM decision_outbox o JOIN decision_refs d "
+                "ON d.project_id=o.project_id AND d.decision_id=o.decision_id AND d.revision=o.revision "
+                "WHERE o.project_id=? AND o.outbox_id=? AND o.status!='DELIVERED'",
+                (pid, outbox_id),
+            ).fetchall()]
+        else:
+            rows = [dict(r) for r in con.execute(
+                "SELECT o.*, d.scope_level, d.scope_ref, d.approval_ref, d.approver, d.principal, "
+                "d.decision_summary, d.supersedes, d.authority_path, d.evidence_refs_json "
+                "FROM decision_outbox o JOIN decision_refs d "
+                "ON d.project_id=o.project_id AND d.decision_id=o.decision_id AND d.revision=o.revision "
+                "WHERE o.project_id=? AND o.status!='DELIVERED' ORDER BY o.created_at",
+                (pid,),
+            ).fetchall()]
+    finally:
+        con.close()
+
+    delivered = []
+    for row in rows:
+        targets = json.loads(row['targets_json'])
+        if not targets:
+            continue
+        msg = send_message(
+            home, pid,
+            sender_instance='review-records-sync', sender_role='system',
+            recipients=targets,
+            kind='DECISION_UPDATE',
+            subject=f"Decision {row['decision_id']} (rev {row['revision']}) [{row['scope_level']}:{row['scope_ref']}]",
+            body={
+                'decision_id': row['decision_id'], 'revision': row['revision'],
+                'scope_level': row['scope_level'], 'scope_ref': row['scope_ref'],
+                'decision': row['decision_summary'] or '',
+                'approver': row['approver'], 'principal': row['principal'],
+                'approval_ref': row['approval_ref'], 'supersedes': row['supersedes'],
+                'evidence_refs': json.loads(row['evidence_refs_json'] or '[]'),
+                'content_sha256': row['content_sha256'], 'authority_path': row['authority_path'],
+                'trust_status': 'VERIFIED_HUMAN',
+            },
+            authority_origin='trusted_human',
+            ref_decision_id=row['decision_id'],
+            ref_review_id=review_id,
+            message_id=row['message_id'],
+            _trusted_sync=True,
+        )
+        now = utc_now()
+        con_w = connect(home, readonly=False)
+        try:
+            def mark(c):
+                c.execute(
+                    "UPDATE decision_outbox SET status='DELIVERED', attempts=attempts+1, delivered_at=?, last_error=NULL "
+                    "WHERE outbox_id=?",
+                    (now, row['outbox_id']),
+                )
+            write_tx(con_w, mark)
+        finally:
+            con_w.close()
+        delivered.append(dict(outbox_id=row['outbox_id'], message=msg))
+    return dict(status='OK', project_id=pid, delivered_count=len(delivered), delivered=delivered)

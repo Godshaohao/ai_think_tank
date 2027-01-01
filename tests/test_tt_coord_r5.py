@@ -54,15 +54,15 @@ class TestCoordR5ContextPack(unittest.TestCase):
         # Add a verified Wiki ADR reference
         wiki_doc = self.base / 'wiki_adr.md'
         wiki_doc.write_text('# Approved ADR\nDo not add memory quotas.\n', encoding='utf-8')
-        # Add an approved human decision via sync
-        apr = self.base / 'apr.json'
-        apr.write_text(json.dumps({
-            'approved': True, 'minutes_revision': 1,
-            'scope': {'project': 'proj-r5', 'principal': 'owner', 'goal_id': 'G1', 'version': 1},
-            'decision': {'decision_id': 'D1', 'decision': 'Keep CPU/disk only', 'approver': 'owner',
-                         'approval_ref': 'op:1', 'effective_version': 1},
-        }), encoding='utf-8')
-        self.cli('decision-ref', 'sync', '--project', 'proj-r5', '--scope-level', 'project', '--approval-file', str(apr))
+        # Add an approved human decision via real review_records API + sync
+        from tests._trusted_fixtures import make_trusted_approval
+        auth, apr, _ = make_trusted_approval(
+            self.base, self.repo, project_id='proj-r5', goal_id=None,
+            decision_id='D1', decision_text='Keep CPU/disk only', version=1,
+            approval_ref='op:1',
+        )
+        self.cli('decision-ref', 'sync', '--project', 'proj-r5', '--scope-level', 'project',
+                 '--approval-file', str(apr), '--authorization', auth)
 
         built = self.cli(
             'context-pack', 'build', '--project', 'proj-r5', '--task', 'T1', '--goal', 'G1',

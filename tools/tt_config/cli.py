@@ -30,6 +30,9 @@ def run_config_cli(cmd, argv):
     elif cmd == 'start':
         parser.add_argument('--local-root', required=True)
         parser.add_argument('--workspace', default=None)
+        parser.add_argument('--project-id', default=None)
+        parser.add_argument('--mode', dest='chief_mode', default='execution',
+                            choices=('execution', 'monitor', 'coordination'))
         parser.add_argument('--cli-path', default=None)
         parser.add_argument('--plan', action='store_true', default=True)
     else:
@@ -51,7 +54,10 @@ def run_config_cli(cmd, argv):
             )
             code = 0 if res['status'] not in ('BLOCKED', 'MIGRATION_REQUIRED') else 2
         else:
-            res = start_plan(args.local_root, workspace=args.workspace, cli_path=args.cli_path)
+            res = start_plan(
+                args.local_root, workspace=args.workspace, project_id=args.project_id,
+                chief_mode=args.chief_mode, cli_path=args.cli_path,
+            )
             code = 0 if res['status'] != 'BLOCKED' else 2
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         res = dict(status='BLOCKED', error=str(exc))

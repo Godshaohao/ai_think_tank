@@ -10,6 +10,7 @@ import {appendRuntimeEvent,dispatchLedger} from './dispatch.mjs';
 import {createRecoveryExecutor} from './recovery-executor.mjs';
 import {createCoordClient} from './coord-client.mjs';
 import {assessCodeModeCall,normalizeCodeModePolicy} from './code-mode.mjs';
+import {assessMonitorMode,assessSharedWorktreeConflict} from './ownership.mjs';
 import {loadAdapterConfig,setupTransportAdapter} from './transport/adapter.mjs';
 import {isWasmLoaded,getActiveWasmHandles} from './transport/codecs/dsml-transcoder.mjs';
 const base=JSON.parse(readFileSync(new URL('./policy.json',import.meta.url),'utf8'));
@@ -101,7 +102,7 @@ function formatTaskError(t,r){
 const PERSISTED_KINDS=new Set([
  'loaded','retry','failure','session_recovery_triggered','recovery_decision','recovery_evidence','protocol_recovery',
  'dispatch_intent','dispatch_state','dispatch_reconcile','host_event',
- 'task_session_registered','task_generation','task_guard_error','task_guard_protection','task_ownership',
+ 'task_session_registered','task_generation','task_guard_error','task_guard_protection','task_ownership','monitor_guard','worktree_conflict',
  'context','coord_context_pack','compaction_request','code_mode_guard','quota_exceeded','output_preservation_failed','event_stream_failed',
 ]);
 export async function setupRuntime(ctx,{
@@ -112,6 +113,7 @@ export async function setupRuntime(ctx,{
  ownershipMode=process.env.THINKTANK_OWNERSHIP_MODE??null,
  dispatchGuardMode=process.env.THINKTANK_DISPATCH_GUARD_MODE??null,
  recoveryMode=process.env.THINKTANK_RECOVERY_MODE??null,
+ chiefMode=process.env.THINKTANK_CHIEF_MODE??'execution',
  report=x=>console.error('[thinktank-v2]',JSON.stringify(x)),
  config=base, quota=64*1024*1024, writeEvidence=writeFileSync,
  persistEvents=true, random=Math.random, now=Date.now,
@@ -124,10 +126,12 @@ export async function setupRuntime(ctx,{
  hostInstanceId=ctx.app?.instanceID??ctx.instanceID??process.env.THINKTANK_HOST_INSTANCE_ID??randomUUID(),
  coordHome=process.env.TT_COORD_HOME??null,
  coordProject=process.env.TT_COORD_PROJECT??null,
+ worktreeId=process.env.TT_WORKTREE_ID??null,
  coordClient=null,
  codeMode=process.env.THINKTANK_CODE_MODE??null,
  codeModeNestedHooksVerified=false,
-}={}){
+ activeIntentsProvider=null,
+}={}) {
  const isProxyActive=Boolean(proxyActive);
  const transportCfg=loadAdapterConfig(transportEnv,{
   policyDefaults:config.transport_adapter,
@@ -178,12 +182,13 @@ export async function setupRuntime(ctx,{
  if(!['disabled','observe','enforce'].includes(effOwnershipMode))throw Error('invalid ownership mode');
  if(!['disabled','observe','enforce'].includes(effDispatchMode))throw Error('invalid dispatch guard mode');
  if(!['off','observe','manual','auto'].includes(effRecoveryMode))throw Error('invalid recovery mode');
+ if(!['execution','monitor','coordination'].includes(chiefMode))throw Error('invalid chief mode');
  if(strict&&taskMode==='enforce'&&mode!=='enforce')throw Error('task enforcement requires runtime enforcement');
  const taskPolicy={...(config.task_guard??{}),...(unboundPolicy?{unbound_policy:unboundPolicy}:{})};
  const recoveryPolicy={...(config.recovery??{})};
  const workspaceRoot=realpathSync(ctx.location.directory);
  const needLedger=effOwnershipMode!=='disabled'||effDispatchMode!=='disabled'||(strict&&taskMode!=='disabled')||effRecoveryMode==='auto';
- const dir=mode==='enforce'||needLedger||persistEvents?privateDir(workspaceRoot):null;
+ const dir=mode==='enforce'||needLedger||persistEvents?privateDir(workspaceRoot,{projectId:coordProject,worktreeId}):null;
  // Decoupled governance switches (P3): each capability runs at its own mode while preserving
  // legacy lightweight defaults when strictOrchestration=false and decoupled flags are unset.
  const ownership=(effOwnershipMode!=='disabled'||(strict&&taskMode!=='disabled'))&&dir?ledger(dir,taskPolicy):null;
@@ -276,6 +281,13 @@ export async function setupRuntime(ctx,{
 
  try{
  await hook(ctx.tool,'execute.before',e=>{
+  const monVerdict=assessMonitorMode(e.tool,e.input,{chiefMode});
+  if(monVerdict&&!monVerdict.allowed){
+   emit({kind:'monitor_guard',session:e.sessionID??null,tool:e.tool,...monVerdict});
+   if(mode==='enforce'){
+    throw Error(`ThinkTank ${monVerdict.code} ${JSON.stringify(monVerdict)}: ${monVerdict.reason}`);
+   }
+  }
   const cmVerdict=assessCodeModeCall(e,cmPolicy,{nestedHooksVerified:Boolean(codeModeNestedHooksVerified)});
   if(cmVerdict){
    emit({kind:'code_mode_guard',session:e.sessionID??null,tool:e.tool,...cmVerdict});
@@ -289,10 +301,20 @@ export async function setupRuntime(ctx,{
    if(mode==='enforce')throw Error(`ThinkTank POLICY_REJECTION ${JSON.stringify(detail)}: direct modification of runtime-v2 state/ledger is prohibited; use trusted admin.mjs.`);
    return;
   }
+  if(worktreeId&&effOwnershipMode!=='disabled'){
+   const intents=typeof activeIntentsProvider==='function'?activeIntentsProvider():[];
+   const wtConflict=assessSharedWorktreeConflict(e.tool,e.input,workspaceRoot,{session:e.sessionID,worktreeId,activeIntents:intents});
+   if(wtConflict?.blocked){
+    emit({kind:'worktree_conflict',session:e.sessionID??null,tool:e.tool,ownershipMode:effOwnershipMode,...wtConflict});
+    if(mode==='enforce'&&effOwnershipMode==='enforce'){
+     throw Error(`ThinkTank ${wtConflict.code} ${JSON.stringify(wtConflict)}: ${wtConflict.reason}`);
+    }
+   }
+  }
   if(ownership){
    let verdict;
    try {
-    verdict=ownership.checkOwner(e.sessionID,{role:e.agent,parentSession:e.parentID,tool:e.tool,args:e.input,workspace:workspaceRoot});
+    verdict=ownership.checkOwner(e.sessionID,{role:e.agent,parentSession:e.parentID,tool:e.tool,args:e.input,workspace:workspaceRoot,chiefMode});
    } catch {
     verdict={blocked:true,code:'STATE_UNAVAILABLE'};
    }
@@ -726,6 +748,7 @@ export async function setupRuntime(ctx,{
  startupReconcile=enqueueRecovery('reconcile',{});
  emit({kind:'loaded',mode,taskMode:strict?taskMode:'disabled',strictOrchestration:strict,
   ownershipMode:effOwnershipMode,dispatchGuardMode:effDispatchMode,recoveryMode:effRecoveryMode,
+  chiefMode,codeMode:cmPolicy.mode,hostInstanceId:hostId,worktreeId,runtimeDir:dir,
   unboundPolicy:tasks?.policy.unbound_policy??'disabled',
   maxRetries:rp.max_retries,version:ctx.app.version,recoveryExecutor:recovery?.available===true,
   coordEnabled:Boolean(coord?.enabled),coordProject:coord?.projectId??null,

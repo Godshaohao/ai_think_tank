@@ -10,18 +10,19 @@ Setting environment variables alone NEVER claims LOADED/ACTIVE/VERIFIED.
 """
 from __future__ import annotations
 
+import datetime
 import json
 import os
 from pathlib import Path
 import shutil
 
-from tt_coord.store import SCHEMA_VERSION, coord_home, db_path, doctor as coord_db_doctor, project_status
+from tt_coord.store import SCHEMA_VERSION, connect, coord_home, db_path, doctor as coord_db_doctor, project_status
 from .config import (
     check_private_local_dir,
     detect_mount,
     detect_opencode_host,
-    load_project_config,
     redact_env_snapshot,
+    resolve_effective_config,
     stable_host_instance_id,
     utc_now,
 )
@@ -30,8 +31,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _entry(capability, *, desired_mode, effective_mode, status, reason_code, source,
-           host_id, evidence_ref=None, verification_level='NONE'):
-    return dict(
+           host_id, evidence_ref=None, verification_level='NONE', age_seconds=None, detail=None):
+    row = dict(
         capability=capability,
         desired_mode=desired_mode,
         effective_mode=effective_mode,
@@ -43,12 +44,29 @@ def _entry(capability, *, desired_mode, effective_mode, status, reason_code, sou
         evidence_ref=evidence_ref,
         verification_level=verification_level,
     )
+    if age_seconds is not None:
+        row['age_seconds'] = age_seconds
+    if detail is not None:
+        row['detail'] = detail
+    return row
+
+
+def _event_age_seconds(at_str):
+    if not isinstance(at_str, str) or not at_str:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(at_str.replace('Z', '+00:00'))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return max(0, int((datetime.datetime.now(datetime.timezone.utc) - dt).total_seconds()))
+    except ValueError:
+        return None
 
 
 def _read_latest_loaded_event(runtime_dir):
     ev_path = Path(runtime_dir) / 'events.jsonl'
     if not ev_path.is_file() or ev_path.is_symlink():
-        return None
+        return None, None
     latest = None
     try:
         with ev_path.open('rb') as f:
@@ -62,9 +80,45 @@ def _read_latest_loaded_event(runtime_dir):
                         latest = obj
                 except (UnicodeDecodeError, ValueError):
                     continue
+        return latest, {'path': str(ev_path), 'size': size, 'age_seconds': _event_age_seconds(latest.get('at')) if latest else None}
     except OSError:
-        return None
-    return latest
+        return None, None
+
+
+def _check_unimported_lag(coord_dir: Path, project_id: str | None):
+    """Detect registered events sources with pending unimported bytes or stale cursors."""
+    if not project_id or not (coord_dir / 'coord.sqlite').is_file():
+        return []
+    lags = []
+    try:
+        con = connect(coord_dir, readonly=True)
+        try:
+            rows = con.execute(
+                "SELECT s.source_id, s.canonical_path, c.byte_offset, c.status, c.conflict_flag, c.updated_at "
+                "FROM sources s LEFT JOIN import_cursors c ON c.project_id=s.project_id AND c.source_id=s.source_id "
+                "WHERE s.project_id=? AND s.source_kind='events' AND s.status='ACTIVE'",
+                (project_id,),
+            ).fetchall()
+            for r in rows:
+                p = Path(r['canonical_path'])
+                file_size = p.stat().st_size if p.is_file() and not p.is_symlink() else None
+                offset = r['byte_offset'] if r['byte_offset'] is not None else 0
+                pending = max(0, file_size - offset) if file_size is not None else None
+                lags.append(dict(
+                    source_id=r['source_id'],
+                    path=r['canonical_path'],
+                    file_size=file_size,
+                    imported_offset=offset,
+                    unimported_bytes=pending,
+                    cursor_status=r['status'] or 'UNIMPORTED',
+                    conflict_flag=r['conflict_flag'] or 0,
+                    cursor_age_seconds=_event_age_seconds(r['updated_at']),
+                ))
+        finally:
+            con.close()
+    except Exception:  # noqa: BLE001
+        return []
+    return lags
 
 
 def unified_doctor(*, project_id=None, workspace=None, cli_path=None, env=None,
@@ -72,15 +126,16 @@ def unified_doctor(*, project_id=None, workspace=None, cli_path=None, env=None,
     """Run read-only layered diagnostics across host, storage, coord DB, runtime, and 7 capabilities."""
     e = dict(os.environ) if env is None else dict(env)
     host_id = stable_host_instance_id()
-    ws = Path(workspace).resolve() if workspace else Path.cwd().resolve()
-    proj_cfg_info = {'found': False, 'path': str(ws / '.thinktank' / 'config.toml'), 'config': None}
-    cfg_error = None
-    try:
-        proj_cfg_info = load_project_config(ws)
-    except Exception as exc:  # noqa: BLE001
-        cfg_error = str(exc)
-    cfg = proj_cfg_info['config'] or {}
-
+    eff = resolve_effective_config(
+        workspace=workspace,
+        cli_overrides={'project_id': project_id} if project_id else None,
+        env=e,
+        _override_fstype=_override_coord_fstype,
+    )
+    ws = Path(eff['workspace'])
+    proj_cfg_info = eff['project_config']
+    cfg_error = '; '.join(eff['conflicts']) if eff['conflicts'] else None
+    modes = eff['modes']
     entries = []
 
     # 1. Host CLI detection
@@ -104,7 +159,7 @@ def unified_doctor(*, project_id=None, workspace=None, cli_path=None, env=None,
         ))
 
     # 2. Filesystem & TT_COORD_HOME check
-    raw_coord = e.get('TT_COORD_HOME') or str(Path.home() / '.tt-coord')
+    raw_coord = eff['homes']['coord_home']
     coord_dir_chk = check_private_local_dir(raw_coord, _override_fstype=_override_coord_fstype)
     home_mount = detect_mount(Path.home(), _override_fstype=_override_home_fstype)
     db_info = None
@@ -139,8 +194,9 @@ def unified_doctor(*, project_id=None, workspace=None, cli_path=None, env=None,
                     status='BLOCKED', reason_code=f'COORD_DB_ERROR:{exc}', source=raw_coord, host_id=host_id,
                 ))
 
-    # 3. Project registration check (if project_id provided or found in config.toml)
-    eff_project = project_id or (cfg.get('project', {}).get('id') if isinstance(cfg, dict) else None)
+    # 3. Project registration check
+    eff_project = eff['project_id']
+    source_lags = _check_unimported_lag(Path(raw_coord), eff_project) if (db_info and db_info.get('db_health') == 'OK') else []
     if eff_project and db_info and db_info.get('db_health') == 'OK':
         try:
             ps = project_status(Path(raw_coord), eff_project)
@@ -165,40 +221,57 @@ def unified_doctor(*, project_id=None, workspace=None, cli_path=None, env=None,
             source=proj_cfg_info['path'], host_id=host_id,
         ))
 
-    # 4. Runtime plugin & local state path
-    rt_mode = e.get('THINKTANK_RUNTIME_MODE') or (cfg.get('runtime', {}).get('mode') if proj_cfg_info['found'] else 'disabled')
-    state_home = e.get('TT_STATE_HOME')
-    rt_dir = (Path(state_home) / 'runtime') if state_home else (ws / '.thinktank' / 'runtime-v2')
-    loaded_ev = _read_latest_loaded_event(rt_dir)
+    # 4. Runtime plugin & EXACT local state path (matches runtime.mjs resolveRuntimeStatePath!)
+    rt_mode = modes['runtime']
+    rt_dir = Path(eff['homes']['runtime_dir'])
+    loaded_ev, ev_meta = _read_latest_loaded_event(rt_dir)
+    matched_rt_dir = rt_dir
+    if loaded_ev is None and source_lags:
+        # Also probe registered events sources in coord DB (e.g. when worktree_id differs or linked worktree).
+        for sl in source_lags:
+            cand_dir = Path(sl['path']).parent
+            cand_ev, cand_meta = _read_latest_loaded_event(cand_dir)
+            if cand_ev is not None:
+                loaded_ev, ev_meta, matched_rt_dir = cand_ev, cand_meta, cand_dir
+                break
+
     if rt_mode == 'disabled':
         rt_status, rt_reason = 'DISABLED', 'RUNTIME_MODE_DISABLED'
     elif loaded_ev is not None:
-        # Only report LOADED when an actual plugin loaded event exists on disk!
         rt_status, rt_reason = 'LOADED', f"LOADED_AT:{loaded_ev.get('at', 'unknown')}"
     else:
-        # Setting env var alone NEVER reports ACTIVE or LOADED!
         rt_status, rt_reason = 'CONFIGURED', 'ENV_OR_CONFIG_SET_NO_HOST_LOADED_EVENT'
     entries.append(_entry(
         'runtime_v2', desired_mode=rt_mode,
         effective_mode=loaded_ev.get('mode', 'unobserved') if loaded_ev else 'unobserved',
         status=rt_status, reason_code=rt_reason,
-        source=str(rt_dir), host_id=host_id,
-        evidence_ref=str(rt_dir / 'events.jsonl') if loaded_ev else None,
+        source=str(matched_rt_dir), host_id=host_id,
+        evidence_ref=str(matched_rt_dir / 'events.jsonl') if loaded_ev else None,
         verification_level='HOST' if loaded_ev else 'NONE',
+        age_seconds=ev_meta.get('age_seconds') if ev_meta else None,
+        detail={'expected_runtime_dir': str(rt_dir), 'source_lags': source_lags},
     ))
 
-    # 5. Decoupled governance switches (ownership / recovery / review / code_mode)
-    strict_legacy = e.get('THINKTANK_STRICT_ORCHESTRATION', '').lower() in ('1', 'true')
-    own_mode = e.get('THINKTANK_OWNERSHIP_MODE') or ('enforce' if strict_legacy else cfg.get('ownership', {}).get('mode', 'observe'))
-    rec_mode = e.get('THINKTANK_RECOVERY_MODE') or ('auto' if strict_legacy and e.get('THINKTANK_RECOVERY_CONFIG') else cfg.get('recovery', {}).get('mode', 'manual'))
-    rev_mode = e.get('THINKTANK_REVIEW_MODE') or cfg.get('review', {}).get('mode', 'observe')
-    cm_mode = e.get('THINKTANK_CODE_MODE') or cfg.get('code_mode', {}).get('mode', 'readonly')
+    # 5. Decoupled governance switches (ownership / dispatch / recovery / review / code_mode / chief_mode)
+    own_mode = modes['ownership']
+    rec_mode = modes['recovery']
+    rev_mode = modes['review']
+    cm_mode = modes['code_mode']
+    chief_mode = modes['chief_mode']
 
     entries.append(_entry(
-        'ownership_guard', desired_mode=own_mode, effective_mode='unobserved' if not loaded_ev else own_mode,
+        'ownership_guard', desired_mode=own_mode,
+        effective_mode=loaded_ev.get('ownershipMode', own_mode) if loaded_ev else 'unobserved',
         status='LOADED' if loaded_ev else 'CONFIGURED',
-        reason_code='STRICT_LEGACY_FLAG' if strict_legacy else 'POLICY_MODE',
-        source='env/config', host_id=host_id,
+        reason_code='STRICT_LEGACY_FLAG' if modes['strict_legacy'] else 'POLICY_MODE',
+        source='effective_config', host_id=host_id,
+    ))
+    entries.append(_entry(
+        'chief_mode', desired_mode=chief_mode,
+        effective_mode=loaded_ev.get('chiefMode', 'unobserved') if loaded_ev else 'unobserved',
+        status='LOADED' if loaded_ev else ('CONFIGURED' if chief_mode != 'execution' else 'READY'),
+        reason_code=f'CHIEF_MODE:{chief_mode}',
+        source='effective_config', host_id=host_id,
     ))
     rec_cfg = e.get('THINKTANK_RECOVERY_CONFIG')
     rec_status = 'DISABLED' if rec_mode == 'off' else (
@@ -208,7 +281,7 @@ def unified_doctor(*, project_id=None, workspace=None, cli_path=None, env=None,
         'recovery', desired_mode=rec_mode, effective_mode='blocked_missing_bridge' if rec_status == 'BLOCKED' else rec_mode,
         status=rec_status,
         reason_code='MISSING_RECOVERY_BRIDGE_CONFIG' if rec_status == 'BLOCKED' else 'DECOUPLED_RECOVERY_POLICY',
-        source=rec_cfg or 'env/config', host_id=host_id,
+        source=rec_cfg or 'effective_config', host_id=host_id,
     ))
     entries.append(_entry(
         'review_scheduler', desired_mode=rev_mode, effective_mode=rev_mode,
@@ -220,10 +293,10 @@ def unified_doctor(*, project_id=None, workspace=None, cli_path=None, env=None,
         'code_mode', desired_mode=cm_mode, effective_mode=cm_mode,
         status='DISABLED' if cm_mode == 'off' else 'CONFIGURED',
         reason_code='READONLY_DEFAULT_FAIL_CLOSED' if cm_mode == 'readonly' else f'CODE_MODE:{cm_mode}',
-        source='policy/config', host_id=host_id,
+        source='effective_config', host_id=host_id,
     ))
 
-    # 6. Build / sccache / MCP / Slash commands
+    # 6. Build / sccache / Slash commands
     sccache_path = shutil.which('sccache')
     entries.append(_entry(
         'build_sccache', desired_mode='optional_ab', effective_mode='installed' if sccache_path else 'absent',
@@ -240,20 +313,25 @@ def unified_doctor(*, project_id=None, workspace=None, cli_path=None, env=None,
         source=str(cmd_dir), host_id=host_id, evidence_ref=str(cmd_dir) if cmd_files else None,
     ))
 
+    unimported_any = any((sl.get('unimported_bytes') or 0) > 0 for sl in source_lags)
     overall = 'OK'
     if cfg_error or any(x['status'] == 'BLOCKED' for x in entries if x['capability'] in ('coord_db',)):
         overall = 'BLOCKED'
-    elif any(x['status'] in ('DEGRADED', 'BLOCKED') for x in entries):
+    elif unimported_any or any(x['status'] in ('DEGRADED', 'BLOCKED') for x in entries):
         overall = 'DEGRADED'
 
     return dict(
         status=overall,
-        schema_version=1,
+        schema_version=2,
         host_instance_id=host_id,
         workspace=str(ws),
+        project_id=eff_project,
+        worktree_id=eff['worktree_id'],
+        effective_config=dict(homes=eff['homes'], modes=modes, conflicts=eff['conflicts']),
         project_config=dict(found=proj_cfg_info['found'], path=proj_cfg_info['path'], error=cfg_error),
         home_mount=home_mount,
         coord_dir=coord_dir_chk,
+        source_lags=source_lags,
         env_whitelist=redact_env_snapshot(e),
         capabilities=entries,
     )

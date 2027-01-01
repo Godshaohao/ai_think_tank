@@ -365,6 +365,106 @@ def read_handoff(*, workspace, authorization, scope, decision_id=None):
         return {'status': 'FAILED', 'reason': str(error)}
 
 
+def verify_approved_decision_record(*, approval_file, expected_project, authorization=None,
+                                    workspace=None, decision_id=None, expected_scope_level=None):
+    """Verify a trusted operator approval receipt or persisted review_records store against authorization.
+
+    Rejects forged standalone JSON, cross-project receipts, unauthorized approvers, and scope escalation.
+    Derives scope_level/scope_ref strictly from the authoritative scope (never caller-expanded).
+    """
+    auth_path = authorization or os.environ.get(AUTHORIZATION_ENV)
+    _require(_text(auth_path), 'UNVERIFIED_APPROVAL: missing trusted operator authorization')
+    _require(_text(expected_project), 'UNVERIFIED_APPROVAL: expected_project required')
+    _require(_text(workspace), 'UNVERIFIED_APPROVAL: workspace required')
+
+    ws, _, config = _scope_config(workspace, auth_path)
+    scope = config['scope']
+    _require(scope['project'] == expected_project,
+             f"CROSS_PROJECT_APPROVAL_REJECTED: scope project {scope['project']!r} != {expected_project!r}")
+
+    records_dir = _protected_path(config['records_dir'], ws)
+    approval_dir = _protected_path(config['approval_dir'], ws)
+    _require(not approval_dir.is_relative_to(records_dir) and not records_dir.is_relative_to(approval_dir),
+             'UNVERIFIED_APPROVAL: approval_dir must be separate from records_dir')
+    ap_info = approval_dir.stat()
+    _require(stat.S_ISDIR(ap_info.st_mode) and ap_info.st_uid in _TRUSTED_UIDS and not ap_info.st_mode & 0o022,
+             'UNVERIFIED_APPROVAL: approval_dir is not operator-controlled')
+
+    target = _protected_path(approval_file, ws)
+    scope_key = hashlib.sha256(_json({'workspace': str(ws), 'scope': scope})).hexdigest()
+    expected_store = records_dir / f'review-{scope_key}.json'
+
+    raw_bytes = Path(target).read_bytes()
+    content_sha = hashlib.sha256(raw_bytes).hexdigest()
+
+    if target.parent == approval_dir:
+        receipt = _protected_json(target, _MAX_ITEM)
+        decision = _approved(receipt, config, ws, scope)
+        did = decision['decision_id']
+        if decision_id is not None:
+            _require(did == decision_id, f'UNVERIFIED_APPROVAL: decision_id mismatch ({did} != {decision_id})')
+        revision = int(decision['effective_version']) if isinstance(decision['effective_version'], int) else int(receipt['minutes_revision'])
+        status = 'APPROVED'
+    elif target == expected_store:
+        state = _load(target, ws, scope)
+        decisions = state['decisions']
+        _require(decisions, 'UNVERIFIED_APPROVAL: persisted review_records store has no approved decisions')
+        if decision_id is not None:
+            _require(decision_id in decisions, f'UNVERIFIED_APPROVAL: decision_id {decision_id!r} not in store')
+            entry = decisions[decision_id]
+        else:
+            active = [(k, v) for k, v in decisions.items() if v.get('replaced_by') is None]
+            _require(len(active) == 1, 'UNVERIFIED_APPROVAL: specify decision_id when multiple active decisions exist')
+            _, entry = active[0]
+        decision = entry['content']
+        approvers = config.get('approvers')
+        _require(_strings(approvers) and decision.get('approver') in approvers,
+                 'UNVERIFIED_APPROVAL: persisted decision approver is unauthorized')
+        _require(_text(decision.get('approval_ref')), 'UNVERIFIED_APPROVAL: missing approval_ref')
+        did = decision['decision_id']
+        ev = decision.get('effective_version')
+        revision = int(ev) if isinstance(ev, int) else int(entry.get('revision') or 1)
+        status = 'SUPERSEDED' if entry.get('replaced_by') else 'APPROVED'
+        content_sha = hashlib.sha256(_json({'scope': scope, 'decision': decision, 'revision': revision})).hexdigest()
+    else:
+        raise ValueError(
+            'UNTRUSTED_APPROVAL_SOURCE: approval_file must reside in operator-controlled approval_dir '
+            'or be the canonical authorized review_records store'
+        )
+
+    derived_scope_level = 'project' if scope['goal_id'] is None else 'goal'
+    derived_scope_ref = scope['project'] if scope['goal_id'] is None else scope['goal_id']
+    if expected_scope_level is not None:
+        if derived_scope_level == 'goal' and expected_scope_level == 'project':
+            raise ValueError('SCOPE_ESCALATION_REJECTED: cannot expand goal-scoped approval to project scope')
+        if expected_scope_level not in ('goal', 'project', 'task'):
+            raise ValueError(f'invalid scope_level: {expected_scope_level}')
+        if expected_scope_level == 'task' and derived_scope_level == 'goal':
+            derived_scope_level = 'task'
+
+    return dict(
+        verified=True,
+        trust_status='VERIFIED_HUMAN',
+        project_id=scope['project'],
+        principal=scope['principal'],
+        goal_id=scope['goal_id'],
+        scope_version=scope['version'],
+        scope_level=derived_scope_level,
+        scope_ref=str(derived_scope_ref),
+        decision_id=did,
+        decision_summary=str(decision.get('decision', ''))[:512],
+        revision=revision,
+        status=status,
+        approver=decision['approver'],
+        approval_ref=decision['approval_ref'],
+        review_id=decision.get('review_id'),
+        supersedes=decision.get('supersedes'),
+        evidence_refs=list(decision.get('evidence_refs') or []),
+        content_sha256=content_sha,
+        authority_path=str(target),
+    )
+
+
 def add_record_commands(sub):
     for name, help_text in (
             ('review-save', 'Save or retry minutes in the authorized task record'),
