@@ -46,9 +46,19 @@ export function ensurePrivateSubpath(baseRoot, parts){
 export function resolveRuntimeStatePath(root,{stateHome=process.env.TT_STATE_HOME,projectId=null,worktreeId=null}={}){
  if(stateHome&&typeof stateHome==='string'&&stateHome.trim()){
   const base=stateHome.trim();
-  if(!isAbsolute(base))throw Error('TT_STATE_HOME must be an absolute canonical path');
-  const st=lstatSync(base);
-  if(!st.isDirectory()||st.isSymbolicLink()||st.uid!==process.getuid()||(st.mode&0o077))throw Error('TT_STATE_HOME must be a private owned directory');
+  if(!isAbsolute(base))throw Error(`TT_STATE_HOME must be an absolute canonical path (got: ${base})`);
+  let st;
+  try{st=lstatSync(base);}catch(err){
+   if(err?.code==='ENOENT'){
+    throw Error(`TT_STATE_HOME must be a private owned directory (path does not exist: ${base}; run mkdir -m 700 "${base}" or tt setup --apply)`);
+   }
+   throw err;
+  }
+  if(!st.isDirectory()||st.isSymbolicLink()||st.uid!==process.getuid()||(st.mode&0o077)){
+   const oct=`0${(st.mode&0o777).toString(8).padStart(3,'0')}`;
+   const why=st.isSymbolicLink()?'symlink':!st.isDirectory()?'not_directory':st.uid!==process.getuid()?`uid=${st.uid}`:`mode=${oct}`;
+   throw Error(`TT_STATE_HOME must be a private owned directory (path=${base}, ${why}; fix with: chmod 700 "${base}")`);
+  }
   const wsHash=createHash('sha256').update(realpathSync(root)).digest('hex').slice(0,16);
   const pid=(projectId&&/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/.test(projectId))?projectId:`ws-${wsHash}`;
   const wid=(worktreeId&&/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/.test(worktreeId))?worktreeId:`wt-${wsHash}`;
@@ -256,12 +266,13 @@ export async function setupRuntime(ctx,{
   if(!force&&prev&&prev.status===status&&heartbeatMinGapMs>0&&(ts-prev.lastHbAt)<heartbeatMinGapMs){
    return null;
   }
-  if(status==='EXITED'){
+  const res=coord.heartbeat(sid,{status,worktreeId:effWorktreeId,model:modelId,role:effRole,mode:chiefMode});
+  if(status==='EXITED'||(res?.failed&&res?.status==='HOST_INSTANCE_CONFLICT')){
    liveSessions.delete(sid);
-  }else{
+  }else if(!res?.failed){
    liveSessions.set(sid,{role:effRole,status,lastHbAt:ts});
   }
-  return coord.heartbeat(sid,{status,worktreeId:effWorktreeId,model:modelId,role:effRole,mode:chiefMode});
+  return res;
  };
  const ingestEventsIfNeeded=({force=false}={})=>{
   if(!persistEvents||!dir||!coord?.enabled||chiefMode==='monitor'||typeof coord.importEvents!=='function')return null;
@@ -387,6 +398,12 @@ export async function setupRuntime(ctx,{
  const cleanup=async()=>{
   abort.abort();
   if(hbTimer){clearInterval(hbTimer);}
+  if(coord?.enabled&&liveSessions.size>0){
+   for(const [sid,info] of [...liveSessions.entries()]){
+    try{sendHeartbeat(sid,'EXITED',{role:info.role,force:true});}catch{}
+   }
+   liveSessions.clear();
+  }
   if(transportCleanup){const fn=transportCleanup;transportCleanup=null;try{await fn();}catch{}}
   for(const r of registrations.reverse())await r.dispose();
   await Promise.allSettled([...recoveryWork]);

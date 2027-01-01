@@ -105,7 +105,9 @@ function trustedAdapter(workspace, configPath) {
       typeof exe !== 'string' || !isAbsolute(exe) || within(workspace, realpathSync(exe)) ||
       !args.every(x => typeof x === 'string')) return null;
   const invoke = (operation, report) => new Promise((accept, reject) => {
-    const child = execFile(exe, args, {cwd: dirname(configPath), timeout: 10_000,
+    const childEnv = {...process.env};
+    delete childEnv.PYTHONHOME;
+    const child = execFile(exe, args, {cwd: dirname(configPath), env: childEnv, timeout: 10_000,
       maxBuffer: MAX_RECORD_BYTES, encoding: 'utf8'}, (error, stdout) => {
       if (error) return reject(new Error('trusted adapter command failed'));
       try {

@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sys
 
 from tt_coord.store import SCHEMA_VERSION, connect, coord_home, db_path, doctor as coord_db_doctor, project_status
 from .config import (
@@ -193,6 +194,46 @@ def unified_doctor(*, project_id=None, workspace=None, cli_path=None, env=None,
                     'coord_db', desired_mode='sqlite_wal_local', effective_mode='error',
                     status='BLOCKED', reason_code=f'COORD_DB_ERROR:{exc}', source=raw_coord, host_id=host_id,
                 ))
+
+    # 2b. TT_STATE_HOME private 0700 preflight & PYTHONHOME cross-version conflict check
+    raw_state = eff['homes'].get('state_home')
+    if raw_state:
+        st_chk = check_private_local_dir(raw_state)
+        if not st_chk['ok']:
+            entries.append(_entry(
+                'state_home', desired_mode='private_0700_local', effective_mode='invalid',
+                status='BLOCKED', reason_code=';'.join(st_chk['issues']),
+                source=raw_state, host_id=host_id,
+                detail={'remediation': f'mkdir -p "{raw_state}" && chmod 700 "{raw_state}"'},
+            ))
+        else:
+            entries.append(_entry(
+                'state_home', desired_mode='private_0700_local', effective_mode='private_0700_local',
+                status='READY', reason_code='OK', source=raw_state, host_id=host_id,
+                verification_level='OFFLINE',
+            ))
+
+    py_home = e.get('PYTHONHOME')
+    if py_home:
+        cur_prefix = str(Path(sys.prefix).resolve())
+        try:
+            ph_norm = str(Path(py_home).resolve())
+        except OSError:
+            ph_norm = str(py_home)
+        mismatch = ph_norm != cur_prefix
+        entries.append(_entry(
+            'python_env', desired_mode='clean_python_env',
+            effective_mode=f'PYTHONHOME={py_home}',
+            status='DEGRADED' if mismatch else 'READY',
+            reason_code='PYTHONHOME_MISMATCH_WITH_INTERPRETER' if mismatch else 'PYTHONHOME_MATCHES_INTERPRETER',
+            source='env:PYTHONHOME', host_id=host_id,
+            detail={
+                'pythonhome': py_home,
+                'sys_prefix': cur_prefix,
+                'sys_executable': sys.executable,
+                'note': 'coord-client.mjs, tui.mjs, and recovery-executor.mjs strip PYTHONHOME automatically; unset PYTHONHOME before running manual python3 CLI commands if versions differ.',
+            },
+        ))
 
     # 3. Project registration check
     eff_project = eff['project_id']

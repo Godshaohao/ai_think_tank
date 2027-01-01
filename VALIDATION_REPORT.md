@@ -1,5 +1,19 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2027-01-01 内网 OpenCode 2.5.0 实机兼容性热修（双布局 `DEFAULT_TT`、`PYTHONHOME` 隔离、`EXITED` 退场与内网 AI 操作手册）
+
+- **分支与基线**：`codex/chief-collab-p0`（基线 `28d69ed`；保留 `index.ts` `Plugin.define` 原样，已由内网实机证实 OpenCode 2.5.0 原生解包加载；维持 **14 Agent / 37 Skill / 1 生产插件入口**）。
+- **核心改动**：
+  - `.opencode/plugins/thinktank-runtime/coord-client.mjs` & `tui.mjs`：新增双布局自动探测 `resolveDefaultTtPath`（`TT_BIN`/`THINKTANK_TT_BIN` → 仓库 3 级 `../../../tools/tt` → 全局 `~/.config/opencode/` 2 级 `../../tools/tt`，兼容 `realpathSync` 软链）；封装 `cleanPythonEnv` 剔除宿主 `PYTHONHOME` 跨版本污染；`tui.mjs` 补齐 `process.env.PYTHON3 ?? 'python3'`。
+  - `.opencode/plugins/thinktank-runtime/recovery-executor.mjs`：外部恢复桥子进程 env 同步剔除 `PYTHONHOME`。
+  - `.opencode/plugins/thinktank-runtime/runtime.mjs`：`TT_STATE_HOME` 非 `0700`/缺失报错输出具体路径、权限与 `chmod 700` 提示；`cleanup()` 正常退出为活跃 `liveSessions` 补发 `EXITED` 心跳；`sendHeartbeat()` 遇 `HOST_INSTANCE_CONFLICT` 自动移出 `liveSessions`。
+  - `tools/tt_config/doctor.py`：新增 `state_home`（`0700` 校验 + 修复命令）与 `python_env`（`PYTHONHOME` 冲突预警）诊断项。
+  - `docs/INTRANET_AI_DEPLOY_AND_PILOT_GUIDE.md`：面向内网 AI 代理的热修落地、双副本软链统一、旧探针清理与 K4 渐进试点标准操作手册。
+- **验证分级**：
+  - `OFFLINE_PASS` / `INTEGRATION_PASS`：新增 `tests/test-host-env-compat.mjs`，全量 `python3 -B tools/run_all_tests.py --with-graphviz` **65/65** 套件通过（0 FAIL），`SHA256SUMS.txt` 全量校验通过，`git diff --check` 无告警。
+  - `HOST_PASS`（由内网 OpenCode 2.5.0 现场已证实）：单 Chief `Plugin.define` 加载、`coordEnabled: true`、20s 连续心跳、`WAITING_TOOL ⇄ STALE ⇄ ACTIVE` 翻转。
+  - `NOT_TESTED`：内网 OpenCode 2.5.0 双 Chief / 四 Chief 并发写冲突、跨 Chief 信箱与 `/tt-panel` 实时联调（按 `docs/INTRANET_AI_DEPLOY_AND_PILOT_GUIDE.md` 执行）。
+
 ## 2027-01-01 v1.5-R 独立复审收口（Batches K1–K3：`V15R-01..06` 与生产闭环 §2.1–§2.3）
 
 - **分支与基线**：`codex/chief-collab-p0`（基线 `c068e4f5972ff0f0b961e34153caa6e77b9b85bc`；`main` @ `b3c6524` 与 Draft PR #1 @ `ff6419e` 保持未动；维持 **14 Agent / 37 Skill / 1 生产插件入口**，无新数据库、无 Super Chief、无记忆配额）。

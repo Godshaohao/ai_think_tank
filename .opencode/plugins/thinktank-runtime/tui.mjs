@@ -2,16 +2,16 @@
 // Probes host TUI APIs dynamically; never fabricates embedded panel support when host lacks slots.
 // Deduplicates registrations across reloads, isolates errors, and cleanly disposes timers/listeners.
 import {execFileSync} from 'node:child_process';
-import {dirname, join} from 'node:path';
+import {dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {cleanPythonEnv, resolveDefaultTtPath} from './coord-client.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const DEFAULT_TT = join(HERE, '..', '..', '..', 'tools', 'tt');
 const activeControllers = new WeakMap();
 
 export function fetchPanelSnapshot({
   coordHome, projectId, view = 'all', limit = 10, cursor = 0,
-  ttPath = DEFAULT_TT, pythonBin = 'python3', timeoutMs = 2500,
+  ttPath = resolveDefaultTtPath(HERE), pythonBin = process.env.PYTHON3 ?? 'python3', timeoutMs = 2500,
 } = {}) {
   if (!coordHome || !projectId) {
     return {
@@ -26,7 +26,7 @@ export function fetchPanelSnapshot({
     const args = ['-B', ttPath, 'panel', '--project', String(projectId), '--view', String(view),
       '--limit', String(limit), '--cursor', String(cursor), '--json'];
     const out = execFileSync(pythonBin, args, {
-      env: {...process.env, TT_COORD_HOME: coordHome},
+      env: cleanPythonEnv({TT_COORD_HOME: coordHome}),
       encoding: 'utf8',
       timeout: timeoutMs,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -46,7 +46,7 @@ export function fetchPanelSnapshot({
 export async function setupThinkTankTui(ctx, {
   coordHome = process.env.TT_COORD_HOME ?? null,
   projectId = process.env.TT_COORD_PROJECT ?? null,
-  ttPath = DEFAULT_TT,
+  ttPath = resolveDefaultTtPath(HERE),
 } = {}) {
   // Dispose any prior registration on the same host ctx so plugin reload never leaks listeners.
   const prev = ctx && typeof ctx === 'object' ? activeControllers.get(ctx) : null;

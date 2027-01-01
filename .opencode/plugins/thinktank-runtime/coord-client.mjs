@@ -7,7 +7,38 @@ import {dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const DEFAULT_TT = join(HERE, '..', '..', '..', 'tools', 'tt');
+
+// Resolve `tools/tt` cleanly across both project-repo layout (`.opencode/plugins/thinktank-runtime/` -> `../../../tools/tt`)
+// and global OpenCode config layout (`~/.config/opencode/plugins/thinktank-runtime/` -> `../../tools/tt`),
+// including symlinked plugin directories and explicit `TT_BIN`/`THINKTANK_TT_BIN` overrides.
+export function resolveDefaultTtPath(hereDir = HERE, env = process.env) {
+  const envBin = env?.TT_BIN || env?.THINKTANK_TT_BIN;
+  if (typeof envBin === 'string' && envBin.trim() && existsSync(envBin.trim())) {
+    return envBin.trim();
+  }
+  const bases = [hereDir];
+  try {
+    const real = realpathSync(hereDir);
+    if (real !== hereDir) bases.push(real);
+  } catch { /* ignore */ }
+  for (const base of bases) {
+    const repoCandidate = join(base, '..', '..', '..', 'tools', 'tt');
+    if (existsSync(repoCandidate)) return repoCandidate;
+    const globalCandidate = join(base, '..', '..', 'tools', 'tt');
+    if (existsSync(globalCandidate)) return globalCandidate;
+  }
+  return join(hereDir, '..', '..', '..', 'tools', 'tt');
+}
+
+// Strip host `PYTHONHOME` so spawning e.g. `/usr/bin/python3.12` never crashes when the host
+// shell exports a mismatched `PYTHONHOME` (e.g. EDA `python-3.11.10`).
+export function cleanPythonEnv(extra = {}, baseEnv = process.env) {
+  const childEnv = {...baseEnv, ...extra};
+  delete childEnv.PYTHONHOME;
+  return childEnv;
+}
+
+const DEFAULT_TT = resolveDefaultTtPath(HERE);
 
 export function resolveGitWorktreeIdLocal(workspaceRoot) {
   try {
@@ -36,7 +67,7 @@ export function resolveGitWorktreeIdLocal(workspaceRoot) {
 export function createCoordClient({
   coordHome = process.env.TT_COORD_HOME ?? null,
   projectId = process.env.TT_COORD_PROJECT ?? null,
-  ttPath = DEFAULT_TT,
+  ttPath = resolveDefaultTtPath(HERE),
   pythonBin = process.env.PYTHON3 ?? 'python3',
   timeoutMs = 2500,
   hostInstanceId = null,
@@ -53,7 +84,7 @@ export function createCoordClient({
     const t0 = performance.now();
     try {
       const stdout = execFileSync(pythonBin, ['-B', ttPath, 'coord', ...args], {
-        env: {...process.env, TT_COORD_HOME: coordHome},
+        env: cleanPythonEnv({TT_COORD_HOME: coordHome}),
         encoding: 'utf8',
         timeout: timeoutMs,
         stdio: ['ignore', 'pipe', 'pipe'],
