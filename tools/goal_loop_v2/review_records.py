@@ -83,7 +83,8 @@ def _protected_path(path, workspace):
     return value
 
 
-def _protected_json(path, limit):
+def _protected_json_and_digest(path, limit):
+    """Single-descriptor protected read + parse + SHA-256 hash (eliminates verify/hash TOCTOU)."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, 'rb') as stream:
         info = os.fstat(stream.fileno())
@@ -93,7 +94,44 @@ def _protected_json(path, limit):
     _require(len(payload) <= limit, 'protected JSON exceeds byte limit')
     data = json.loads(payload, object_pairs_hook=_object)
     _require(isinstance(data, dict), 'protected JSON must be an object')
+    return data, hashlib.sha256(payload).hexdigest()
+
+
+def _protected_json(path, limit):
+    data, _ = _protected_json_and_digest(path, limit)
     return data
+
+
+def _assert_scope_authorized(config, *, expected_project, expected_goal=None,
+                             expected_version=None, required_actions=(),
+                             code='UNVERIFIED_AUTHORIZATION'):
+    """Enforce unified operator authorization scope binding (V15R-01 / V15R-02).
+
+    - Rejects cross-project authorizations.
+    - Rejects cross-goal authorizations (e.g. G2 auth verifying G1 task).
+    - Project-level auth (`goal_id=None`) only drills down into a specific goal when
+      `allow_project_drilldown=true` is explicitly set in the operator authorization.
+    - Aligns scope version when `expected_version` is provided.
+    - Verifies required permission action(s) in `config['permissions']`.
+    """
+    scope = config['scope']
+    _require(scope['project'] == expected_project,
+             f"{code}: cross-project authorization ({scope['project']!r} != {expected_project!r})")
+    permissions = config.get('permissions')
+    _require(_strings(permissions), f'{code}: authorization permissions are malformed')
+    if required_actions:
+        _require(any(act in permissions for act in required_actions),
+                 f"{code}: authorization lacks required permission ({'/'.join(required_actions)})")
+    auth_goal = scope['goal_id']
+    if auth_goal is not None:
+        _require(expected_goal is not None and auth_goal == expected_goal,
+                 f"{code}: cross-goal authorization rejected (auth goal={auth_goal!r}, target goal={expected_goal!r})")
+    elif expected_goal is not None:
+        _require(config.get('allow_project_drilldown') is True,
+                 f"{code}: project-level authorization cannot drill down into goal={expected_goal!r} without allow_project_drilldown=true")
+    if expected_version is not None:
+        _require(type(scope['version']) is type(expected_version) and scope['version'] == expected_version,
+                 f"{code}: authorization version mismatch (auth={scope['version']!r}, expected={expected_version!r})")
 
 
 def _scope_config(workspace, authorization):
@@ -484,8 +522,14 @@ def verify_verifier_acceptance_receipt(*, receipt_file, expected_project, expect
 
     ws, _, config = _scope_config(workspace, auth_path)
     scope = config['scope']
-    _require(scope['project'] == expected_project,
-             f"UNVERIFIED_COMPLETION_EVIDENCE: cross-project authorization ({scope['project']!r} != {expected_project!r})")
+    _assert_scope_authorized(
+        config,
+        expected_project=expected_project,
+        expected_goal=expected_goal,
+        expected_version=expected_ac_version,
+        required_actions=('verify', 'decision'),
+        code='UNVERIFIED_COMPLETION_EVIDENCE',
+    )
 
     records_dir = _protected_path(config['records_dir'], ws)
     trusted_dir_raw = config.get('verifier_dir') or config.get('approval_dir')
@@ -500,9 +544,7 @@ def verify_verifier_acceptance_receipt(*, receipt_file, expected_project, expect
     target = _protected_path(receipt_file, ws)
     _require(target.parent == trusted_dir,
              'UNVERIFIED_COMPLETION_EVIDENCE: receipt resides outside operator-controlled verifier directory')
-    doc = _protected_json(target, _MAX_ITEM)
-    raw_bytes = target.read_bytes()
-    digest = hashlib.sha256(raw_bytes).hexdigest()
+    doc, digest = _protected_json_and_digest(target, _MAX_ITEM)
 
     _require(doc.get('receipt_type') in ('verifier_acceptance', 'goal_v2_verify'),
              f"UNVERIFIED_COMPLETION_EVIDENCE: unsupported receipt_type={doc.get('receipt_type')!r}")
@@ -538,7 +580,7 @@ def verify_verifier_acceptance_receipt(*, receipt_file, expected_project, expect
         _require(ac_v == int(expected_ac_version),
                  f"UNVERIFIED_COMPLETION_EVIDENCE: ac_version mismatch ({ac_v} != {expected_ac_version})")
 
-    # Mandatory independent verifier role, session, host binding & evidence digest
+    # Mandatory independent verifier allowlist, role, session, host binding & evidence digest (never skippable!)
     v_role = doc.get('verifier_role')
     v_sess = doc.get('verifier_session')
     _require(v_role == 'verifier',
@@ -546,19 +588,21 @@ def verify_verifier_acceptance_receipt(*, receipt_file, expected_project, expect
     _require(_text(v_sess) and v_sess != owner_session,
              'UNVERIFIED_COMPLETION_EVIDENCE: self-verification by task owner session is forbidden')
     verifiers_allow = config.get('verifiers')
-    if verifiers_allow is not None:
-        _require(_strings(verifiers_allow) and v_sess in verifiers_allow,
-                 f"UNVERIFIED_COMPLETION_EVIDENCE: verifier_session {v_sess!r} is not in authorized verifiers")
+    _require(_strings(verifiers_allow) and len(verifiers_allow) > 0 and v_sess in verifiers_allow,
+             f"UNVERIFIED_COMPLETION_EVIDENCE: verifier_session {v_sess!r} is not in mandatory authorized verifiers allowlist")
+    expected_host_scope = config.get('host_scope')
+    _require(_text(expected_host_scope),
+             'UNVERIFIED_COMPLETION_EVIDENCE: authorization missing mandatory host_scope')
     host_binding = doc.get('host_scope') or doc.get('host_instance_id')
-    _require(_text(host_binding), 'UNVERIFIED_COMPLETION_EVIDENCE: receipt missing host_scope/host_instance_id')
-    if config.get('host_scope'):
-        _require(host_binding == config['host_scope'],
-                 f"UNVERIFIED_COMPLETION_EVIDENCE: host_scope mismatch ({host_binding!r} != {config['host_scope']!r})")
+    _require(_text(host_binding) and host_binding == expected_host_scope,
+             f"UNVERIFIED_COMPLETION_EVIDENCE: host_scope mismatch ({host_binding!r} != {expected_host_scope!r})")
     ev_digest = doc.get('evidence_digest')
     _require(_text(ev_digest), 'UNVERIFIED_COMPLETION_EVIDENCE: receipt missing evidence_digest')
 
     return dict(
         verified=True,
+        provenance='operator_authorized_verifier_receipt',
+        principal=scope['principal'],
         kind=doc['receipt_type'],
         ref=str(target),
         digest=digest,
@@ -578,7 +622,7 @@ def verify_recovery_approval_receipt(*, approval_file, expected_project, expecte
                                      expected_session_id, expected_owner_epoch,
                                      expected_task_id=None, expected_goal_id=None,
                                      expected_strategy=None, authorization=None, workspace=None):
-    """Verify a trusted operator recovery approval receipt against authorization (CL-03 / H2)."""
+    """Verify a trusted operator recovery approval receipt against authorization (CL-03 / H2 / V15R-02)."""
     auth_path = authorization or os.environ.get(AUTHORIZATION_ENV)
     _require(_text(auth_path), 'UNVERIFIED_RECOVERY_APPROVAL: missing trusted operator authorization')
     _require(_text(approval_file), 'UNVERIFIED_RECOVERY_APPROVAL: trusted operator approval_file required')
@@ -586,9 +630,13 @@ def verify_recovery_approval_receipt(*, approval_file, expected_project, expecte
     _require(_text(workspace), 'UNVERIFIED_RECOVERY_APPROVAL: workspace required')
 
     ws, _, config = _scope_config(workspace, auth_path)
-    scope = config['scope']
-    _require(scope['project'] == expected_project,
-             f"CROSS_PROJECT_APPROVAL_REJECTED: scope project {scope['project']!r} != {expected_project!r}")
+    _assert_scope_authorized(
+        config,
+        expected_project=expected_project,
+        expected_goal=expected_goal_id,
+        required_actions=('recovery', 'decision'),
+        code='UNVERIFIED_RECOVERY_APPROVAL',
+    )
 
     records_dir = _protected_path(config['records_dir'], ws)
     approval_dir = _protected_path(config['approval_dir'], ws)
@@ -601,8 +649,7 @@ def verify_recovery_approval_receipt(*, approval_file, expected_project, expecte
     target = _protected_path(approval_file, ws)
     _require(target.parent == approval_dir,
              'UNVERIFIED_RECOVERY_APPROVAL: approval receipt must reside in operator-controlled approval_dir')
-    receipt = _protected_json(target, _MAX_ITEM)
-    digest = hashlib.sha256(target.read_bytes()).hexdigest()
+    receipt, digest = _protected_json_and_digest(target, _MAX_ITEM)
 
     _require(type(receipt.get('schema_version')) is int and receipt['schema_version'] == _SCHEMA,
              'UNVERIFIED_RECOVERY_APPROVAL: unsupported schema_version')

@@ -104,13 +104,18 @@ class TestBatchEContextRecoveryStorage(unittest.TestCase):
         self.assertEqual(r_auto_blk['status'], 'BLOCKED')
         self.assertIn('MISSING_OWNERSHIP_ENFORCE_FENCING', r_auto_blk['recovery']['reason'])
 
-        # Manual recovery persists WAIT_APPROVAL, approves idempotently with trusted operator receipt (APPROVED != EXECUTED!),
-        # and transitions to EXECUTED ONLY with a verified Recovery Bridge execution receipt!
+        # Manual recovery persists WAIT_APPROVAL on a REAL claimed task (owner_epoch>=1), approves idempotently
+        # with trusted operator receipt (APPROVED != EXECUTED!), and transitions to EXECUTED ONLY with verified bridge receipt!
         from tests._trusted_fixtures import make_recovery_receipts
         from tt_coord.recovery import execute_approved_recovery
+        from tt_coord.tasks import claim_coord_task, register_coord_task
+
+        register_coord_task(self.coord, 'proj-e', 'T1', write_paths=['src/t1.rs'], worktree_id=self.proj['worktree_id'])
+        cl_t1 = claim_coord_task(self.coord, 'proj-e', 'T1', owner_agent='builder', owner_session='ses-2')
+        ep_t1 = cl_t1['owner_epoch']
 
         r_man = create_recovery_request(
-            self.coord, 'proj-e', session_id='ses-2', task_id='T1', owner_epoch=2,
+            self.coord, 'proj-e', session_id='ses-2', task_id='T1', owner_epoch=ep_t1,
             failure_category='ECONNRESET', recovery_mode='manual', recovery_id='rec-man-1',
         )
         self.assertEqual(r_man['status'], 'WAIT_APPROVAL')
@@ -119,9 +124,9 @@ class TestBatchEContextRecoveryStorage(unittest.TestCase):
 
         auth_rec, appr_file, exec_file = make_recovery_receipts(
             self.tmp, workspace=self.repo, project_id='proj-e', recovery_id='rec-man-1',
-            old_session_id='ses-2', owner_epoch=2, task_id='T1',
+            old_session_id='ses-2', owner_epoch=ep_t1, task_id='T1',
             approver='human-owner', approval_ref='op:apr-rec-1',
-            new_session_id='ses-2-resumed', new_owner_epoch=3, tag='e03',
+            new_session_id='ses-2-resumed', new_owner_epoch=ep_t1 + 1, tag='e03',
         )
         ap1 = approve_recovery_request(
             self.coord, 'proj-e', 'rec-man-1', approval_file=appr_file, authorization=auth_rec,
@@ -137,7 +142,7 @@ class TestBatchEContextRecoveryStorage(unittest.TestCase):
         )
         self.assertEqual(ex1['status'], 'EXECUTED')
         self.assertEqual(ex1['recovery']['new_session_id'], 'ses-2-resumed')
-        self.assertEqual(ex1['recovery']['owner_epoch'], 3)
+        self.assertEqual(ex1['recovery']['owner_epoch'], ep_t1 + 1)
 
         # Rejection path
         create_recovery_request(

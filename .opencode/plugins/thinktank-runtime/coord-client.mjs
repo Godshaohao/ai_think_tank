@@ -161,6 +161,15 @@ export function createCoordClient({
       };
     },
 
+    lookupActiveTaskForSession(sessionId) {
+      if (!enabled || !sessionId) return null;
+      const res = invoke(['coord-task', 'dag', '--project', projectId], {mutate: false});
+      if (res?.status !== 'OK' || !Array.isArray(res.tasks)) return null;
+      const activeStates = new Set(['CLAIMED', 'WORKING', 'SUBMITTED', 'VERIFYING']);
+      const matches = res.tasks.filter(t => t && t.owner_session === sessionId && activeStates.has(t.state));
+      return matches.length === 1 ? matches[0] : null;
+    },
+
     queryContextPack({taskId = null, goalId = null, scopeRef = null, recipient = null, limit = 10, offset = 0, allowDegradedBudget = true, persist = false} = {}) {
       if (!enabled) return {status: 'DISABLED'};
       const args = ['context-pack', 'build', '--project', projectId, '--limit', String(limit), '--offset', String(offset)];

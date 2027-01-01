@@ -278,7 +278,8 @@ def register_agent(home, project_id, agent_instance_id, role=None, *, alias=None
                 'host_instance_id, status, read_only, heartbeat_at, last_seen, source_id, source) '
                 'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?) '
                 'ON CONFLICT(project_id, agent_instance_id) DO UPDATE SET '
-                'alias=COALESCE(excluded.alias, agents.alias), role=excluded.role, '
+                'alias=COALESCE(excluded.alias, agents.alias), '
+                "role=CASE WHEN excluded.role='UNKNOWN' AND agents.role!='UNKNOWN' THEN agents.role ELSE excluded.role END, "
                 'mode=excluded.mode, model=COALESCE(excluded.model, agents.model), '
                 'worktree_id=COALESCE(excluded.worktree_id, agents.worktree_id), '
                 'host_instance_id=COALESCE(excluded.host_instance_id, agents.host_instance_id), '
@@ -312,10 +313,16 @@ def agent_heartbeat(home, project_id, agent_instance_id, *, status=None,
                 'SELECT * FROM agents WHERE project_id=? AND agent_instance_id=?', (pid, aid)
             ).fetchone()
             require(ex is not None, f'unknown agent_instance_id={aid} in project={pid}')
+            # V15R-04: heartbeat MUST NEVER alter an already-bound host_instance_id, role, or mode!
+            if ex['host_instance_id'] and host_s and ex['host_instance_id'] != host_s:
+                raise ValueError(
+                    f"HOST_INSTANCE_CONFLICT: heartbeat from host={host_s!r} cannot update "
+                    f"agent={aid} bound to host={ex['host_instance_id']!r}"
+                )
             eff_status = str(status).upper() if status else ex['status']
             c.execute(
                 'UPDATE agents SET status=?, heartbeat_at=?, last_seen=?, '
-                'host_instance_id=COALESCE(?, host_instance_id), '
+                'host_instance_id=CASE WHEN host_instance_id IS NULL THEN ? ELSE host_instance_id END, '
                 'worktree_id=COALESCE(?, worktree_id), model=COALESCE(?, model) '
                 'WHERE project_id=? AND agent_instance_id=?',
                 (eff_status, now, now, host_s, wt_s, model_s, pid, aid),

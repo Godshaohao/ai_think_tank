@@ -757,7 +757,12 @@ export async function setupRuntime(ctx,{
   if(coord?.enabled&&e.sessionID){
    const hostRole=(typeof e.agent==='string'&&e.agent.trim())?e.agent.trim():'UNKNOWN';
    reg=coord.registerSession(e.sessionID,hostRole,{mode:chiefMode,worktreeId:effWorktreeId,status:'IDLE'});
-   liveSessions.set(e.sessionID,{role:hostRole,status:'IDLE',lastHbAt:now()});
+   // V15R-04: Only track session in liveSessions if registration actually succeeded (never mask HOST_INSTANCE_CONFLICT!).
+   if(!reg?.failed&&['REGISTERED','ALREADY_REGISTERED'].includes(reg?.status)){
+    liveSessions.set(e.sessionID,{role:hostRole,status:'IDLE',lastHbAt:now()});
+   }else{
+    liveSessions.delete(e.sessionID);
+   }
    if(chiefMode!=='monitor'){
     const ib=coord.mailInbox(e.sessionID,{pendingOnly:true,limit:5});
     if(Array.isArray(ib?.messages)){
@@ -768,7 +773,7 @@ export async function setupRuntime(ctx,{
   }
   emit({kind:'prompt_admission',session:e.sessionID,agent:e.agent??'UNKNOWN',chiefMode,
    worktreeId:effWorktreeId,coordEnabled:Boolean(coord?.enabled),
-   coordStatus:reg?.status??null,pendingInboxCount:pendingMail,pendingMessageIds:pendingIds,autoAcked:false});
+   coordStatus:reg?.status??null,coordError:reg?.error??null,pendingInboxCount:pendingMail,pendingMessageIds:pendingIds,autoAcked:false});
  });
  await hook(ctx.session,'model.request',e=>{
   const sid=typeof e.sessionID==='string'&&e.sessionID?e.sessionID:null;
@@ -816,9 +821,16 @@ export async function setupRuntime(ctx,{
    if(effRecoveryMode==='observe'){
     emit({kind:'recovery_decision',session:sid??'unknown',recoveryMode:effRecoveryMode,action:'OBSERVE_ONLY',reason:r.reason});
    }else if(effRecoveryMode==='manual'){
-    const {goalId,taskId}=sessionScopeFor(sid);
+    const scopeBind=sessionScopeFor(sid);
+    // V15R-02/03: Resolve authoritative claimed task & owner_epoch >= 1 from SQLite (never hardcode ownerEpoch=0!).
+    const authTask=(coord?.enabled&&sid&&typeof coord.lookupActiveTaskForSession==='function')
+     ?coord.lookupActiveTaskForSession(sid):null;
+    const goalId=authTask?.goal_id??scopeBind.goalId;
+    const taskId=authTask?.task_id??scopeBind.taskId;
+    const ownerEpoch=Number.isInteger(authTask?.owner_epoch)?authTask.owner_epoch:0;
+    const reqWorktreeId=authTask?.worktree_id??effWorktreeId;
     const idemRid=sid
-     ?`rec_${createHash('sha256').update(JSON.stringify([hostId,sid,taskId??'',r.category??'',r.actualAttempts??observed])).digest('hex').slice(0,12)}`
+     ?`rec_${createHash('sha256').update(JSON.stringify([hostId,sid,taskId??'',ownerEpoch,r.category??'',r.actualAttempts??observed])).digest('hex').slice(0,12)}`
      :null;
     let persisted=null;
     if(coord?.enabled&&sid&&typeof coord.createRecoveryRequest==='function'){
@@ -828,8 +840,8 @@ export async function setupRuntime(ctx,{
       recoveryMode:'manual',
       goalId,
       taskId,
-      ownerEpoch:0,
-      worktreeId:effWorktreeId,
+      ownerEpoch,
+      worktreeId:reqWorktreeId,
       recoveryId:idemRid,
      });
     }
@@ -838,7 +850,8 @@ export async function setupRuntime(ctx,{
     const durableAction=persistedOk?'WAIT_APPROVAL':(coord?.enabled?'BLOCKED':'WAIT_APPROVAL');
     emit({kind:'recovery_decision',session:sid??'unknown',recoveryMode:effRecoveryMode,
      action:durableAction,reason:r.reason,category:r.category??null,durableRequestRequired:true,
-     recoveryId:persisted?.recovery?.recovery_id??idemRid,durableStatus,persistedInCoord:persistedOk});
+     recoveryId:persisted?.recovery?.recovery_id??idemRid,taskId,goalId,ownerEpoch,
+     durableStatus,persistedInCoord:persistedOk});
    }else if(effRecoveryMode==='auto'){
     const fencingEnforced=effOwnershipMode==='enforce'&&Boolean(ownership);
     if(!(mode==='enforce'&&fencingEnforced&&recovery?.available)){
@@ -874,8 +887,12 @@ export async function setupRuntime(ctx,{
      if(coord?.enabled&&typeof coord.registerSession==='function'){
       const regRole=(typeof role==='string'&&role.trim())?role.trim():'UNKNOWN';
       const regMode=(!parentID&&chiefMode==='monitor')?'monitor':'execution';
-      coord.registerSession(session,regRole,{mode:regMode,worktreeId:effWorktreeId,status:'IDLE'});
-      liveSessions.set(session,{role:regRole,status:'IDLE',lastHbAt:now()});
+      const regRes=coord.registerSession(session,regRole,{mode:regMode,worktreeId:effWorktreeId,status:'IDLE'});
+      if(!regRes?.failed&&['REGISTERED','ALREADY_REGISTERED'].includes(regRes?.status)){
+       liveSessions.set(session,{role:regRole,status:'IDLE',lastHbAt:now()});
+      }else{
+       liveSessions.delete(session);
+      }
      }
      if(ownership){
       try{
