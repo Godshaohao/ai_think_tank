@@ -581,3 +581,134 @@ def dispatch_review_via_bridge(home, project_id, review_id, workspace, bridge_ma
     done['start_called'] = True
     done['attempt_no'] = claim_res['attempt_no']
     return done
+
+
+_ROLE_ROUTING_TABLE = {
+    'OBJECTION': ('decision-expert', 'challenger'),
+    'FAILURE': ('challenger', 'system-architect'),
+    'AC_REWORK': ('verifier', 'decision-expert'),
+    'MILESTONE': ('decision-expert', 'system-architect', 'verifier'),
+    'PERIODIC': ('decision-expert', 'challenger'),
+    'HUMAN_CORRECTION': ('decision-expert', 'knowledge-architect'),
+    'MANUAL': ('decision-expert',),
+}
+
+
+def compute_dedup_active_seconds(timestamps, *, bucket_seconds=60, max_gap_seconds=300):
+    """Compute deduplicated active work seconds from event timestamps (D3).
+
+    Multiple concurrent heartbeats/events inside the same bucket are counted ONCE,
+    and backwards clock jumps never produce negative active time.
+    """
+    parsed = []
+    for ts in timestamps:
+        if not isinstance(ts, str) or not ts.strip():
+            continue
+        try:
+            dt = _parse_iso(ts)
+            parsed.append(dt.timestamp())
+        except ValueError:
+            continue
+    if len(parsed) < 2:
+        return 0
+    parsed.sort()
+    total = 0
+    prev = parsed[0]
+    seen_buckets = {int(prev // bucket_seconds)}
+    for t in parsed[1:]:
+        delta = t - prev
+        if delta <= 0:
+            continue
+        bucket = int(t // bucket_seconds)
+        if bucket in seen_buckets:
+            prev = t
+            continue
+        seen_buckets.add(bucket)
+        if delta <= max_gap_seconds:
+            total += int(delta)
+        else:
+            total += bucket_seconds
+        prev = t
+    return total
+
+
+def evaluate_events_for_reviews(home, project_id, scope_key, *,
+                                candidate_ref=None, mode='observe', bridge_verified=False,
+                                config=None, now_iso=None):
+    """Connect real imported events & open material objections to the deterministic review scheduler (D3).
+
+    Never spawns models in observe mode; returns recommended roles strictly from the 14-agent roster.
+    """
+    pid = stable_id(project_id, 'project_id')
+    skey = stable_id(scope_key, 'scope_key')
+    goal_filter = skey.split(':', 1)[1] if skey.startswith('goal:') else None
+    cfg = dict(DEFAULT_CONFIG)
+    if config:
+        cfg.update(config)
+    cfg['mode'] = mode
+
+    con = connect(home, readonly=True)
+    try:
+        _require_schema_v2(con)
+        st_row = con.execute(
+            'SELECT * FROM review_scheduler_state WHERE project_id=? AND scope_key=?', (pid, skey)
+        ).fetchone()
+        since_ts = st_row['last_tick_at'] if st_row else None
+
+        # 1. Open MATERIAL/BLOCKING objections are NEVER swallowed by periodic cooldown!
+        mat_objs = con.execute(
+            "SELECT objection_id, severity, claim, candidate_ref FROM objections "
+            "WHERE project_id=? AND status IN ('OPEN', 'ACKNOWLEDGED') AND severity IN ('MATERIAL', 'BLOCKING') "
+            "ORDER BY created_at DESC LIMIT 5",
+            (pid,),
+        ).fetchall()
+
+        # 2. Recent imported events since last_tick_at
+        if goal_filter:
+            ev_rows = con.execute(
+                'SELECT event_id, kind, event_at, payload_sha256 FROM event_projection '
+                'WHERE project_id=? AND (goal_id=? OR goal_id IS NULL) ORDER BY seq DESC LIMIT 200',
+                (pid, goal_filter),
+            ).fetchall()
+        else:
+            ev_rows = con.execute(
+                'SELECT event_id, kind, event_at, payload_sha256 FROM event_projection '
+                'WHERE project_id=? ORDER BY seq DESC LIMIT 200',
+                (pid,),
+            ).fetchall()
+    finally:
+        con.close()
+
+    filtered_evs = [r for r in ev_rows if not since_ts or (r['event_at'] and r['event_at'] > since_ts)]
+    fail_evs = [r for r in filtered_evs if r['kind'] in ('failure', 'session_recovery_triggered', 'task_guard_error')]
+    active_sec = compute_dedup_active_seconds([r['event_at'] for r in filtered_evs if r['event_at']])
+    ev_digest = hashlib.sha256(
+        json.dumps([r['payload_sha256'] for r in filtered_evs[:50]] + [candidate_ref or ''], sort_keys=True).encode('utf-8')
+    ).hexdigest()[:16] if (filtered_evs or candidate_ref) else None
+
+    # Determine highest-priority trigger
+    trigger = 'PERIODIC'
+    issue_id = None
+    if mat_objs:
+        trigger = 'OBJECTION'
+        issue_id = mat_objs[0]['objection_id']
+    elif len(fail_evs) >= 2:
+        trigger = 'FAILURE'
+        issue_id = fail_evs[0]['event_id']
+
+    tick_res = review_tick(
+        home, pid, skey,
+        trigger_type=trigger,
+        evidence_digest=ev_digest,
+        candidate_ref=candidate_ref,
+        issue_id=issue_id,
+        active_delta_seconds=active_sec,
+        now_iso=now_iso,
+        config=cfg,
+        bridge_verified=bridge_verified,
+    )
+    tick_res['recommended_roles'] = list(_ROLE_ROUTING_TABLE.get(trigger, ('decision-expert',)))
+    tick_res['dedup_active_seconds'] = active_sec
+    tick_res['observed_events'] = len(filtered_evs)
+    tick_res['open_material_objections'] = len(mat_objs)
+    return tick_res

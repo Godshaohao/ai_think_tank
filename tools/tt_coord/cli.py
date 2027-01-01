@@ -29,9 +29,12 @@ from .mailbox import (
     ack_message,
     flush_decision_outbox,
     inbox,
+    list_blackboard,
     list_objections,
+    post_blackboard,
     raise_objection,
     respond_objection,
+    respond_task_request,
     send_message,
     sync_decision_from_review_record,
     thread_messages,
@@ -41,6 +44,7 @@ from .migrate import migrate_v1_to_v2
 from .review_scheduler import (
     TRIGGER_TYPES,
     dispatch_review_via_bridge,
+    evaluate_events_for_reviews,
     promote_observe_review,
     reconcile_review,
     review_due_status,
@@ -207,7 +211,7 @@ def parse_coord_args(argv):
 
     # G1 deterministic review scheduler (default mode: observe; reuses Goal V2 review_gate semantics)
     rv = actions.add_parser('review', allow_abbrev=False)
-    rv.add_argument('sub', choices=['due', 'status', 'tick', 'list', 'show', 'reconcile', 'issues', 'dispatch', 'promote'])
+    rv.add_argument('sub', choices=['due', 'status', 'tick', 'evaluate', 'list', 'show', 'reconcile', 'issues', 'dispatch', 'promote'])
     rv.add_argument('--project', default=None)
     rv.add_argument('--scope', default=None)
     rv.add_argument('--review-id', default=None)
@@ -227,9 +231,9 @@ def parse_coord_args(argv):
     rv.add_argument('--status', default=None)
     rv.add_argument('--limit', type=int, default=20)
 
-    # R4 SQLite Mailbox (single authority; no file Mailbox dual-write)
+    # R4/v1.4 SQLite Mailbox & Blackboard (single authority; no file Mailbox dual-write)
     ml = actions.add_parser('mail', allow_abbrev=False)
-    ml.add_argument('sub', choices=['send', 'inbox', 'ack', 'thread'])
+    ml.add_argument('sub', choices=['send', 'inbox', 'ack', 'thread', 'respond', 'blackboard-post', 'blackboard-list'])
     ml.add_argument('--project', required=True)
     ml.add_argument('--sender', default=None)
     ml.add_argument('--sender-role', default='chief')
@@ -239,6 +243,10 @@ def parse_coord_args(argv):
     ml.add_argument('--body', default=None)
     ml.add_argument('--message-id', default=None)
     ml.add_argument('--thread-id', default=None)
+    ml.add_argument('--topic', default=None)
+    ml.add_argument('--scope-ref', default=None)
+    ml.add_argument('--decision', default=None)
+    ml.add_argument('--reason', default='')
     ml.add_argument('--recipient', default=None)
     ml.add_argument('--pending-only', action='store_true')
     ml.add_argument('--after-seq', type=int, default=0)
@@ -511,6 +519,14 @@ def run_coord_cli(argv):
                 if not args.project:
                     raise ValueError('review list requires --project')
                 result = review_list(home, args.project, scope_key=args.scope, status=args.status, limit=args.limit)
+            elif args.sub == 'evaluate':
+                if not args.project or not args.scope:
+                    raise ValueError('review evaluate requires --project and --scope')
+                result = evaluate_events_for_reviews(
+                    home, args.project, args.scope,
+                    candidate_ref=args.candidate_ref, mode=args.mode,
+                    bridge_verified=args.bridge_verified, now_iso=args.now,
+                )
             else:
                 if not args.project or not args.scope:
                     raise ValueError('review tick requires --project and --scope')
@@ -535,6 +551,32 @@ def run_coord_cli(argv):
                     sender_instance=args.sender, sender_role=args.sender_role,
                     recipients=args.to, kind=args.kind, subject=args.subject, body=body_val,
                     thread_id=args.thread_id, message_id=args.message_id,
+                )
+            elif args.sub == 'blackboard-post':
+                if not args.sender or not args.kind or not args.topic or not args.subject or args.body is None:
+                    raise ValueError('mail blackboard-post requires --sender, --kind, --topic, --subject, --body')
+                try:
+                    body_val = json.loads(args.body)
+                except ValueError:
+                    body_val = args.body
+                result = post_blackboard(
+                    home, args.project,
+                    sender_instance=args.sender, sender_role=args.sender_role,
+                    kind=args.kind, topic=args.topic, subject=args.subject, body=body_val,
+                    scope_ref=args.scope_ref, thread_id=args.thread_id,
+                    notify_recipients=args.to, message_id=args.message_id,
+                )
+            elif args.sub == 'blackboard-list':
+                result = list_blackboard(
+                    home, args.project, topic=args.topic, scope_ref=args.scope_ref,
+                    after_seq=args.after_seq, limit=args.limit,
+                )
+            elif args.sub == 'respond':
+                if not args.message_id or not args.recipient or not args.decision:
+                    raise ValueError('mail respond requires --message-id, --recipient, --decision')
+                result = respond_task_request(
+                    home, args.project, args.message_id, args.recipient,
+                    decision=args.decision, responder_role=args.sender_role, reason=args.reason,
                 )
             elif args.sub == 'inbox':
                 if not args.recipient:

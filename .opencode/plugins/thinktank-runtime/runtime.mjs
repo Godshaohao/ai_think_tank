@@ -581,11 +581,16 @@ export async function setupRuntime(ctx,{
   emit({kind:'compaction_request',session:e.sessionID,coord:cpMeta});
  });
  await hook(ctx.session,'prompt',e=>{
-  let reg=null;
+  let reg=null,pendingMail=null;
   if(coord?.enabled&&e.sessionID){
    reg=coord.registerSession(e.sessionID,e.agent??'chief');
+   if(chiefMode!=='monitor'){
+    const ib=coord.mailInbox(e.sessionID,{pendingOnly:true,limit:5});
+    pendingMail=Array.isArray(ib?.messages)?ib.messages.length:null;
+   }
   }
-  emit({kind:'prompt_admission',session:e.sessionID,coordEnabled:Boolean(coord?.enabled),coordStatus:reg?.status??null});
+  emit({kind:'prompt_admission',session:e.sessionID,chiefMode,coordEnabled:Boolean(coord?.enabled),
+   coordStatus:reg?.status??null,pendingInboxCount:pendingMail});
  });
  await hook(ctx.session,'model.request',e=>{
   const sid=typeof e.sessionID==='string'&&e.sessionID?e.sessionID:null;

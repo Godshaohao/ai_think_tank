@@ -25,6 +25,7 @@ from .store import (
     _require_schema_v2,
     connect,
     open_regular_nofollow,
+    sanitize_untrusted_text,
     sha256_bytes,
     stable_id,
     utc_now,
@@ -43,6 +44,8 @@ MESSAGE_KINDS = (
     'RESPONSE',
     'INFO',
 )
+HANDLING_STATUSES = ('PENDING', 'ACKED', 'ACCEPTED', 'DECLINED', 'NEGOTIATING', 'HANDLING', 'HANDLED', 'FAILED')
+VISIBILITIES = ('direct', 'blackboard')
 OBJECTION_SEVERITIES = ('INFO', 'MINOR', 'MATERIAL', 'BLOCKING')
 OBJECTION_DISPOSITIONS = ('OPEN', 'ACKNOWLEDGED', 'ACCEPTED', 'PARTIAL', 'REJECTED', 'DEFERRED')
 MAX_BODY_BYTES = 16 * 1024
@@ -66,24 +69,40 @@ def _encode_body(body):
     return raw
 
 
-def send_message(home, project_id, *, sender_instance, sender_role, recipients, kind,
+def send_message(home, project_id, *, sender_instance, sender_role, recipients=(), kind,
                  subject, body, thread_id=None, message_id=None,
+                 parent_message_id=None, correlation_id=None,
+                 topic=None, scope_level=None, scope_ref=None, severity=None,
+                 visibility='direct', goal_id=None, task_id=None,
                  authority_origin='agent', ref_decision_id=None, ref_review_id=None,
                  _trusted_sync=False):
-    """Send an immutable targeted message to explicit recipients inside a single project."""
+    """Send an immutable targeted Mailbox message or shared Blackboard post inside a single SQLite store (D1)."""
     pid = stable_id(project_id, 'project_id')
     sender = stable_id(sender_instance, 'sender_instance')
     srole = stable_id(sender_role, 'sender_role')
     require(kind in MESSAGE_KINDS, f'invalid message kind: {kind}')
-    require(isinstance(recipients, (list, tuple)) and len(recipients) > 0,
-            'recipients must be a non-empty list (no implicit broadcast)')
+    require(visibility in VISIBILITIES, f'invalid visibility: {visibility}')
+    if visibility == 'direct':
+        require(isinstance(recipients, (list, tuple)) and len(recipients) > 0,
+                'recipients must be a non-empty list (no implicit broadcast)')
+    else:
+        require(isinstance(recipients, (list, tuple)), 'recipients must be a list/tuple')
     rcpts = sorted({stable_id(r, 'recipient_instance') for r in recipients})
     require(isinstance(subject, str) and subject.strip(), 'subject required')
     require(len(subject.encode('utf-8')) <= 256, 'subject exceeds 256 bytes')
     tid = stable_id(thread_id, 'thread_id') if thread_id else None
     mid = stable_id(message_id, 'message_id') if message_id else f'msg-{uuid.uuid4().hex[:16]}'
+    pmid = stable_id(parent_message_id, 'parent_message_id') if parent_message_id else None
+    cid = stable_id(correlation_id, 'correlation_id') if correlation_id else None
+    top = stable_id(topic, 'topic') if topic else None
+    gid = stable_id(goal_id, 'goal_id') if goal_id else None
+    tkid = stable_id(task_id, 'task_id') if task_id else None
+    if scope_level is not None:
+        require(scope_level in ('project', 'goal', 'task', 'review'), f'invalid scope_level: {scope_level}')
+    if severity is not None:
+        require(severity in OBJECTION_SEVERITIES, f'invalid severity: {severity}')
 
-    # SECURITY (G3/G4): Normal agents may NOT spoof authoritative DECISION_UPDATE or trusted_human origin!
+    # SECURITY (G3/G4/D1): Normal agents may NOT spoof authoritative DECISION_UPDATE or trusted_human origin!
     if kind == 'DECISION_UPDATE' and not _trusted_sync:
         raise PermissionError('FORGED_DECISION_UPDATE: DECISION_UPDATE may only be emitted via trusted decision-ref sync')
     if authority_origin == 'trusted_human' and not _trusted_sync:
@@ -93,6 +112,9 @@ def send_message(home, project_id, *, sender_instance, sender_role, recipients, 
     canonical = json.dumps({
         'project_id': pid, 'kind': kind, 'sender': sender, 'sender_role': srole,
         'recipients': rcpts, 'subject': subject.strip(), 'body': json.loads(body_json),
+        'visibility': visibility, 'topic': top, 'scope_level': scope_level, 'scope_ref': scope_ref,
+        'correlation_id': cid, 'parent_message_id': pmid, 'severity': severity,
+        'goal_id': gid, 'task_id': tkid,
         'ref_decision_id': ref_decision_id, 'ref_review_id': ref_review_id,
     }, ensure_ascii=False, sort_keys=True).encode('utf-8')
     csha = sha256_bytes(canonical)
@@ -110,27 +132,36 @@ def send_message(home, project_id, *, sender_instance, sender_role, recipients, 
                     raise ValueError('CROSS_PROJECT_MESSAGE_ID_CONFLICT')
                 if ex['content_sha256'] == csha:
                     return dict(status='IDEMPOTENT_REPLAY', project_id=pid, message_id=mid,
-                                kind=ex['kind'], seq=ex['seq'], schema_version=SCHEMA_VERSION)
+                                kind=ex['kind'], seq=ex['seq'], visibility=ex['visibility'],
+                                schema_version=SCHEMA_VERSION)
                 return dict(status='MESSAGE_ID_CONFLICT', project_id=pid, message_id=mid,
                             existing_sha256=ex['content_sha256'], incoming_sha256=csha)
             cur = c.execute(
-                'INSERT INTO mailbox_messages(message_id, project_id, thread_id, kind, sender_instance, '
-                'sender_role, subject, body_json, authority_origin, ref_decision_id, ref_review_id, '
-                'content_sha256, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                (mid, pid, tid or mid, kind, sender, srole, subject.strip(), body_json,
+                'INSERT INTO mailbox_messages(message_id, project_id, thread_id, parent_message_id, '
+                'correlation_id, topic, scope_level, scope_ref, severity, visibility, goal_id, task_id, '
+                'kind, sender_instance, sender_role, subject, body_json, authority_origin, '
+                'ref_decision_id, ref_review_id, content_sha256, created_at) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (mid, pid, tid or mid, pmid, cid, top, scope_level, str(scope_ref) if scope_ref else None,
+                 severity, visibility, gid, tkid, kind, sender, srole, subject.strip(), body_json,
                  authority_origin, ref_decision_id, ref_review_id, csha, now),
             )
             for r in rcpts:
                 c.execute(
                     'INSERT INTO mailbox_recipients(project_id, message_id, recipient_instance, '
-                    'delivery_status, acked_at, ack_note, created_at) VALUES (?, ?, ?, ?, NULL, NULL, ?)',
-                    (pid, mid, r, 'PENDING', now),
+                    'delivery_status, handling_status, acked_at, handled_at, response_message_id, ack_note, created_at) '
+                    'VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?)',
+                    (pid, mid, r, 'PENDING', 'PENDING', now),
                 )
             return dict(
                 status='SENT',
                 project_id=pid,
                 message_id=mid,
                 thread_id=tid or mid,
+                parent_message_id=pmid,
+                correlation_id=cid,
+                topic=top,
+                visibility=visibility,
                 seq=cur.lastrowid,
                 kind=kind,
                 recipients=rcpts,
@@ -141,6 +172,142 @@ def send_message(home, project_id, *, sender_instance, sender_role, recipients, 
         return write_tx(con, op)
     finally:
         con.close()
+
+
+def post_blackboard(home, project_id, *, sender_instance, sender_role, kind, topic,
+                    subject, body, scope_level='project', scope_ref=None,
+                    goal_id=None, task_id=None, severity='INFO', thread_id=None,
+                    parent_message_id=None, correlation_id=None, notify_recipients=(),
+                    message_id=None):
+    """Post an immutable shared Blackboard entry in the single SQLite coordination store (D1)."""
+    require(kind not in ('DECISION_UPDATE',), 'DECISION_UPDATE cannot be posted directly to blackboard')
+    return send_message(
+        home, project_id,
+        sender_instance=sender_instance, sender_role=sender_role,
+        recipients=list(notify_recipients),
+        kind=kind, subject=subject, body=body,
+        thread_id=thread_id, message_id=message_id,
+        parent_message_id=parent_message_id, correlation_id=correlation_id,
+        topic=topic, scope_level=scope_level, scope_ref=scope_ref or project_id,
+        severity=severity, visibility='blackboard',
+        goal_id=goal_id, task_id=task_id,
+        authority_origin='agent',
+    )
+
+
+def list_blackboard(home, project_id, *, topic=None, scope_ref=None, goal_id=None,
+                    task_id=None, after_seq=0, limit=DEFAULT_PAGE_LIMIT):
+    """Read-only Blackboard subscription query (NEVER ACKs messages, strictly project-isolated, D1)."""
+    pid = stable_id(project_id, 'project_id')
+    lim = _clamp_limit(limit)
+    after = max(0, int(after_seq))
+    con = connect(home, readonly=True)
+    try:
+        _require_schema_v2(con)
+        clauses = ['project_id=?', "visibility='blackboard'", 'seq>?']
+        params = [pid, after]
+        if topic:
+            clauses.append('topic=?')
+            params.append(stable_id(topic, 'topic'))
+        if scope_ref:
+            clauses.append('scope_ref=?')
+            params.append(str(scope_ref))
+        if goal_id:
+            clauses.append('goal_id=?')
+            params.append(stable_id(goal_id, 'goal_id'))
+        if task_id:
+            clauses.append('task_id=?')
+            params.append(stable_id(task_id, 'task_id'))
+        where = ' AND '.join(clauses)
+        total = con.execute(f'SELECT COUNT(*) FROM mailbox_messages WHERE {where}', tuple(params)).fetchone()[0]
+        rows = [dict(r) for r in con.execute(
+            f'SELECT * FROM mailbox_messages WHERE {where} ORDER BY seq LIMIT ?',
+            (*params, lim),
+        ).fetchall()]
+        for r in rows:
+            r['body'] = json.loads(r.pop('body_json'))
+            r['subject'] = sanitize_untrusted_text(r.get('subject', ''), 256)
+        next_cursor = rows[-1]['seq'] if rows else after
+        return dict(
+            status='OK', project_id=pid, posts=rows, total=total,
+            next_cursor=next_cursor, read_only=True, schema_version=SCHEMA_VERSION,
+        )
+    finally:
+        con.close()
+
+
+def respond_task_request(home, project_id, message_id, recipient_instance, *,
+                         decision, responder_role='chief', reason='',
+                         proposed_scope=None, response_message_id=None):
+    """Record explicit handling decision (ACCEPTED/DECLINED/NEGOTIATING/HANDLING/HANDLED/FAILED) on a request (D2).
+
+    Strictly distinct from read ACK: only the targeted recipient may respond, and a correlated RESPONSE
+    message is sent back to the original requester.
+    """
+    pid = stable_id(project_id, 'project_id')
+    mid = stable_id(message_id, 'message_id')
+    rcpt = stable_id(recipient_instance, 'recipient_instance')
+    rrole = stable_id(responder_role, 'responder_role')
+    require(decision in ('ACCEPTED', 'DECLINED', 'NEGOTIATING', 'HANDLING', 'HANDLED', 'FAILED'),
+            f'invalid task request decision: {decision}')
+    resp_mid = stable_id(response_message_id, 'response_message_id') if response_message_id else f'resp-{mid}-{rcpt}-{decision.lower()}'
+    now = utc_now()
+
+    con = connect(home, readonly=False)
+    try:
+        def op(c):
+            _require_schema_v2(c)
+            orig = c.execute(
+                'SELECT * FROM mailbox_messages WHERE project_id=? AND message_id=?', (pid, mid)
+            ).fetchone()
+            require(orig is not None, f'unknown message_id={mid} in project={pid}')
+            rec = c.execute(
+                'SELECT * FROM mailbox_recipients WHERE project_id=? AND message_id=? AND recipient_instance=?',
+                (pid, mid, rcpt),
+            ).fetchone()
+            require(rec is not None, f'UNAUTHORIZED_RESPONDER: {rcpt} is not a targeted recipient of {mid}')
+            if rec['handling_status'] == decision and rec['response_message_id'] == resp_mid:
+                return dict(status='IDEMPOTENT_REPLAY', project_id=pid, message_id=mid,
+                            recipient=rcpt, handling_status=decision, response_message_id=resp_mid,
+                            sender_instance=orig['sender_instance'], thread_id=orig['thread_id'])
+            c.execute(
+                "UPDATE mailbox_recipients SET delivery_status='ACKED', acked_at=COALESCE(acked_at, ?), "
+                'handling_status=?, handled_at=?, response_message_id=?, ack_note=? '
+                'WHERE project_id=? AND message_id=? AND recipient_instance=?',
+                (now, decision, now, resp_mid, sanitize_untrusted_text(reason, 256), pid, mid, rcpt),
+            )
+            return dict(
+                status='RECORDED', project_id=pid, message_id=mid, recipient=rcpt,
+                handling_status=decision, response_message_id=resp_mid,
+                sender_instance=orig['sender_instance'], thread_id=orig['thread_id'],
+                goal_id=orig['goal_id'], task_id=orig['task_id'],
+            )
+        res = write_tx(con, op)
+    finally:
+        con.close()
+
+    reply = send_message(
+        home, pid,
+        sender_instance=rcpt, sender_role=rrole,
+        recipients=[res['sender_instance']],
+        kind='RESPONSE',
+        subject=f"[{decision}] Re: {mid}",
+        body={
+            'in_reply_to': mid,
+            'decision': decision,
+            'reason': sanitize_untrusted_text(reason, 512),
+            'proposed_scope': proposed_scope,
+        },
+        thread_id=res['thread_id'],
+        parent_message_id=mid,
+        correlation_id=mid,
+        goal_id=res.get('goal_id'),
+        task_id=res.get('task_id'),
+        message_id=resp_mid,
+    )
+    res['response_message'] = reply
+    res['schema_version'] = SCHEMA_VERSION
+    return res
 
 
 def inbox(home, project_id, recipient_instance, *, pending_only=False, after_seq=0,
