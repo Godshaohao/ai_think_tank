@@ -104,7 +104,11 @@ class TestBatchEContextRecoveryStorage(unittest.TestCase):
         self.assertEqual(r_auto_blk['status'], 'BLOCKED')
         self.assertIn('MISSING_OWNERSHIP_ENFORCE_FENCING', r_auto_blk['recovery']['reason'])
 
-        # Manual recovery persists WAIT_APPROVAL, approves idempotently with operator ref
+        # Manual recovery persists WAIT_APPROVAL, approves idempotently with trusted operator receipt (APPROVED != EXECUTED!),
+        # and transitions to EXECUTED ONLY with a verified Recovery Bridge execution receipt!
+        from _trusted_fixtures import make_recovery_receipts
+        from tt_coord.recovery import execute_approved_recovery
+
         r_man = create_recovery_request(
             self.coord, 'proj-e', session_id='ses-2', task_id='T1', owner_epoch=2,
             failure_category='ECONNRESET', recovery_mode='manual', recovery_id='rec-man-1',
@@ -113,16 +117,27 @@ class TestBatchEContextRecoveryStorage(unittest.TestCase):
         listed = list_recovery_requests(self.coord, 'proj-e', status='WAIT_APPROVAL')
         self.assertEqual(len(listed['requests']), 1)
 
-        ap1 = approve_recovery_request(
-            self.coord, 'proj-e', 'rec-man-1', approval_ref='op:apr-rec-1',
-            approver='human-owner', new_session_id='ses-2-resumed',
+        auth_rec, appr_file, exec_file = make_recovery_receipts(
+            self.tmp, workspace=self.repo, project_id='proj-e', recovery_id='rec-man-1',
+            old_session_id='ses-2', owner_epoch=2, task_id='T1',
+            approver='human-owner', approval_ref='op:apr-rec-1',
+            new_session_id='ses-2-resumed', new_owner_epoch=3, tag='e03',
         )
-        self.assertEqual(ap1['status'], 'EXECUTED')
+        ap1 = approve_recovery_request(
+            self.coord, 'proj-e', 'rec-man-1', approval_file=appr_file, authorization=auth_rec,
+        )
+        self.assertEqual(ap1['status'], 'APPROVED')
         ap2 = approve_recovery_request(
-            self.coord, 'proj-e', 'rec-man-1', approval_ref='op:apr-rec-1',
-            approver='human-owner', new_session_id='ses-2-resumed',
+            self.coord, 'proj-e', 'rec-man-1', approval_file=appr_file, authorization=auth_rec,
         )
         self.assertEqual(ap2['status'], 'IDEMPOTENT_REPLAY')
+
+        ex1 = execute_approved_recovery(
+            self.coord, 'proj-e', 'rec-man-1', execution_receipt=exec_file, authorization=auth_rec,
+        )
+        self.assertEqual(ex1['status'], 'EXECUTED')
+        self.assertEqual(ex1['recovery']['new_session_id'], 'ses-2-resumed')
+        self.assertEqual(ex1['recovery']['owner_epoch'], 3)
 
         # Rejection path
         create_recovery_request(

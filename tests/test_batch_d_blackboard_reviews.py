@@ -134,9 +134,12 @@ class TestBatchDBlackboardAndReviews(unittest.TestCase):
         ep = cl['owner_epoch']
         for st in ('WORKING', 'SUBMITTED', 'VERIFYING'):
             transition_coord_task(self.coord, 'proj-d', 'T-PARSE', st, owner_epoch=ep, owner_session='ses-b')
-        vref = make_verifier_receipt(self.tmp, project_id='proj-d', task_id='T-PARSE', owner_epoch=ep)
+        vref, vauth = make_verifier_receipt(
+            self.tmp, workspace=self.repo_a, project_id='proj-d', task_id='T-PARSE', owner_epoch=ep,
+        )
         done = transition_coord_task(
-            self.coord, 'proj-d', 'T-PARSE', 'DONE', owner_epoch=ep, owner_session='ses-b', verification_ref=vref,
+            self.coord, 'proj-d', 'T-PARSE', 'DONE', owner_epoch=ep, owner_session='ses-b',
+            verification_ref=vref, authorization=vauth,
         )
         self.assertEqual(done['status'], 'OK')
 

@@ -465,6 +465,190 @@ def verify_approved_decision_record(*, approval_file, expected_project, authoriz
     )
 
 
+def verify_verifier_acceptance_receipt(*, receipt_file, expected_project, expected_task,
+                                       expected_goal=None, expected_epoch, expected_candidate=None,
+                                       expected_ac_version=None, owner_session,
+                                       authorization=None, workspace=None):
+    """Verify an independent Verifier / Goal V2 acceptance receipt against operator authorization (CL-02 / H1).
+
+    Rejects plain arbitrary JSON on disk, missing operator authorization, untrusted directories,
+    symlinks/hardlinks, self-verification, missing mandatory fields (goal_id/owner_epoch/candidate_ref/ac_version/evidence_digest),
+    and cross-project/cross-task/stale receipts.
+    """
+    auth_path = authorization or os.environ.get(AUTHORIZATION_ENV)
+    _require(_text(auth_path), 'UNVERIFIED_COMPLETION_EVIDENCE: missing trusted operator authorization')
+    _require(_text(expected_project), 'UNVERIFIED_COMPLETION_EVIDENCE: expected_project required')
+    _require(_text(expected_task), 'UNVERIFIED_COMPLETION_EVIDENCE: expected_task required')
+    _require(_text(workspace), 'UNVERIFIED_COMPLETION_EVIDENCE: workspace required')
+    _require(type(expected_epoch) is int and expected_epoch > 0, 'UNVERIFIED_COMPLETION_EVIDENCE: expected_epoch required')
+
+    ws, _, config = _scope_config(workspace, auth_path)
+    scope = config['scope']
+    _require(scope['project'] == expected_project,
+             f"UNVERIFIED_COMPLETION_EVIDENCE: cross-project authorization ({scope['project']!r} != {expected_project!r})")
+
+    records_dir = _protected_path(config['records_dir'], ws)
+    trusted_dir_raw = config.get('verifier_dir') or config.get('approval_dir')
+    _require(_text(trusted_dir_raw), 'UNVERIFIED_COMPLETION_EVIDENCE: authorization missing verifier_dir/approval_dir')
+    trusted_dir = _protected_path(trusted_dir_raw, ws)
+    _require(not trusted_dir.is_relative_to(records_dir) and not records_dir.is_relative_to(trusted_dir),
+             'UNVERIFIED_COMPLETION_EVIDENCE: verifier_dir must be separate from records_dir')
+    td_info = trusted_dir.stat()
+    _require(stat.S_ISDIR(td_info.st_mode) and td_info.st_uid in _TRUSTED_UIDS and not td_info.st_mode & 0o022,
+             'UNVERIFIED_COMPLETION_EVIDENCE: verifier directory is not operator-controlled')
+
+    target = _protected_path(receipt_file, ws)
+    _require(target.parent == trusted_dir,
+             'UNVERIFIED_COMPLETION_EVIDENCE: receipt resides outside operator-controlled verifier directory')
+    doc = _protected_json(target, _MAX_ITEM)
+    raw_bytes = target.read_bytes()
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+
+    _require(doc.get('receipt_type') in ('verifier_acceptance', 'goal_v2_verify'),
+             f"UNVERIFIED_COMPLETION_EVIDENCE: unsupported receipt_type={doc.get('receipt_type')!r}")
+    verdict = doc.get('verdict') or doc.get('status')
+    _require(verdict == 'PASS', f'UNVERIFIED_COMPLETION_EVIDENCE: receipt verdict={verdict!r} != PASS')
+    _require(doc.get('project_id') == expected_project,
+             f"UNVERIFIED_COMPLETION_EVIDENCE: cross-project receipt ({doc.get('project_id')!r} != {expected_project!r})")
+    _require(doc.get('task_id') == expected_task,
+             f"UNVERIFIED_COMPLETION_EVIDENCE: task mismatch ({doc.get('task_id')!r} != {expected_task!r})")
+
+    # Mandatory goal binding when task belongs to a goal (missing field NEVER passes by omission!)
+    if expected_goal is not None:
+        _require(_text(doc.get('goal_id')) and doc.get('goal_id') == expected_goal,
+                 f"UNVERIFIED_COMPLETION_EVIDENCE: missing or mismatched goal_id ({doc.get('goal_id')!r} != {expected_goal!r})")
+    elif doc.get('goal_id') is not None:
+        _require(_text(doc.get('goal_id')), 'UNVERIFIED_COMPLETION_EVIDENCE: invalid goal_id')
+
+    # Mandatory owner_epoch binding
+    _require(type(doc.get('owner_epoch')) is int and doc['owner_epoch'] == expected_epoch,
+             f"UNVERIFIED_COMPLETION_EVIDENCE: missing or stale owner_epoch ({doc.get('owner_epoch')!r} != {expected_epoch})")
+
+    # Mandatory candidate_ref binding
+    cand = doc.get('candidate_ref')
+    _require(_text(cand), 'UNVERIFIED_COMPLETION_EVIDENCE: receipt missing candidate_ref')
+    if expected_candidate is not None:
+        _require(cand == expected_candidate,
+                 f"UNVERIFIED_COMPLETION_EVIDENCE: stale candidate_ref ({cand!r} != {expected_candidate!r})")
+
+    # Mandatory ac_version binding
+    ac_v = doc.get('ac_version')
+    _require(type(ac_v) is int and ac_v > 0, 'UNVERIFIED_COMPLETION_EVIDENCE: receipt missing integer ac_version')
+    if expected_ac_version is not None:
+        _require(ac_v == int(expected_ac_version),
+                 f"UNVERIFIED_COMPLETION_EVIDENCE: ac_version mismatch ({ac_v} != {expected_ac_version})")
+
+    # Mandatory independent verifier role, session, host binding & evidence digest
+    v_role = doc.get('verifier_role')
+    v_sess = doc.get('verifier_session')
+    _require(v_role == 'verifier',
+             f"UNVERIFIED_COMPLETION_EVIDENCE: verifier_role must be 'verifier' (got {v_role!r})")
+    _require(_text(v_sess) and v_sess != owner_session,
+             'UNVERIFIED_COMPLETION_EVIDENCE: self-verification by task owner session is forbidden')
+    verifiers_allow = config.get('verifiers')
+    if verifiers_allow is not None:
+        _require(_strings(verifiers_allow) and v_sess in verifiers_allow,
+                 f"UNVERIFIED_COMPLETION_EVIDENCE: verifier_session {v_sess!r} is not in authorized verifiers")
+    host_binding = doc.get('host_scope') or doc.get('host_instance_id')
+    _require(_text(host_binding), 'UNVERIFIED_COMPLETION_EVIDENCE: receipt missing host_scope/host_instance_id')
+    if config.get('host_scope'):
+        _require(host_binding == config['host_scope'],
+                 f"UNVERIFIED_COMPLETION_EVIDENCE: host_scope mismatch ({host_binding!r} != {config['host_scope']!r})")
+    ev_digest = doc.get('evidence_digest')
+    _require(_text(ev_digest), 'UNVERIFIED_COMPLETION_EVIDENCE: receipt missing evidence_digest')
+
+    return dict(
+        verified=True,
+        kind=doc['receipt_type'],
+        ref=str(target),
+        digest=digest,
+        evidence_digest=ev_digest.strip(),
+        candidate_ref=cand.strip(),
+        owner_epoch=doc['owner_epoch'],
+        ac_version=ac_v,
+        goal_id=doc.get('goal_id'),
+        verifier_role=v_role,
+        verifier_session=v_sess.strip(),
+        host_binding=host_binding.strip(),
+        verified_by=f'{v_role}:{v_sess.strip()}',
+    )
+
+
+def verify_recovery_approval_receipt(*, approval_file, expected_project, expected_recovery_id,
+                                     expected_session_id, expected_owner_epoch,
+                                     expected_task_id=None, expected_goal_id=None,
+                                     expected_strategy=None, authorization=None, workspace=None):
+    """Verify a trusted operator recovery approval receipt against authorization (CL-03 / H2)."""
+    auth_path = authorization or os.environ.get(AUTHORIZATION_ENV)
+    _require(_text(auth_path), 'UNVERIFIED_RECOVERY_APPROVAL: missing trusted operator authorization')
+    _require(_text(approval_file), 'UNVERIFIED_RECOVERY_APPROVAL: trusted operator approval_file required')
+    _require(_text(expected_project), 'UNVERIFIED_RECOVERY_APPROVAL: expected_project required')
+    _require(_text(workspace), 'UNVERIFIED_RECOVERY_APPROVAL: workspace required')
+
+    ws, _, config = _scope_config(workspace, auth_path)
+    scope = config['scope']
+    _require(scope['project'] == expected_project,
+             f"CROSS_PROJECT_APPROVAL_REJECTED: scope project {scope['project']!r} != {expected_project!r}")
+
+    records_dir = _protected_path(config['records_dir'], ws)
+    approval_dir = _protected_path(config['approval_dir'], ws)
+    _require(not approval_dir.is_relative_to(records_dir) and not records_dir.is_relative_to(approval_dir),
+             'UNVERIFIED_RECOVERY_APPROVAL: approval_dir must be separate from records_dir')
+    ap_info = approval_dir.stat()
+    _require(stat.S_ISDIR(ap_info.st_mode) and ap_info.st_uid in _TRUSTED_UIDS and not ap_info.st_mode & 0o022,
+             'UNVERIFIED_RECOVERY_APPROVAL: approval_dir is not operator-controlled')
+
+    target = _protected_path(approval_file, ws)
+    _require(target.parent == approval_dir,
+             'UNVERIFIED_RECOVERY_APPROVAL: approval receipt must reside in operator-controlled approval_dir')
+    receipt = _protected_json(target, _MAX_ITEM)
+    digest = hashlib.sha256(target.read_bytes()).hexdigest()
+
+    _require(type(receipt.get('schema_version')) is int and receipt['schema_version'] == _SCHEMA,
+             'UNVERIFIED_RECOVERY_APPROVAL: unsupported schema_version')
+    _require(receipt.get('receipt_type') == 'recovery_approval' and receipt.get('approved') is True,
+             'UNVERIFIED_RECOVERY_APPROVAL: receipt must be an explicit recovery_approval with approved=true')
+    _require(receipt.get('workspace') == str(ws), 'UNVERIFIED_RECOVERY_APPROVAL: workspace mismatch')
+    _require(receipt.get('project_id') == expected_project,
+             f"CROSS_PROJECT_APPROVAL_REJECTED: receipt project {receipt.get('project_id')!r} != {expected_project!r}")
+    _require(receipt.get('recovery_id') == expected_recovery_id,
+             f"UNVERIFIED_RECOVERY_APPROVAL: recovery_id mismatch ({receipt.get('recovery_id')!r} != {expected_recovery_id!r})")
+    _require(receipt.get('session_id') == expected_session_id,
+             f"UNVERIFIED_RECOVERY_APPROVAL: session_id mismatch ({receipt.get('session_id')!r} != {expected_session_id!r})")
+    _require(type(receipt.get('owner_epoch')) is int and receipt['owner_epoch'] == int(expected_owner_epoch),
+             f"UNVERIFIED_RECOVERY_APPROVAL: owner_epoch mismatch ({receipt.get('owner_epoch')!r} != {expected_owner_epoch})")
+    if expected_task_id is not None:
+        _require(receipt.get('task_id') == expected_task_id,
+                 f"UNVERIFIED_RECOVERY_APPROVAL: task_id mismatch ({receipt.get('task_id')!r} != {expected_task_id!r})")
+    if expected_goal_id is not None:
+        _require(receipt.get('goal_id') == expected_goal_id,
+                 f"UNVERIFIED_RECOVERY_APPROVAL: goal_id mismatch ({receipt.get('goal_id')!r} != {expected_goal_id!r})")
+    strategy = receipt.get('strategy')
+    _require(_text(strategy), 'UNVERIFIED_RECOVERY_APPROVAL: receipt missing strategy')
+    if expected_strategy is not None:
+        _require(strategy == expected_strategy,
+                 f"UNVERIFIED_RECOVERY_APPROVAL: strategy mismatch ({strategy!r} != {expected_strategy!r})")
+
+    approvers = config.get('approvers')
+    approver = receipt.get('approver')
+    approval_ref = receipt.get('approval_ref')
+    _require(_strings(approvers) and _text(approver) and approver in approvers,
+             'UNVERIFIED_RECOVERY_APPROVAL: approver is unauthorized')
+    _require(_text(approval_ref), 'UNVERIFIED_RECOVERY_APPROVAL: missing approval_ref')
+
+    return dict(
+        verified=True,
+        trust_status='VERIFIED_HUMAN',
+        recovery_id=expected_recovery_id,
+        project_id=expected_project,
+        approver=approver.strip(),
+        approval_ref=approval_ref.strip(),
+        strategy=strategy.strip(),
+        approval_digest=digest,
+        authority_path=str(target),
+    )
+
+
 def add_record_commands(sub):
     for name, help_text in (
             ('review-save', 'Save or retry minutes in the authorized task record'),

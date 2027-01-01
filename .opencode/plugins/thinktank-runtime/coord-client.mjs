@@ -130,6 +130,22 @@ export function createCoordClient({
       return invoke(args, {mutate: false});
     },
 
+    createRecoveryRequest({sessionId, failureCategory = 'PROVIDER_TRANSPORT_ERROR', recoveryMode = 'manual', goalId = null, taskId = null, ownerEpoch = 0, worktreeId = null, recoveryId = null} = {}) {
+      if (!enabled || !sessionId) return {status: 'DISABLED'};
+      const args = [
+        'recovery', 'create', '--project', projectId,
+        '--session', String(sessionId),
+        '--failure-category', String(failureCategory),
+        '--mode', String(recoveryMode),
+        '--owner-epoch', String(ownerEpoch ?? 0),
+      ];
+      if (goalId) args.push('--goal', String(goalId));
+      if (taskId) args.push('--task', String(taskId));
+      if (worktreeId) args.push('--worktree-id', String(worktreeId));
+      if (recoveryId) args.push('--recovery-id', String(recoveryId));
+      return invoke(args, {mutate: true});
+    },
+
     stats() {
       const sorted = [...latenciesMs].sort((a, b) => a - b);
       const pick = p => (sorted.length ? Number(sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))].toFixed(2)) : null);

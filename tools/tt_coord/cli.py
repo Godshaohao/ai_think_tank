@@ -44,6 +44,7 @@ from .migrate import migrate_v1_to_v2
 from .recovery import (
     approve_recovery_request,
     create_recovery_request,
+    execute_approved_recovery,
     list_recovery_requests,
     reject_recovery_request,
 )
@@ -194,6 +195,8 @@ def parse_coord_args(argv):
     ct.add_argument('--next-state', default=None)
     ct.add_argument('--verification-ref', default=None)
     ct.add_argument('--candidate-ref', default=None)
+    ct.add_argument('--authorization', default=None)
+    ct.add_argument('--workspace', default=None)
     ct.add_argument('--lease-seconds', type=int, default=600)
     ct.add_argument('--claim-receipt-id', default=None)
 
@@ -309,14 +312,20 @@ def parse_coord_args(argv):
 
     # E2 durable manual/auto recovery requests
     rc = actions.add_parser('recovery', allow_abbrev=False)
-    rc.add_argument('sub', choices=['create', 'approve', 'reject', 'list'])
+    rc.add_argument('sub', choices=['create', 'approve', 'execute', 'reject', 'list'])
     rc.add_argument('--project', required=True)
     rc.add_argument('--recovery-id', default=None)
     rc.add_argument('--session', default=None)
     rc.add_argument('--task', default=None)
     rc.add_argument('--goal', default=None)
+    rc.add_argument('--owner-epoch', type=int, default=0)
+    rc.add_argument('--worktree-id', default=None)
     rc.add_argument('--failure-category', default='PROVIDER_TRANSPORT_ERROR')
     rc.add_argument('--mode', choices=['off', 'observe', 'manual', 'auto'], default='manual')
+    rc.add_argument('--approval-file', default=None)
+    rc.add_argument('--execution-receipt', default=None)
+    rc.add_argument('--authorization', default=None)
+    rc.add_argument('--workspace', default=None)
     rc.add_argument('--approval-ref', default=None)
     rc.add_argument('--approver', default=None)
     rc.add_argument('--new-session', default=None)
@@ -481,6 +490,8 @@ def run_coord_cli(argv):
                     owner_epoch=args.owner_epoch, owner_session=args.owner_session,
                     verification_ref=args.verification_ref,
                     candidate_ref=args.candidate_ref,
+                    authorization=args.authorization,
+                    workspace=args.workspace,
                 )
         elif args.action == 'decision-ref':
             if args.sub == 'list':
@@ -692,15 +703,26 @@ def run_coord_cli(argv):
                 result = create_recovery_request(
                     home, args.project, session_id=args.session,
                     failure_category=args.failure_category, recovery_mode=args.mode,
-                    goal_id=args.goal, task_id=args.task, recovery_id=args.recovery_id,
+                    goal_id=args.goal, task_id=args.task, owner_epoch=args.owner_epoch,
+                    worktree_id=args.worktree_id, recovery_id=args.recovery_id,
                 )
             elif args.sub == 'approve':
-                if not args.recovery_id or not args.approval_ref or not args.approver:
-                    raise ValueError('recovery approve requires --recovery-id, --approval-ref, --approver')
+                if not args.recovery_id or not args.approval_file:
+                    raise ValueError('recovery approve requires --recovery-id and --approval-file')
                 result = approve_recovery_request(
                     home, args.project, args.recovery_id,
+                    approval_file=args.approval_file,
                     approval_ref=args.approval_ref, approver=args.approver,
+                    authorization=args.authorization, workspace=args.workspace,
                     new_session_id=args.new_session,
+                )
+            elif args.sub == 'execute':
+                if not args.recovery_id or not args.execution_receipt:
+                    raise ValueError('recovery execute requires --recovery-id and --execution-receipt')
+                result = execute_approved_recovery(
+                    home, args.project, args.recovery_id,
+                    execution_receipt=args.execution_receipt,
+                    authorization=args.authorization, workspace=args.workspace,
                 )
             else:
                 if not args.recovery_id or not args.approver or not args.reason:

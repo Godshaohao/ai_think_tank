@@ -398,17 +398,16 @@ class TestBatchACorrectness(unittest.TestCase):
                 verification_ref=str(stale_rec),
             )
 
-        # MC-A09: Real independent Verifier receipt completes TA & unlocks TB once; replay is idempotent!
-        good_rec = self.tmp / 'good_verify.json'
-        good_rec.write_text(json.dumps({
-            'receipt_type': 'verifier_acceptance', 'verdict': 'PASS',
-            'project_id': 'proj-a', 'task_id': 'TA', 'goal_id': 'G1',
-            'verifier_role': 'verifier', 'verifier_session': 'ses-verifier-1',
-            'owner_epoch': ep, 'candidate_ref': 'commit-123', 'ac_version': 1,
-        }), encoding='utf-8')
+        # MC-A09: Real operator-authorized independent Verifier receipt completes TA & unlocks TB once; replay is idempotent!
+        from _trusted_fixtures import make_verifier_receipt
+        good_rec, good_auth = make_verifier_receipt(
+            self.tmp, workspace=self.repo, project_id='proj-a', task_id='TA',
+            goal_id='G1', owner_epoch=ep, candidate_ref='commit-123', ac_version=1,
+            verifier_session='ses-verifier-1',
+        )
         done1 = transition_coord_task(
             self.coord, 'proj-a', 'TA', 'DONE', owner_epoch=ep, owner_session='ses-owner',
-            verification_ref=str(good_rec),
+            verification_ref=good_rec, authorization=good_auth,
         )
         self.assertEqual(done1['status'], 'OK')
         self.assertEqual(done1['unlocked_tasks'], ['TB'])
@@ -416,7 +415,7 @@ class TestBatchACorrectness(unittest.TestCase):
 
         done2 = transition_coord_task(
             self.coord, 'proj-a', 'TA', 'DONE', owner_epoch=ep, owner_session='ses-owner',
-            verification_ref=str(good_rec),
+            verification_ref=good_rec, authorization=good_auth,
         )
         self.assertEqual(done2['status'], 'ALREADY_DONE_IDEMPOTENT')
         self.assertEqual(done2['unlocked_tasks'], [])

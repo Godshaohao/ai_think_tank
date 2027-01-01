@@ -236,18 +236,42 @@ def claim_coord_task(home, project_id, task_id, *, owner_agent, owner_session,
 
 
 def _verify_completion_evidence(con, pid, task_row, verification_ref, *,
-                                expected_candidate_ref=None, expected_ac_version=None):
-    """Validate an authoritative Cargo v2 build receipt or independent Verifier acceptance receipt (A4).
+                                expected_candidate_ref=None, expected_ac_version=None,
+                                authorization=None, workspace=None):
+    """Validate an authoritative Cargo v2 build receipt or operator-authorized Verifier receipt (A4 / H1 / CL-02).
 
-    Never accepts arbitrary/unbacked free strings (e.g. 'nonexistent-fake-ref').
+    Never accepts arbitrary/unbacked free strings or plain untrusted JSON files on disk.
+    Forbids caller from replacing an already-pinned candidate_ref, and forbids receipt replay
+    across distinct tasks or candidates.
     """
+    from goal_loop_v2.review_records import verify_verifier_acceptance_receipt
+
     require(isinstance(verification_ref, str) and verification_ref.strip(),
             'UNVERIFIED_COMPLETION_EVIDENCE: DONE requires explicit verified evidence reference')
     ref = verification_ref.strip()
     tid = task_row['task_id']
     owner_sess = task_row['owner_session']
     owner_epoch = int(task_row['owner_epoch'])
-    pinned_cand = expected_candidate_ref or task_row['candidate_ref']
+    stored_cand = task_row['candidate_ref']
+    if stored_cand and expected_candidate_ref and expected_candidate_ref != stored_cand:
+        raise ValueError(
+            f'UNVERIFIED_COMPLETION_EVIDENCE: caller cannot replace pinned candidate_ref '
+            f'({stored_cand!r} != {expected_candidate_ref!r})'
+        )
+    pinned_cand = stored_cand or expected_candidate_ref
+    exp_ac = int(expected_ac_version) if expected_ac_version is not None else int(task_row['plan_version'] or 1)
+
+    def _assert_no_receipt_reuse(digest, bound_cand):
+        dup = con.execute(
+            'SELECT task_id, candidate_ref FROM coord_tasks '
+            'WHERE project_id=? AND verification_digest=? AND (task_id!=? OR COALESCE(candidate_ref, "")!=COALESCE(?, ""))',
+            (pid, digest, tid, bound_cand or ''),
+        ).fetchone()
+        if dup is not None:
+            raise ValueError(
+                f"UNVERIFIED_COMPLETION_EVIDENCE: receipt digest already bound to task={dup['task_id']!r} "
+                f"candidate={dup['candidate_ref']!r}"
+            )
 
     # Source 1: Cargo v2 build receipt already ingested into `build_receipt_refs` for this project & task
     if ref.startswith('build_receipt:'):
@@ -270,82 +294,73 @@ def _verify_completion_evidence(con, pid, task_row, verification_ref, *,
                 f'UNVERIFIED_COMPLETION_EVIDENCE: receipt {rid!r} acceptance_eligible is false')
         if rec['conflict_status'] not in (None, '', 'NONE', 'OK'):
             raise ValueError(f'UNVERIFIED_COMPLETION_EVIDENCE: receipt {rid!r} has conflict_status={rec["conflict_status"]!r}')
+        rec_cands = [c for c in (rec['commit_sha'], rec['candidate_fingerprint']) if c]
+        require(rec_cands, f'UNVERIFIED_COMPLETION_EVIDENCE: receipt {rid!r} missing candidate fingerprint/commit')
         if pinned_cand:
-            cand_ok = pinned_cand in (rec['commit_sha'], rec['candidate_fingerprint'])
-            require(cand_ok, f'UNVERIFIED_COMPLETION_EVIDENCE: receipt {rid!r} candidate does not match {pinned_cand!r}')
+            require(pinned_cand in rec_cands,
+                    f'UNVERIFIED_COMPLETION_EVIDENCE: receipt {rid!r} candidate does not match {pinned_cand!r}')
+            bound_cand = pinned_cand
+        else:
+            bound_cand = rec['candidate_fingerprint'] or rec['commit_sha']
+        _assert_no_receipt_reuse(rec['receipt_sha256'], bound_cand)
         return dict(
             kind='cargo_v2_receipt',
             ref=ref,
             digest=rec['receipt_sha256'],
+            candidate_ref=bound_cand,
+            owner_epoch=owner_epoch,
+            ac_version=exp_ac,
             verified_by=f'build_receipt:{rid}',
         )
 
-    # Source 2: Canonical independent Verifier / Goal V2 acceptance JSON receipt on disk
+    # Source 2: Operator-authorized independent Verifier / Goal V2 acceptance JSON receipt outside workspace
     file_path_str = ref[len('file:'):] if ref.startswith('file:') else (ref if ref.startswith('/') else None)
     if file_path_str:
-        p = Path(file_path_str)
-        require(p.is_absolute() and '..' not in p.parts,
-                'UNVERIFIED_COMPLETION_EVIDENCE: verifier receipt path must be canonical absolute')
-        fd, _ = open_regular_nofollow(p)
-        try:
-            chunks = []
-            while True:
-                chunk = os.read(fd, 65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            raw = b''.join(chunks)
-        finally:
-            os.close(fd)
-        digest = sha256_bytes(raw)
-        try:
-            doc = json.loads(raw.decode('utf-8'))
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise ValueError(f'UNVERIFIED_COMPLETION_EVIDENCE: invalid receipt JSON: {exc}') from exc
-        require(isinstance(doc, dict), 'UNVERIFIED_COMPLETION_EVIDENCE: receipt must be JSON object')
-        require(doc.get('receipt_type') in ('verifier_acceptance', 'goal_v2_verify'),
-                f"UNVERIFIED_COMPLETION_EVIDENCE: unsupported receipt_type={doc.get('receipt_type')!r}")
-        verdict = doc.get('verdict') or doc.get('status')
-        require(verdict == 'PASS', f'UNVERIFIED_COMPLETION_EVIDENCE: receipt verdict={verdict!r} != PASS')
-        require(doc.get('project_id') == pid,
-                f"UNVERIFIED_COMPLETION_EVIDENCE: cross-project receipt ({doc.get('project_id')!r} != {pid!r})")
-        require(doc.get('task_id') == tid,
-                f"UNVERIFIED_COMPLETION_EVIDENCE: task mismatch ({doc.get('task_id')!r} != {tid!r})")
-        if task_row['goal_id'] and doc.get('goal_id') is not None:
-            require(doc.get('goal_id') == task_row['goal_id'],
-                    f"UNVERIFIED_COMPLETION_EVIDENCE: goal mismatch ({doc.get('goal_id')!r} != {task_row['goal_id']!r})")
-        v_role = doc.get('verifier_role')
-        v_sess = doc.get('verifier_session')
-        require(v_role == 'verifier' or doc.get('independent_verifier') is True,
-                'UNVERIFIED_COMPLETION_EVIDENCE: receipt must come from an independent verifier')
-        require(isinstance(v_sess, str) and v_sess.strip() and v_sess != owner_sess,
-                'UNVERIFIED_COMPLETION_EVIDENCE: self-verification by task owner session is forbidden')
-        if 'owner_epoch' in doc and doc['owner_epoch'] is not None:
-            require(int(doc['owner_epoch']) == owner_epoch,
-                    f"UNVERIFIED_COMPLETION_EVIDENCE: stale owner_epoch ({doc['owner_epoch']} != {owner_epoch})")
-        if pinned_cand:
-            require(doc.get('candidate_ref') == pinned_cand,
-                    f"UNVERIFIED_COMPLETION_EVIDENCE: stale candidate_ref ({doc.get('candidate_ref')!r} != {pinned_cand!r})")
-        exp_ac = expected_ac_version if expected_ac_version is not None else task_row['plan_version']
-        if 'ac_version' in doc and doc['ac_version'] is not None and exp_ac is not None:
-            require(int(doc['ac_version']) == int(exp_ac),
-                    f"UNVERIFIED_COMPLETION_EVIDENCE: ac_version mismatch ({doc['ac_version']} != {exp_ac})")
+        prow = con.execute('SELECT canonical_root FROM projects WHERE project_id=?', (pid,)).fetchone()
+        require(prow is not None, f'unknown project_id: {pid}')
+        eff_ws = str(Path(workspace).resolve()) if workspace else prow['canonical_root']
+        verified = verify_verifier_acceptance_receipt(
+            receipt_file=file_path_str,
+            expected_project=pid,
+            expected_task=tid,
+            expected_goal=task_row['goal_id'],
+            expected_epoch=owner_epoch,
+            expected_candidate=pinned_cand,
+            expected_ac_version=exp_ac,
+            owner_session=owner_sess,
+            authorization=authorization,
+            workspace=eff_ws,
+        )
+        # If the verifier_session is registered in `agents`, ensure it is NOT masquerading from a non-verifier role.
+        ag_row = con.execute(
+            'SELECT role FROM agents WHERE project_id=? AND agent_instance_id=?',
+            (pid, verified['verifier_session']),
+        ).fetchone()
+        if ag_row is not None:
+            require(ag_row['role'] == 'verifier',
+                    f"UNVERIFIED_COMPLETION_EVIDENCE: registered session {verified['verifier_session']!r} has role={ag_row['role']!r} != 'verifier'")
+        _assert_no_receipt_reuse(verified['digest'], verified['candidate_ref'])
         return dict(
-            kind=doc['receipt_type'],
-            ref=str(p),
-            digest=digest,
-            verified_by=f'{v_role or "verifier"}:{v_sess}',
+            kind=verified['kind'],
+            ref=verified['ref'],
+            digest=verified['digest'],
+            evidence_digest=verified['evidence_digest'],
+            candidate_ref=verified['candidate_ref'],
+            owner_epoch=verified['owner_epoch'],
+            ac_version=verified['ac_version'],
+            verified_by=verified['verified_by'],
         )
 
     raise ValueError(
         f"UNVERIFIED_COMPLETION_EVIDENCE: unbacked verification_ref {ref!r}; "
-        "DONE requires a verified `build_receipt:<id>` in build_receipt_refs or a canonical Verifier receipt file"
+        "DONE requires a verified `build_receipt:<id>` in build_receipt_refs or an operator-authorized Verifier receipt"
     )
 
 
 def transition_coord_task(home, project_id, task_id, next_state, *,
                           owner_epoch, owner_session, verification_ref=None,
-                          candidate_ref=None, expected_ac_version=None):
+                          candidate_ref=None, expected_ac_version=None,
+                          authorization=None, workspace=None):
     pid = stable_id(project_id, 'project_id')
     tid = stable_id(task_id, 'task_id')
     sess = stable_id(owner_session, 'owner_session')
@@ -362,23 +377,18 @@ def transition_coord_task(home, project_id, task_id, next_state, *,
                 'SELECT * FROM coord_tasks WHERE project_id=? AND task_id=?', (pid, tid)
             ).fetchone()
             require(pre_row is not None, f'unknown coord task: {tid}')
-            if pre_row['state'] == 'DONE':
-                # Idempotent replay check before mutating!
-                verified_ev = _verify_completion_evidence(
-                    con_ro, pid, pre_row, verification_ref,
-                    expected_candidate_ref=candidate_ref, expected_ac_version=expected_ac_version,
-                )
-                if pre_row['verification_digest'] == verified_ev['digest']:
-                    return dict(
-                        status='ALREADY_DONE_IDEMPOTENT', project_id=pid, task_id=tid,
-                        from_state='DONE', state='DONE', owner_epoch=pre_row['owner_epoch'],
-                        verification=verified_ev, unlocked_tasks=[],
-                        authority='coord_projection_opt_in', schema_version=SCHEMA_VERSION,
-                    )
             verified_ev = _verify_completion_evidence(
                 con_ro, pid, pre_row, verification_ref,
                 expected_candidate_ref=candidate_ref, expected_ac_version=expected_ac_version,
+                authorization=authorization, workspace=workspace,
             )
+            if pre_row['state'] == 'DONE' and pre_row['verification_digest'] == verified_ev['digest']:
+                return dict(
+                    status='ALREADY_DONE_IDEMPOTENT', project_id=pid, task_id=tid,
+                    from_state='DONE', state='DONE', owner_epoch=pre_row['owner_epoch'],
+                    verification=verified_ev, unlocked_tasks=[],
+                    authority='coord_projection_opt_in', schema_version=SCHEMA_VERSION,
+                )
         finally:
             con_ro.close()
 
@@ -402,19 +412,34 @@ def transition_coord_task(home, project_id, task_id, next_state, *,
             allowed = VALID_TRANSITIONS.get(row['state'], ())
             require(next_state in allowed, f"illegal transition {row['state']} -> {next_state}")
 
-            eff_cand = candidate_ref if candidate_ref is not None else row['candidate_ref']
+            if row['candidate_ref'] and candidate_ref and row['candidate_ref'] != candidate_ref and next_state == 'DONE':
+                raise ValueError('UNVERIFIED_COMPLETION_EVIDENCE: caller cannot replace pinned candidate_ref')
+            eff_cand = row['candidate_ref'] or (verified_ev.get('candidate_ref') if verified_ev else candidate_ref)
+            if next_state != 'DONE' and candidate_ref is not None:
+                eff_cand = candidate_ref
             if next_state == 'DONE':
-                # Re-verify pinned candidate/epoch binding inside the CAS transaction!
+                # Re-verify pinned candidate/epoch/plan_version/receipt reuse INSIDE the short CAS transaction!
                 require(verified_ev is not None, 'UNVERIFIED_COMPLETION_EVIDENCE: missing verified receipt')
-                if row['candidate_ref'] and eff_cand and row['candidate_ref'] != eff_cand:
+                if row['candidate_ref'] and verified_ev.get('candidate_ref') and row['candidate_ref'] != verified_ev['candidate_ref']:
                     raise ValueError('UNVERIFIED_COMPLETION_EVIDENCE: candidate changed during verification')
+                if int(row['owner_epoch']) != int(verified_ev['owner_epoch']):
+                    raise ValueError('UNVERIFIED_COMPLETION_EVIDENCE: owner_epoch changed during verification')
+                if row['plan_version'] is not None and int(row['plan_version']) != int(verified_ev['ac_version']):
+                    raise ValueError('UNVERIFIED_COMPLETION_EVIDENCE: plan_version changed during verification')
+                dup_in_tx = c.execute(
+                    'SELECT task_id FROM coord_tasks WHERE project_id=? AND verification_digest=? '
+                    'AND (task_id!=? OR COALESCE(candidate_ref, "")!=COALESCE(?, ""))',
+                    (pid, verified_ev['digest'], tid, eff_cand or ''),
+                ).fetchone()
+                if dup_in_tx is not None:
+                    raise ValueError('UNVERIFIED_COMPLETION_EVIDENCE: receipt already bound to another task/candidate')
                 cur = c.execute(
                     'UPDATE coord_tasks SET state=?, candidate_ref=?, verification_ref=?, '
                     'verification_kind=?, verification_digest=?, verified_by=?, updated_at=? '
-                    'WHERE project_id=? AND task_id=? AND owner_epoch=? AND state=?',
+                    'WHERE project_id=? AND task_id=? AND owner_epoch=? AND state=? AND COALESCE(candidate_ref, "")=COALESCE(?, "")',
                     (next_state, eff_cand, verified_ev['ref'], verified_ev['kind'],
                      verified_ev['digest'], verified_ev['verified_by'], now,
-                     pid, tid, int(owner_epoch), row['state']),
+                     pid, tid, int(owner_epoch), row['state'], row['candidate_ref'] or ''),
                 )
             else:
                 cur = c.execute(

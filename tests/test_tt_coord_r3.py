@@ -162,10 +162,12 @@ class TestCoordR3AndG3(unittest.TestCase):
                  '--next-state', 'DONE', '--owner-epoch', str(ep), '--owner-session', 's1',
                  '--verification-ref', 'verify:ac-1:pass', expect_code=2)
         from _trusted_fixtures import make_verifier_receipt
-        vref = make_verifier_receipt(self.base, project_id='proj-r3', task_id='T1', owner_epoch=ep)
+        vref, vauth = make_verifier_receipt(
+            self.base, workspace=self.repo, project_id='proj-r3', task_id='T1', owner_epoch=ep,
+        )
         done = self.cli('coord-task', 'transition', '--project', 'proj-r3', '--task', 'T1',
                         '--next-state', 'DONE', '--owner-epoch', str(ep), '--owner-session', 's1',
-                        '--verification-ref', vref)
+                        '--verification-ref', vref, '--authorization', vauth)
         self.assertEqual(done['unlocked_tasks'], ['T2'])
 
     def test_g3_decision_refs_read_only_projection_and_doc_alignment(self):

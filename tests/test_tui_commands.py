@@ -149,10 +149,12 @@ console.log('OK');
             for st in ('WORKING', 'SUBMITTED', 'VERIFYING'):
                 self.coord_cli('coord-task', 'transition', '--project', 'proj-ui', '--task', tid,
                                '--next-state', st, '--owner-epoch', str(ep), '--owner-session', sess)
-            vref = make_verifier_receipt(self.base, project_id='proj-ui', task_id=tid, owner_epoch=ep)
+            vref, vauth = make_verifier_receipt(
+                self.base, workspace=self.repo, project_id='proj-ui', task_id=tid, owner_epoch=ep,
+            )
             self.coord_cli('coord-task', 'transition', '--project', 'proj-ui', '--task', tid,
                            '--next-state', 'DONE', '--owner-epoch', str(ep), '--owner-session', sess,
-                           '--verification-ref', vref)
+                           '--verification-ref', vref, '--authorization', vauth)
         c3 = self.coord_cli('coord-task', 'claim', '--project', 'proj-ui', '--task', 'T_INT',
                             '--owner-agent', 'builder', '--owner-session', 'chief_3')
         self.assertEqual(c3['status'], 'CLAIMED')

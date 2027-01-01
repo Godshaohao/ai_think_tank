@@ -89,13 +89,42 @@ def make_trusted_approval(base_dir: Path, workspace: Path, *, project_id: str,
     return str(auth), str(receipt), app_res['ref']
 
 
-def make_verifier_receipt(base_dir: Path, *, project_id: str, task_id: str,
-                          goal_id: str | None = None, owner_epoch: int | None = None,
-                          candidate_ref: str | None = None, ac_version: int = 1,
+def make_verifier_receipt(base_dir: Path, *, workspace: Path, project_id: str, task_id: str,
+                          goal_id: str | None = None, owner_epoch: int = 1,
+                          candidate_ref: str = 'cand-verified-1', ac_version: int = 1,
                           verifier_session: str = 'ses-independent-verifier',
+                          host_scope: str = 'test-verifier-host',
+                          evidence_digest: str | None = None,
                           verdict: str = 'PASS'):
-    """Write a canonical independent Verifier acceptance JSON receipt."""
-    p = Path(base_dir).resolve() / f'verifier_{project_id}_{task_id}_{verdict}.json'
+    """Create a trusted operator authorization + protected Verifier acceptance receipt outside workspace (H1)."""
+    base = Path(base_dir).resolve()
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(base, 0o700)
+    ws = Path(workspace).resolve()
+    tag = f'ver_{project_id}_{task_id}_{owner_epoch}_{verdict}'
+    rdir = base / f'vr_records_{tag}'
+    vdir = base / f'vr_verifier_{tag}'
+    rdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    vdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(rdir, 0o700)
+    os.chmod(vdir, 0o700)
+
+    auth = base / f'vr_auth_{tag}.json'
+    auth.write_text(json.dumps({
+        'schema_version': 1,
+        'workspace': str(ws),
+        'scope': {'project': project_id, 'principal': 'operator-test', 'goal_id': goal_id, 'version': ac_version},
+        'permissions': ['minutes', 'decision', 'read'],
+        'records_dir': str(rdir),
+        'approval_dir': str(vdir),
+        'verifier_dir': str(vdir),
+        'approvers': ['human-owner'],
+        'verifiers': [verifier_session],
+        'host_scope': host_scope,
+    }), encoding='utf-8')
+    os.chmod(auth, 0o600)
+
+    p = vdir / f'verifier_{project_id}_{task_id}_{verdict}.json'
     payload = {
         'receipt_type': 'verifier_acceptance',
         'verdict': verdict,
@@ -107,10 +136,82 @@ def make_verifier_receipt(base_dir: Path, *, project_id: str, task_id: str,
         'owner_epoch': owner_epoch,
         'candidate_ref': candidate_ref,
         'ac_version': ac_version,
+        'host_scope': host_scope,
+        'evidence_digest': evidence_digest or f'ev-sha256-{project_id}-{task_id}-{candidate_ref}',
     }
     p.write_text(json.dumps(payload), encoding='utf-8')
     os.chmod(p, 0o600)
-    return str(p)
+    return str(p), str(auth)
+
+
+def make_recovery_receipts(base_dir: Path, *, workspace: Path, project_id: str, recovery_id: str,
+                           old_session_id: str, owner_epoch: int, task_id: str | None = None,
+                           goal_id: str | None = None, strategy: str = 'new_session_inherit_task',
+                           approver: str = 'human-owner', approval_ref: str = 'APR-REC-1',
+                           new_session_id: str = 'ses-recovered-1', new_owner_epoch: int | None = None,
+                           old_writer_stopped: bool = True, fencing_enforced: bool = True,
+                           bridge_verified: bool = True, host_receipt_id: str = 'host-rec-001',
+                           tag: str = 'rec'):
+    """Create operator-authorized recovery approval & bridge execution receipts outside workspace (H2)."""
+    base = Path(base_dir).resolve()
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(base, 0o700)
+    ws = Path(workspace).resolve()
+    rdir = base / f'rec_records_{tag}'
+    adir = base / f'rec_approvals_{tag}'
+    rdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    adir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(rdir, 0o700)
+    os.chmod(adir, 0o700)
+
+    auth = base / f'rec_auth_{tag}.json'
+    auth.write_text(json.dumps({
+        'schema_version': 1,
+        'workspace': str(ws),
+        'scope': {'project': project_id, 'principal': 'operator-test', 'goal_id': goal_id, 'version': 1},
+        'permissions': ['minutes', 'decision', 'read'],
+        'records_dir': str(rdir),
+        'approval_dir': str(adir),
+        'recovery_dir': str(adir),
+        'approvers': ['human-owner'],
+    }), encoding='utf-8')
+    os.chmod(auth, 0o600)
+
+    approval_file = adir / f'recovery_approval_{recovery_id}.json'
+    approval_file.write_text(json.dumps({
+        'schema_version': 1,
+        'receipt_type': 'recovery_approval',
+        'approved': True,
+        'workspace': str(ws),
+        'project_id': project_id,
+        'recovery_id': recovery_id,
+        'session_id': old_session_id,
+        'owner_epoch': owner_epoch,
+        'task_id': task_id,
+        'goal_id': goal_id,
+        'strategy': strategy,
+        'approver': approver,
+        'approval_ref': approval_ref,
+    }), encoding='utf-8')
+    os.chmod(approval_file, 0o600)
+
+    exec_file = adir / f'recovery_exec_{recovery_id}.json'
+    exec_file.write_text(json.dumps({
+        'schema_version': 1,
+        'receipt_type': 'recovery_bridge_execution',
+        'project_id': project_id,
+        'recovery_id': recovery_id,
+        'old_session_id': old_session_id,
+        'old_owner_epoch': owner_epoch,
+        'new_session_id': new_session_id,
+        'new_owner_epoch': new_owner_epoch if new_owner_epoch is not None else (owner_epoch + 1),
+        'old_writer_stopped': old_writer_stopped,
+        'fencing_enforced': fencing_enforced,
+        'bridge_verified': bridge_verified,
+        'host_receipt_id': host_receipt_id,
+    }), encoding='utf-8')
+    os.chmod(exec_file, 0o600)
+    return str(auth), str(approval_file), str(exec_file)
 
 
 def make_real_review_bridge_fixture(base_dir: Path, workspace: Path, *,

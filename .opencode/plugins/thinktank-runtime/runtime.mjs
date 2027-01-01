@@ -696,8 +696,29 @@ export async function setupRuntime(ctx,{
    if(effRecoveryMode==='observe'){
     emit({kind:'recovery_decision',session:sid??'unknown',recoveryMode:effRecoveryMode,action:'OBSERVE_ONLY',reason:r.reason});
    }else if(effRecoveryMode==='manual'){
+    const {goalId,taskId}=sessionScopeFor(sid);
+    const idemRid=sid
+     ?`rec_${createHash('sha256').update(JSON.stringify([hostId,sid,taskId??'',r.category??'',r.actualAttempts??observed])).digest('hex').slice(0,12)}`
+     :null;
+    let persisted=null;
+    if(coord?.enabled&&sid&&typeof coord.createRecoveryRequest==='function'){
+     persisted=coord.createRecoveryRequest({
+      sessionId:sid,
+      failureCategory:r.category??'PROVIDER_TRANSPORT_ERROR',
+      recoveryMode:'manual',
+      goalId,
+      taskId,
+      ownerEpoch:0,
+      worktreeId,
+      recoveryId:idemRid,
+     });
+    }
+    const durableStatus=persisted?.status??(coord?.enabled?'DEGRADED':'UNAVAILABLE');
+    const persistedOk=['WAIT_APPROVAL','IDEMPOTENT_REPLAY'].includes(durableStatus);
+    const durableAction=persistedOk?'WAIT_APPROVAL':(coord?.enabled?'BLOCKED':'WAIT_APPROVAL');
     emit({kind:'recovery_decision',session:sid??'unknown',recoveryMode:effRecoveryMode,
-     action:'WAIT_APPROVAL',reason:r.reason,category:r.category??null,durableRequestRequired:true});
+     action:durableAction,reason:r.reason,category:r.category??null,durableRequestRequired:true,
+     recoveryId:persisted?.recovery?.recovery_id??idemRid,durableStatus,persistedInCoord:persistedOk});
    }else if(effRecoveryMode==='auto'){
     const fencingEnforced=effOwnershipMode==='enforce'&&Boolean(ownership);
     if(!(mode==='enforce'&&fencingEnforced&&recovery?.available)){
