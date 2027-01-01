@@ -436,7 +436,7 @@ def verify_approved_decision_record(*, approval_file, expected_project, authoriz
     content_sha = hashlib.sha256(raw_bytes).hexdigest()
 
     if target.parent == approval_dir:
-        receipt = _protected_json(target, _MAX_ITEM)
+        receipt, content_sha = _protected_json_and_digest(target, _MAX_ITEM)
         decision = _approved(receipt, config, ws, scope)
         did = decision['decision_id']
         if decision_id is not None:
@@ -473,12 +473,18 @@ def verify_approved_decision_record(*, approval_file, expected_project, authoriz
     derived_scope_level = 'project' if scope['goal_id'] is None else 'goal'
     derived_scope_ref = scope['project'] if scope['goal_id'] is None else scope['goal_id']
     if expected_scope_level is not None:
-        if derived_scope_level == 'goal' and expected_scope_level == 'project':
-            raise ValueError('SCOPE_ESCALATION_REJECTED: cannot expand goal-scoped approval to project scope')
         if expected_scope_level not in ('goal', 'project', 'task'):
             raise ValueError(f'invalid scope_level: {expected_scope_level}')
-        if expected_scope_level == 'task' and derived_scope_level == 'goal':
+        if derived_scope_level == 'goal' and expected_scope_level == 'project':
+            raise ValueError('SCOPE_ESCALATION_REJECTED: cannot expand goal-scoped approval to project scope')
+        if derived_scope_level == 'project' and expected_scope_level in ('goal', 'task'):
+            raise ValueError('SCOPE_RELABEL_REJECTED: project-scoped approval cannot be relabeled to goal/task without explicit target')
+        if expected_scope_level == 'task':
+            explicit_tid = decision.get('task_id') or scope.get('task_id')
+            _require(_text(explicit_tid),
+                     'SCOPE_RELABEL_REJECTED: cannot relabel goal-scoped approval as task without an explicit task_id')
             derived_scope_level = 'task'
+            derived_scope_ref = explicit_tid.strip()
 
     return dict(
         verified=True,

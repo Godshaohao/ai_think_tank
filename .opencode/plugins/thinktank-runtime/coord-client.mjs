@@ -170,6 +170,42 @@ export function createCoordClient({
       return matches.length === 1 ? matches[0] : null;
     },
 
+    registerCoordTask({taskId, goalId = null, worktreeId = null, writePaths = [], planVersion = 1} = {}) {
+      if (!enabled || !taskId) return {status: 'DISABLED'};
+      const args = ['coord-task', 'register', '--project', projectId, '--task', String(taskId), '--plan-version', String(planVersion)];
+      if (goalId) args.push('--goal', String(goalId));
+      if (worktreeId) args.push('--worktree-id', String(worktreeId));
+      for (const wp of writePaths || []) args.push('--write-path', String(wp));
+      return invoke(args, {mutate: true});
+    },
+
+    claimCoordTask({taskId, ownerAgent, ownerSession, worktreeId = null, writePaths = null, leaseSeconds = 600} = {}) {
+      if (!enabled || !taskId || !ownerAgent || !ownerSession) return {status: 'DISABLED'};
+      const args = [
+        'coord-task', 'claim', '--project', projectId, '--task', String(taskId),
+        '--owner-agent', String(ownerAgent), '--owner-session', String(ownerSession),
+        '--lease-seconds', String(leaseSeconds),
+      ];
+      if (worktreeId) args.push('--worktree-id', String(worktreeId));
+      if (Array.isArray(writePaths)) {
+        for (const wp of writePaths) args.push('--write-path', String(wp));
+      }
+      return invoke(args, {mutate: true});
+    },
+
+    transitionCoordTask({taskId, nextState, ownerEpoch, ownerSession, verificationRef = null, candidateRef = null, authorization = null} = {}) {
+      if (!enabled || !taskId || !nextState || ownerEpoch == null || !ownerSession) return {status: 'DISABLED'};
+      const args = [
+        'coord-task', 'transition', '--project', projectId, '--task', String(taskId),
+        '--next-state', String(nextState), '--owner-epoch', String(ownerEpoch),
+        '--owner-session', String(ownerSession),
+      ];
+      if (verificationRef) args.push('--verification-ref', String(verificationRef));
+      if (candidateRef) args.push('--candidate-ref', String(candidateRef));
+      if (authorization) args.push('--authorization', String(authorization));
+      return invoke(args, {mutate: true});
+    },
+
     queryContextPack({taskId = null, goalId = null, scopeRef = null, recipient = null, limit = 10, offset = 0, allowDegradedBudget = true, persist = false} = {}) {
       if (!enabled) return {status: 'DISABLED'};
       const args = ['context-pack', 'build', '--project', projectId, '--limit', String(limit), '--offset', String(offset)];

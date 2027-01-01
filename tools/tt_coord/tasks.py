@@ -37,6 +37,8 @@ VALID_TRANSITIONS = {
 def _norm_rel_path(raw):
     require(isinstance(raw, str) and raw.strip(), 'write_path must be non-empty string')
     p = raw.strip().replace('\\', '/')
+    if p == '*':
+        return '*'
     if p.startswith('./'):
         p = p[2:]
     pp = PurePosixPath(p)
@@ -45,8 +47,8 @@ def _norm_rel_path(raw):
 
 
 def paths_overlap(paths_a, paths_b):
-    """Return overlapping normalized relative path pairs (empty list means whole-worktree)."""
-    if not paths_a or not paths_b:
+    """Return overlapping normalized relative path pairs (empty list or '*' means whole-worktree)."""
+    if not paths_a or not paths_b or '*' in paths_a or '*' in paths_b:
         return ['*']
     overlaps = []
     for a in paths_a:
@@ -213,13 +215,21 @@ def claim_coord_task(home, project_id, task_id, *, owner_agent, owner_session,
             if updated.rowcount != 1:
                 return dict(status='CLAIM_RACE_LOST', project_id=pid, task_id=tid)
 
-            if eff_paths:
+            # V15R-06: ALWAYS insert an atomic ACTIVE write_intents row for claimed writer tasks on a worktree!
+            # Empty write_paths means whole-worktree (`['*']`) so runtime conflict guards NEVER see empty intents.
+            intent_paths = eff_paths if eff_paths else ['*']
+            if eff_wt:
+                c.execute(
+                    "UPDATE write_intents SET status='RELEASED', updated_at=? "
+                    "WHERE project_id=? AND task_id=? AND status='ACTIVE'",
+                    (now, pid, tid),
+                )
                 c.execute(
                     'INSERT INTO write_intents(project_id, intent_id, task_id, worktree_id, '
                     'owner_agent, owner_session, paths_json, status, created_at, updated_at) '
                     'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                     (pid, f'wi-{tid}-{new_epoch}', tid, eff_wt, agent, sess,
-                     json.dumps(eff_paths), 'ACTIVE', now, now),
+                     json.dumps(intent_paths), 'ACTIVE', now, now),
                 )
             return dict(
                 status='CLAIMED',
@@ -227,6 +237,7 @@ def claim_coord_task(home, project_id, task_id, *, owner_agent, owner_session,
                 owner_agent=agent, owner_session=sess,
                 owner_epoch=new_epoch, attempt_no=new_attempt,
                 worktree_id=eff_wt, write_paths=eff_paths,
+                effective_intent_paths=intent_paths if eff_wt else [],
                 lease_expires_at=lease_exp, claim_receipt_id=receipt_id,
                 schema_version=SCHEMA_VERSION,
             )
@@ -526,14 +537,25 @@ def update_task_scope(home, project_id, task_id, *, owner_epoch, owner_session, 
                 (json.dumps(norm_paths), now, pid, tid, int(owner_epoch)),
             )
             require(cur.rowcount == 1, 'CAS_CONFLICT')
-            c.execute(
+            intent_paths = norm_paths if norm_paths else ['*']
+            wi_upd = c.execute(
                 "UPDATE write_intents SET paths_json=?, updated_at=? "
                 "WHERE project_id=? AND task_id=? AND status='ACTIVE'",
-                (json.dumps(norm_paths), now, pid, tid),
+                (json.dumps(intent_paths), now, pid, tid),
             )
+            # V15R-06: Upsert missing ACTIVE intent row (e.g. legacy whole-worktree claims) inside same CAS tx!
+            if wi_upd.rowcount == 0 and eff_wt:
+                c.execute(
+                    'INSERT INTO write_intents(project_id, intent_id, task_id, worktree_id, '
+                    'owner_agent, owner_session, paths_json, status, created_at, updated_at) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    (pid, f'wi-{tid}-{int(owner_epoch)}-s', tid, eff_wt, row['owner_agent'],
+                     row['owner_session'], json.dumps(intent_paths), 'ACTIVE', now, now),
+                )
             return dict(
                 status='SCOPE_UPDATED', project_id=pid, task_id=tid,
                 owner_epoch=int(owner_epoch), worktree_id=eff_wt, write_paths=norm_paths,
+                effective_intent_paths=intent_paths if eff_wt else [],
                 schema_version=SCHEMA_VERSION,
             )
         return write_tx(con, op)
@@ -542,7 +564,11 @@ def update_task_scope(home, project_id, task_id, *, owner_epoch, owner_session, 
 
 
 def check_write_conflicts(home, project_id):
-    """Read-only report of active write intents and same-worktree overlaps for Monitor/Runtime UI (A5)."""
+    """Read-only report of active write intents and same-worktree overlaps for Monitor/Runtime UI (A5 / V15R-06).
+
+    Also synthesizes active intents for any claimed `coord_tasks` row lacking an explicit `write_intents` row
+    so missing intent rows NEVER masquerade as "no conflict".
+    """
     pid = stable_id(project_id, 'project_id')
     con = connect(home, readonly=True)
     try:
@@ -552,8 +578,31 @@ def check_write_conflicts(home, project_id):
             "FROM write_intents WHERE project_id=? AND status='ACTIVE' ORDER BY worktree_id, task_id",
             (pid,),
         ).fetchall()]
+        seen_tasks = set()
         for it in intents:
-            it['paths'] = json.loads(it.pop('paths_json'))
+            it['paths'] = json.loads(it.pop('paths_json')) or ['*']
+            seen_tasks.add(it['task_id'])
+        ph = ','.join('?' for _ in ACTIVE_WRITER_STATES)
+        active_tasks = [dict(r) for r in con.execute(
+            f'SELECT task_id, state, owner_agent, owner_session, owner_epoch, worktree_id, write_paths_json, created_at, updated_at '
+            f'FROM coord_tasks WHERE project_id=? AND state IN ({ph}) ORDER BY worktree_id, task_id',
+            (pid, *ACTIVE_WRITER_STATES),
+        ).fetchall()]
+        for t in active_tasks:
+            t_paths = json.loads(t['write_paths_json']) or ['*']
+            if t['worktree_id'] and t['task_id'] not in seen_tasks:
+                intents.append(dict(
+                    intent_id=f"synth-{t['task_id']}-{t['owner_epoch']}",
+                    task_id=t['task_id'],
+                    worktree_id=t['worktree_id'],
+                    owner_agent=t['owner_agent'],
+                    owner_session=t['owner_session'],
+                    paths=t_paths,
+                    status='ACTIVE',
+                    synthesized_from_active_task=True,
+                    created_at=t['created_at'],
+                    updated_at=t['updated_at'],
+                ))
         conflicts = []
         for i in range(len(intents)):
             for j in range(i + 1, len(intents)):
@@ -625,13 +674,14 @@ def declare_write_intent(home, project_id, task_id, *, worktree_id, owner_agent,
 def project_decision_ref(home, project_id, *, decision_id, scope_level, scope_ref,
                          revision, status, approval_ref, supersedes, content_sha256, authority_path,
                          authorization=None, workspace=None):
-    """Store a read-only reference to an authoritative review_records.py decision (A2 / G3).
+    """Store a read-only reference to an authoritative review_records.py decision (A2 / G3 / V15R-05).
 
-    APPROVED projections MUST pass the exact same `verify_approved_decision_record` check as
-    `sync_decision_from_review_record`! Unverified proposals can only be recorded as DRAFT/PROPOSAL
-    with `trust_status='UNVERIFIED_PROPOSAL'` and never emit `trusted_human`.
+    Thin wrapper unified with `sync_decision_from_review_record`:
+      - For `status == 'APPROVED'`, delegates strictly to `sync_decision_from_review_record` so BOTH
+        entry points share a SINGLE atomic revision/supersede/outbox transaction!
+      - Unverified `DRAFT`/`PROPOSAL` rows NEVER overwrite or supersede an existing `VERIFIED_HUMAN` decision.
     """
-    from goal_loop_v2.review_records import verify_approved_decision_record
+    from .mailbox import sync_decision_from_review_record
 
     pid = stable_id(project_id, 'project_id')
     did = stable_id(decision_id, 'decision_id')
@@ -640,46 +690,20 @@ def project_decision_ref(home, project_id, *, decision_id, scope_level, scope_re
     auth_p = Path(authority_path)
     require(auth_p.is_absolute() and '..' not in auth_p.parts, 'authority_path must be canonical absolute')
 
-    trust_status = 'UNVERIFIED_PROPOSAL'
-    approver = None
-    principal = None
-    summary = None
-    ev_refs = []
-    eff_scope_level = scope_level
-    eff_scope_ref = str(scope_ref)
-    eff_sha = content_sha256
-    eff_rev = int(revision)
-
     if status == 'APPROVED':
-        con_ro = connect(home, readonly=True)
-        try:
-            _require_schema_v2(con_ro)
-            prow = con_ro.execute('SELECT canonical_root FROM projects WHERE project_id=?', (pid,)).fetchone()
-            require(prow is not None, f'unknown project_id: {pid}')
-            eff_ws = str(Path(workspace).resolve()) if workspace else prow['canonical_root']
-        finally:
-            con_ro.close()
-        verified = verify_approved_decision_record(
-            approval_file=str(auth_p),
-            expected_project=pid,
+        res = sync_decision_from_review_record(
+            home, pid, str(auth_p),
             authorization=authorization,
-            workspace=eff_ws,
+            workspace=workspace,
             decision_id=did,
-            expected_scope_level=scope_level,
+            scope_level=scope_level,
         )
-        trust_status = 'VERIFIED_HUMAN'
-        approver = verified['approver']
-        principal = verified['principal']
-        summary = verified['decision_summary']
-        ev_refs = verified['evidence_refs']
-        eff_scope_level = verified['scope_level']
-        eff_scope_ref = verified['scope_ref']
-        eff_sha = verified['content_sha256']
-        eff_rev = int(verified['revision'])
-        approval_ref = verified['approval_ref']
-        supersedes = verified['supersedes']
-    now = utc_now()
+        res['authority'] = 'reference_only'
+        res.setdefault('decision_status', 'APPROVED')
+        return res
 
+    now = utc_now()
+    eff_rev = int(revision)
     con = connect(home, readonly=False)
     try:
         def op(c):
@@ -691,24 +715,37 @@ def project_decision_ref(home, project_id, *, decision_id, scope_level, scope_re
                 (pid, did, eff_rev),
             ).fetchone()
             if ex is not None:
-                if ex['content_sha256'] == eff_sha:
+                if ex['trust_status'] == 'VERIFIED_HUMAN' and status in ('DRAFT', 'PROPOSAL'):
+                    raise ValueError(
+                        f"UNVERIFIED_PROPOSAL_CANNOT_OVERWRITE_APPROVED: {did}@r{eff_rev} is VERIFIED_HUMAN"
+                    )
+                if status in ('SUPERSEDED', 'REVOKED') and ex['status'] != status:
+                    c.execute(
+                        'UPDATE decision_refs SET status=?, observed_at=? '
+                        'WHERE project_id=? AND decision_id=? AND revision=?',
+                        (status, now, pid, did, eff_rev),
+                    )
+                    return dict(status='UPDATED', project_id=pid, decision_id=did, revision=eff_rev,
+                                decision_status=status, trust_status=ex['trust_status'],
+                                authority='reference_only', schema_version=SCHEMA_VERSION)
+                if ex['content_sha256'] == content_sha256:
                     return dict(status='UNCHANGED', project_id=pid, decision_id=did,
                                 revision=eff_rev, trust_status=ex['trust_status'], authority='reference_only')
                 return dict(status='DECISION_CONFLICT', project_id=pid, decision_id=did,
                             revision=eff_rev, existing_sha256=ex['content_sha256'],
-                            incoming_sha256=eff_sha, authority='reference_only')
+                            incoming_sha256=content_sha256, authority='reference_only')
             c.execute(
                 'INSERT INTO decision_refs(project_id, decision_id, scope_level, scope_ref, revision, '
                 'status, trust_status, approval_ref, approver, principal, decision_summary, '
                 'evidence_refs_json, supersedes, content_sha256, authority_path, observed_at) '
                 'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                (pid, did, eff_scope_level, eff_scope_ref, eff_rev, status, trust_status,
-                 approval_ref, approver, principal, summary, json.dumps(ev_refs, ensure_ascii=False),
-                 supersedes, eff_sha, str(auth_p), now),
+                (pid, did, scope_level, str(scope_ref), eff_rev, status, 'UNVERIFIED_PROPOSAL',
+                 approval_ref, None, None, None, '[]',
+                 supersedes, content_sha256, str(auth_p), now),
             )
             return dict(status='PROJECTED', project_id=pid, decision_id=did,
-                        scope_level=eff_scope_level, scope_ref=eff_scope_ref,
-                        revision=eff_rev, decision_status=status, trust_status=trust_status,
+                        scope_level=scope_level, scope_ref=str(scope_ref),
+                        revision=eff_rev, decision_status=status, trust_status='UNVERIFIED_PROPOSAL',
                         authority='reference_only', schema_version=SCHEMA_VERSION)
         return write_tx(con, op)
     finally:

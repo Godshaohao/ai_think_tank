@@ -104,7 +104,7 @@ const PERSISTED_KINDS=new Set([
  'dispatch_intent','dispatch_state','dispatch_reconcile','host_event',
  'task_session_registered','task_generation','task_guard_error','task_guard_protection','task_ownership','monitor_guard','worktree_conflict',
  'context','coord_context_pack','compaction_request','code_mode_guard','quota_exceeded','output_preservation_failed','event_stream_failed',
- 'review_evaluated',
+ 'review_evaluated','coord_task_claim',
 ]);
 export async function setupRuntime(ctx,{
  mode=process.env.THINKTANK_RUNTIME_MODE??'disabled',
@@ -136,6 +136,8 @@ export async function setupRuntime(ctx,{
  codeModeNestedHooksVerified=false,
  activeIntentsProvider=null,
  intentCacheTtlMs=200,
+ requireExplicitClaim=/^(?:1|true)$/i.test(String(process.env.THINKTANK_REQUIRE_COORD_CLAIM??'')),
+ autoCoordClaim=/^(?:1|true)$/i.test(String(process.env.THINKTANK_AUTO_COORD_CLAIM??'')),
  heartbeatIntervalMs=20000,
  heartbeatMinGapMs=2000,
  eventIngestThrottleMs=5000,
@@ -213,10 +215,13 @@ export async function setupRuntime(ctx,{
  const registrations=[],abort=new AbortController(),seen=new Set(),failures=new Map();
  const requestAttempts=new Map(),requestStartedAt=new Map(),sessionModels=new Map();
  const liveSessions=new Map();
+ const pendingCoordDispatches=new Map();
+ const sessionCoordClaims=new Map();
  let cachedIntents=null,cachedIntentsAt=0,lastEventIngestAt=0;
- const fetchActiveIntents=()=>{
+ const fetchActiveIntents=({fresh=false}={})=>{
   const ts=now();
-  if(cachedIntents&&intentCacheTtlMs>0&&(ts-cachedIntentsAt)<intentCacheTtlMs)return cachedIntents;
+  // V15R-06: 200ms cache is ONLY allowed for observe/read-only views; enforce writes MUST read fresh!
+  if(!fresh&&cachedIntents&&intentCacheTtlMs>0&&(ts-cachedIntentsAt)<intentCacheTtlMs)return cachedIntents;
   if(typeof activeIntentsProvider==='function'){
    try{
     const raw=activeIntentsProvider();
@@ -418,7 +423,7 @@ export async function setupRuntime(ctx,{
   if(effOwnershipMode!=='disabled'&&['write','edit','apply_patch','bash','shell'].includes(e.tool)){
    const hasIntentSource=Boolean(typeof activeIntentsProvider==='function'||coord?.enabled);
    if(hasIntentSource){
-    const intentsRes=effWorktreeId?fetchActiveIntents():{ok:false,intents:null,error:'worktree_id_unresolved'};
+    const intentsRes=effWorktreeId?fetchActiveIntents({fresh:effOwnershipMode==='enforce'}):{ok:false,intents:null,error:'worktree_id_unresolved'};
     if(!intentsRes?.ok){
      const detail={
       blocked:true,
@@ -431,7 +436,12 @@ export async function setupRuntime(ctx,{
       throw Error(`ThinkTank ${detail.code} ${JSON.stringify(detail)}: ${detail.reason}`);
      }
     }else{
-     const wtConflict=assessSharedWorktreeConflict(e.tool,e.input,workspaceRoot,{session:e.sessionID,worktreeId:effWorktreeId,activeIntents:intentsRes.intents});
+     const wtConflict=assessSharedWorktreeConflict(e.tool,e.input,workspaceRoot,{
+      session:e.sessionID,
+      worktreeId:effWorktreeId,
+      activeIntents:intentsRes.intents,
+      requireExplicitClaim:Boolean(requireExplicitClaim&&effOwnershipMode==='enforce'),
+     });
      if(wtConflict?.blocked){
       emit({kind:'worktree_conflict',session:e.sessionID??null,tool:e.tool,ownershipMode:effOwnershipMode,...wtConflict});
       triggerReviewEvaluation({
@@ -494,6 +504,17 @@ export async function setupRuntime(ctx,{
     agent:e.input?.agent??e.input?.subagent_type??e.input?.role??null,
     mode:'audit_only',
    });
+  }
+  if(autoCoordClaim&&coord?.enabled&&chiefMode!=='monitor'&&['subagent','task'].includes(e.tool)){
+   const cTaskId=typeof e.input?.task_id==='string'&&e.input.task_id.trim()?e.input.task_id.trim():null;
+   const cAgent=e.input?.agent??e.input?.subagent_type??e.input?.role??null;
+   const cPaths=Array.isArray(e.input?.write_paths)?e.input.write_paths.filter(x=>typeof x==='string'&&x.trim()):[];
+   const cCallKey=e.callID??e.callId??e.toolCallID??e.toolCallId??e.id??cTaskId;
+   if(cTaskId&&cAgent&&cAgent!=='monitor'){
+    const cGoal=typeof e.input?.goal_id==='string'&&e.input.goal_id?e.input.goal_id:sessionScopeFor(e.sessionID).goalId;
+    coord.registerCoordTask({taskId:cTaskId,goalId:cGoal,worktreeId:effWorktreeId,writePaths:cPaths});
+    pendingCoordDispatches.set(`${e.sessionID??''}:${cCallKey??''}`,{taskId:cTaskId,agent:cAgent,writePaths:cPaths,worktreeId:effWorktreeId});
+   }
   }
   if(dispatches&&['subagent','task'].includes(e.tool)){
    const parentSessionId=e.sessionID;
@@ -593,6 +614,28 @@ export async function setupRuntime(ctx,{
  await hook(ctx.tool,'execute.after',e=>{
   if(e.sessionID&&liveSessions.get(e.sessionID)?.status==='WAITING_TOOL'){
    sendHeartbeat(e.sessionID,'RUNNING');
+  }
+  if(autoCoordClaim&&coord?.enabled&&chiefMode!=='monitor'&&['subagent','task'].includes(e.tool)){
+   const cTaskId=typeof e.input?.task_id==='string'&&e.input.task_id.trim()?e.input.task_id.trim():null;
+   const cCallKey=e.callID??e.callId??e.toolCallID??e.toolCallId??e.id??cTaskId;
+   const pKey=`${e.sessionID??''}:${cCallKey??''}`;
+   const pend=pendingCoordDispatches.get(pKey)??null;
+   if(pend){
+    pendingCoordDispatches.delete(pKey);
+    const childId=e.result?.metadata?.sessionID??e.result?.metadata?.sessionId??e.result?.sessionID??null;
+    if(e.status==='completed'&&childId){
+     const clRes=coord.claimCoordTask({
+      taskId:pend.taskId,ownerAgent:pend.agent,ownerSession:childId,
+      worktreeId:pend.worktreeId,writePaths:pend.writePaths,
+     });
+     if(clRes?.status==='CLAIMED'){
+      sessionCoordClaims.set(childId,{taskId:pend.taskId,ownerEpoch:clRes.owner_epoch,ownerSession:childId});
+     }
+     emit({kind:'coord_task_claim',action:'claim',taskId:pend.taskId,childSession:childId,
+      status:clRes?.status??'DEGRADED',ownerEpoch:clRes?.owner_epoch??null,
+      worktreeId:pend.worktreeId,writePaths:pend.writePaths});
+    }
+   }
   }
   if(dispatches&&['subagent','task'].includes(e.tool)){
    const parentSessionId=e.sessionID??null;
@@ -987,6 +1030,14 @@ export async function setupRuntime(ctx,{
      }
     }
     if(e.type==='session.deleted'){
+     if(autoCoordClaim&&coord?.enabled&&sessionCoordClaims.has(session)){
+      const cl=sessionCoordClaims.get(session);
+      sessionCoordClaims.delete(session);
+      const rel=coord.transitionCoordTask({
+       taskId:cl.taskId,nextState:'READY',ownerEpoch:cl.ownerEpoch,ownerSession:cl.ownerSession,
+      });
+      emit({kind:'coord_task_claim',action:'release_on_delete',taskId:cl.taskId,childSession:session,status:rel?.status??'DEGRADED'});
+     }
      sendHeartbeat(session,'EXITED',{force:true});
      ingestEventsIfNeeded({force:true});
      failures.delete(session);requestAttempts.delete(session);requestStartedAt.delete(session);

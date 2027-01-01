@@ -45,13 +45,14 @@ function pathsOverlap(a, b) {
   return a === b || a.startsWith(b + '/') || b.startsWith(a + '/');
 }
 
-export function assessSharedWorktreeConflict(tool, args, workspace, {session = null, worktreeId = null, activeIntents = []} = {}) {
-  if (!worktreeId || !Array.isArray(activeIntents) || !activeIntents.length) return null;
-  const others = activeIntents.filter(it =>
-    it && it.status === 'ACTIVE' && it.worktree_id === worktreeId && it.owner_session !== session);
-  if (!others.length) return null;
+export function assessSharedWorktreeConflict(tool, args, workspace, {session = null, worktreeId = null, activeIntents = [], requireExplicitClaim = false} = {}) {
+  if (!worktreeId || !Array.isArray(activeIntents)) return null;
+  const activeOnWt = activeIntents.filter(it => it && it.status === 'ACTIVE' && it.worktree_id === worktreeId);
+  const mine = activeOnWt.filter(it => session && it.owner_session === session);
+  const others = activeOnWt.filter(it => it.owner_session !== session);
 
   if (WRITE_TOOLS.has(tool)) {
+    if (!activeOnWt.length && !requireExplicitClaim) return null;
     const rawPaths = directWritePaths(tool, args || {});
     const canonical = [];
     for (const p of rawPaths) {
@@ -66,6 +67,33 @@ export function assessSharedWorktreeConflict(tool, args, workspace, {session = n
         };
       }
       canonical.push(dest);
+    }
+    if (requireExplicitClaim && !mine.length) {
+      return {
+        blocked: true,
+        code: 'UNCLAIMED_SHARED_WORKTREE_WRITE',
+        worktreeId,
+        targetPaths: canonical,
+        resolutionOptions: ['claim_coord_task', 'use_separate_worktree'],
+        reason: 'Shared-worktree enforce mode requires an active SQLite task claim before writing.',
+      };
+    }
+    if (mine.length && canonical.length) {
+      const myPaths = mine.flatMap(m => (Array.isArray(m.paths) && m.paths.length ? m.paths : ['*']));
+      if (!myPaths.includes('*')) {
+        const outside = canonical.filter(cp => !myPaths.some(mp => cp === mp || cp.startsWith(mp + '/')));
+        if (outside.length) {
+          return {
+            blocked: true,
+            code: 'WRITE_OUTSIDE_CLAIMED_SCOPE',
+            worktreeId,
+            outsidePaths: outside,
+            claimedPaths: [...new Set(myPaths)],
+            resolutionOptions: ['update_task_scope', 'use_separate_worktree'],
+            reason: 'Target write path falls outside this session active claimed write_paths scope.',
+          };
+        }
+      }
     }
     for (const other of others) {
       const oPaths = Array.isArray(other.paths) && other.paths.length ? other.paths : ['*'];
@@ -87,9 +115,10 @@ export function assessSharedWorktreeConflict(tool, args, workspace, {session = n
         };
       }
     }
-    return {blocked: false, code: 'SHARED_WORKTREE_DISJOINT_ALLOWED', worktreeId};
+    return others.length ? {blocked: false, code: 'SHARED_WORKTREE_DISJOINT_ALLOWED', worktreeId} : null;
   }
 
+  if (!others.length) return null;
   if (SHELL_TOOLS.has(tool) && !readonlyDiagnostic(args)) {
     return {
       blocked: true,

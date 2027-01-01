@@ -588,6 +588,10 @@ def sync_decision_from_review_record(home, project_id, approval_file, *,
                 if ex['content_sha256'] != csha:
                     return dict(status='DECISION_CONFLICT', project_id=pid, decision_id=did,
                                 revision=rev, existing_sha256=ex['content_sha256'], incoming_sha256=csha)
+                if ex['status'] in ('SUPERSEDED', 'REVOKED') and verified['status'] == 'APPROVED':
+                    raise ValueError(
+                        f"REVOKED_OR_SUPERSEDED_DECISION_IMMUTABLE: {did}@r{rev} is {ex['status']} and cannot revert to APPROVED"
+                    )
                 # Re-verify quarantined legacy row if exact content digest matches trusted approval!
                 if ex['trust_status'] != 'VERIFIED_HUMAN':
                     c.execute(
