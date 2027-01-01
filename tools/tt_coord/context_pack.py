@@ -177,14 +177,14 @@ def _compute_pack_body(c, pid, *, task_id=None, goal_id=None, scope_ref=None,
         msg_total = c.execute(
             "SELECT COUNT(*) FROM mailbox_recipients r JOIN mailbox_messages m ON m.message_id = r.message_id "
             "WHERE r.project_id=? AND r.recipient_instance=? AND r.delivery_status='PENDING' "
-            "AND m.kind IN ('DECISION_UPDATE', 'HUMAN_CORRECTION', 'OBJECTION', 'ESCALATION')",
+            "AND m.kind IN ('DECISION_UPDATE', 'HUMAN_CORRECTION', 'OBJECTION', 'ESCALATION', 'BLOCKED')",
             (pid, rcpt),
         ).fetchone()[0]
         m_rows = c.execute(
             "SELECT m.message_id, m.kind, m.subject, m.ref_decision_id, m.authority_origin, m.created_at "
             "FROM mailbox_recipients r JOIN mailbox_messages m ON m.message_id = r.message_id "
             "WHERE r.project_id=? AND r.recipient_instance=? AND r.delivery_status='PENDING' "
-            "AND m.kind IN ('DECISION_UPDATE', 'HUMAN_CORRECTION', 'OBJECTION', 'ESCALATION') "
+            "AND m.kind IN ('DECISION_UPDATE', 'HUMAN_CORRECTION', 'OBJECTION', 'ESCALATION', 'BLOCKED') "
             "ORDER BY m.seq DESC LIMIT ? OFFSET ?",
             (pid, rcpt, lim, off),
         ).fetchall()

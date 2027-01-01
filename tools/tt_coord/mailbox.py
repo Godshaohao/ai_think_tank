@@ -41,6 +41,9 @@ MESSAGE_KINDS = (
     'DECISION_UPDATE',
     'HUMAN_CORRECTION',
     'TASK_REQUEST',
+    'TASK_OFFER',
+    'HANDOFF',
+    'BLOCKED',
     'RESPONSE',
     'INFO',
 )

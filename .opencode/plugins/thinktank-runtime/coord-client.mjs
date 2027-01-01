@@ -1,12 +1,37 @@
-// Thin Runtime V2 <-> tt_coord bridge client (P2: §5.1-5.3).
+// Thin Runtime V2 <-> tt_coord bridge client (P2: §5.1-5.3 / v1.5 Batch G-I).
 // Calls the single Python `tools/tt coord` domain API (never writes SQLite directly from Node).
 import {execFileSync} from 'node:child_process';
-import {existsSync} from 'node:fs';
+import {createHash} from 'node:crypto';
+import {existsSync, realpathSync, statSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_TT = join(HERE, '..', '..', '..', 'tools', 'tt');
+
+export function resolveGitWorktreeIdLocal(workspaceRoot) {
+  try {
+    const cleanEnv = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (!k.startsWith('GIT_')) cleanEnv[k] = v;
+    }
+    cleanEnv.GIT_OPTIONAL_LOCKS = '0';
+    cleanEnv.LC_ALL = 'C';
+    const gitDirRaw = execFileSync(
+      'git', ['-C', workspaceRoot, 'rev-parse', '--path-format=absolute', '--git-dir'],
+      {env: cleanEnv, encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'pipe']},
+    ).trim();
+    if (!gitDirRaw) return null;
+    const gitDirCanon = realpathSync(gitDirRaw);
+    const st = statSync(gitDirCanon);
+    // Exact same canonical digest formula as tools/tt_coord/store.py `git_worktree_info`!
+    const payload = JSON.stringify([gitDirCanon, Number(st.dev), Number(st.ino)]);
+    const hex = createHash('sha256').update(payload, 'utf8').digest('hex');
+    return `wt-${hex.slice(0, 12)}`;
+  } catch {
+    return null;
+  }
+}
 
 export function createCoordClient({
   coordHome = process.env.TT_COORD_HOME ?? null,
@@ -17,7 +42,8 @@ export function createCoordClient({
   hostInstanceId = null,
 } = {}) {
   const enabled = Boolean(coordHome && projectId && existsSync(ttPath));
-  const registeredSessions = new Set();
+  const registeredSessions = new Map();
+  const registeredEventSources = new Map();
   const latenciesMs = [];
 
   function invoke(args, {mutate = false} = {}) {
@@ -61,17 +87,78 @@ export function createCoordClient({
     coordHome,
     projectId,
 
-    registerSession(sessionId, role = 'chief') {
+    resolveWorktreeId(workspaceRoot) {
+      if (!workspaceRoot) return null;
+      const canon = realpathSync(workspaceRoot);
+      if (enabled) {
+        const ps = invoke(['project', 'status', '--project', projectId], {mutate: false});
+        if (ps?.status === 'OK' && Array.isArray(ps.worktrees)) {
+          const match = ps.worktrees.find(w => w?.canonical_root === canon);
+          if (match?.worktree_id) return match.worktree_id;
+        }
+      }
+      return resolveGitWorktreeIdLocal(canon);
+    },
+
+    registerSession(sessionId, role = 'UNKNOWN', {mode = 'execution', worktreeId = null, model = null, status = 'IDLE'} = {}) {
       if (!enabled || !sessionId) return {status: 'DISABLED'};
-      if (registeredSessions.has(sessionId)) return {status: 'ALREADY_REGISTERED', sessionId};
+      const effRole = (typeof role === 'string' && role.trim()) ? role.trim() : 'UNKNOWN';
+      const prev = registeredSessions.get(sessionId);
+      // Allow re-registration if previous attempt failed (not cached) or role/worktree/model upgraded!
+      if (prev && prev.role === effRole && prev.mode === mode && prev.worktreeId === worktreeId && prev.model === model) {
+        return {status: 'ALREADY_REGISTERED', sessionId};
+      }
       const args = [
         'agent', 'register', '--project', projectId,
-        '--instance-id', String(sessionId), '--role', String(role || 'chief'),
+        '--instance-id', String(sessionId),
+        '--role', effRole,
+        '--mode', String(mode || 'execution'),
+        '--status', String(status || 'IDLE'),
       ];
       if (hostInstanceId) args.push('--host-instance-id', String(hostInstanceId));
+      if (worktreeId) args.push('--worktree-id', String(worktreeId));
+      if (model) args.push('--model', String(model));
       const res = invoke(args, {mutate: false});
-      if (res.status === 'REGISTERED') registeredSessions.add(sessionId);
+      if (res.status === 'REGISTERED' && !res.failed) {
+        registeredSessions.set(sessionId, {role: effRole, mode, worktreeId, model});
+      }
       return res;
+    },
+
+    heartbeat(sessionId, {status = 'RUNNING', worktreeId = null, model = null, role = 'UNKNOWN', mode = 'execution'} = {}) {
+      if (!enabled || !sessionId) return {status: 'DISABLED'};
+      const args = [
+        'agent', 'heartbeat', '--project', projectId,
+        '--instance-id', String(sessionId),
+        '--status', String(status || 'RUNNING'),
+      ];
+      if (hostInstanceId) args.push('--host-instance-id', String(hostInstanceId));
+      if (worktreeId) args.push('--worktree-id', String(worktreeId));
+      if (model) args.push('--model', String(model));
+      let res = invoke(args, {mutate: false});
+      // Recover from missed registration (e.g., DB temporarily unavailable on initial prompt)
+      if (res?.failed && /unknown agent_instance_id/i.test(String(res.error ?? ''))) {
+        registeredSessions.delete(sessionId);
+        const reg = this.registerSession(sessionId, role, {mode, worktreeId, model, status});
+        if (reg?.status === 'REGISTERED') {
+          res = invoke(args, {mutate: false});
+        }
+      }
+      return res;
+    },
+
+    listActiveIntents() {
+      if (!enabled) return {ok: false, status: 'DISABLED', intents: null, error: 'coord_disabled'};
+      const res = invoke(['coord-task', 'conflicts', '--project', projectId], {mutate: false});
+      if (res?.status === 'OK' && !res.failed && Array.isArray(res.active_intents)) {
+        return {ok: true, status: 'OK', intents: res.active_intents, conflicts: res.conflicts ?? []};
+      }
+      return {
+        ok: false,
+        status: res?.status ?? 'DEGRADED',
+        intents: null,
+        error: res?.error ?? 'coord_intents_unavailable',
+      };
     },
 
     queryContextPack({taskId = null, goalId = null, scopeRef = null, recipient = null, limit = 10, offset = 0, allowDegradedBudget = true, persist = false} = {}) {
@@ -122,10 +209,21 @@ export function createCoordClient({
       return invoke(args, {mutate: false});
     },
 
-    importEvents(sourcePath, {sourceId = null, sourceName = null} = {}) {
+    importEvents(sourcePath, {sourceId = null, sourceName = null, worktreeId = null} = {}) {
       if (!enabled || !sourcePath || !existsSync(sourcePath)) return {status: 'DISABLED'};
+      let sid = sourceId ?? registeredEventSources.get(sourcePath) ?? null;
+      if (!sid) {
+        const regArgs = ['register-source', '--project', projectId, '--kind', 'events', '--path', String(sourcePath)];
+        if (worktreeId) regArgs.push('--worktree-id', String(worktreeId));
+        if (hostInstanceId) regArgs.push('--host-instance-id', String(hostInstanceId));
+        const regRes = invoke(regArgs, {mutate: false});
+        if (regRes?.source?.source_id) {
+          sid = regRes.source.source_id;
+          registeredEventSources.set(sourcePath, sid);
+        }
+      }
       const args = ['import', '--project', projectId, '--kind', 'events', '--source', String(sourcePath)];
-      if (sourceId) args.push('--source-id', String(sourceId));
+      if (sid) args.push('--source-id', String(sid));
       if (sourceName) args.push('--source-name', String(sourceName));
       return invoke(args, {mutate: false});
     },

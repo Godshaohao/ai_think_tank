@@ -203,13 +203,16 @@ def normalize_agent_status(raw_status, *, heartbeat_at=None, last_seen=None,
         'WORKING': 'RUNNING',
         'VERIFYING': 'RUNNING',
         'REVIEWING': 'RUNNING',
+        'WAITING_TOOL': 'WAITING_TOOL',
         'WAITING_USER': 'WAITING_USER',
         'WAIT_USER': 'WAITING_USER',
+        'WAIT_HUMAN': 'WAIT_HUMAN',
         'USER_REVIEW': 'WAITING_USER',
         'IDLE': 'IDLE',
         'REGISTERED': 'IDLE',
         'COMPLETED': 'COMPLETED',
         'SUCCEEDED': 'COMPLETED',
+        'EXITED': 'EXITED',
         'ERROR': 'ERROR',
         'FAILED': 'ERROR',
         'BLOCKED': 'BLOCKED',
@@ -219,7 +222,7 @@ def normalize_agent_status(raw_status, *, heartbeat_at=None, last_seen=None,
     }
     norm = mapping.get(raw, 'UNKNOWN')
     is_stale = False
-    if norm == 'RUNNING' and (age is None or age > stale_thresh):
+    if norm in ('RUNNING', 'WAITING_TOOL') and (age is None or age > stale_thresh):
         norm = 'STALE'
         is_stale = True
     elif norm == 'STALE':
@@ -256,6 +259,20 @@ def register_agent(home, project_id, agent_instance_id, role=None, *, alias=None
             _require_schema_v2(c)
             require(c.execute('SELECT 1 FROM projects WHERE project_id=?', (pid,)).fetchone() is not None,
                     'unknown project_id')
+            existing_ag = c.execute(
+                'SELECT host_instance_id, status, heartbeat_at, last_seen FROM agents WHERE project_id=? AND agent_instance_id=?',
+                (pid, aid),
+            ).fetchone()
+            if existing_ag is not None and host_s and existing_ag['host_instance_id'] and existing_ag['host_instance_id'] != host_s:
+                ex_norm = normalize_agent_status(
+                    existing_ag['status'], heartbeat_at=existing_ag['heartbeat_at'],
+                    last_seen=existing_ag['last_seen'],
+                )
+                if ex_norm['display_status'] not in ('EXITED', 'STALE', 'COMPLETED', 'UNKNOWN'):
+                    raise ValueError(
+                        f"HOST_INSTANCE_CONFLICT: agent_instance_id={aid} is active on host "
+                        f"{existing_ag['host_instance_id']!r} (incoming host={host_s!r})"
+                    )
             c.execute(
                 'INSERT INTO agents(project_id, agent_instance_id, alias, role, mode, model, worktree_id, '
                 'host_instance_id, status, read_only, heartbeat_at, last_seen, source_id, source) '
@@ -777,7 +794,7 @@ def agent_list(home, project_id, *, limit=DEFAULT_PAGE_LIMIT,
                 monitors += 1
             elif r.get('role') == 'chief':
                 reg_chiefs += 1
-                if norm['display_status'] in ('RUNNING', 'WAITING_USER', 'IDLE'):
+                if norm['display_status'] in ('RUNNING', 'WAITING_TOOL', 'WAITING_USER', 'WAIT_HUMAN', 'IDLE'):
                     active_chiefs += 1
             if norm['display_status'] == 'STALE':
                 stale_cnt += 1
