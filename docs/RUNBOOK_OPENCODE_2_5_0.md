@@ -61,11 +61,47 @@ env TT_COORD_HOME=/var/tmp/thinktank-${UID_NUM}/coord \
 
 > Always launch in a fresh process; do NOT assume setting env vars in one shell updates an already-running background OpenCode server.
 
-## 4. Daily Inspection, TUI Panel & Storage Operations
+## 3.1 Launching the 5th Session: Monitor Chief (`THINKTANK_CHIEF_MODE=monitor`, Read-Only)
+
+Generate a reproducible quoted launch plan (does not mutate running host services):
 
 ```bash
-# Read-only 7-view CLI dashboard (fallback when embedded TUI slot is unavailable)
-env TT_COORD_HOME="/var/tmp/thinktank-$(id -u)/coord" python3 -B tools/tt panel --project ai-lib
+python3 -B tools/tt start --local-root /var/tmp --workspace "$PWD" --project-id ai-lib --mode monitor
+```
+
+### `csh` / `tcsh` (Monitor Chief, Strictly Read-Only)
+```csh
+set UID_NUM=`id -u`
+env TT_COORD_HOME=/var/tmp/thinktank-${UID_NUM}/coord \
+    TT_STATE_HOME=/var/tmp/thinktank-${UID_NUM}/runtime \
+    TT_BUILD_HOME=/var/tmp/thinktank-${UID_NUM}/build \
+    TT_COORD_PROJECT=ai-lib \
+    THINKTANK_RUNTIME_MODE=enforce \
+    THINKTANK_CHIEF_MODE=monitor \
+    THINKTANK_OWNERSHIP_MODE=observe \
+    THINKTANK_RECOVERY_MODE=manual \
+    THINKTANK_CODE_MODE=readonly \
+    /tools/dk/tools/opencode/2.5.0/opencode.bin
+```
+
+Inside the Monitor Chief chat, run `/tt-panel` to render the deterministic Markdown team snapshot.
+If the host binary lacks an embedded TUI panel slot (`refreshMode=CLI_WATCH`), open an adjacent terminal pane (or optional Superhao/WezTerm pane) and run the zero-LLM watch loop:
+
+```bash
+env TT_COORD_HOME="/var/tmp/thinktank-$(id -u)/coord" \
+    python3 -B tools/tt panel --project ai-lib --watch --interval 2
+```
+
+## 4. Daily Inspection, TUI Panel, Schema v5 Migration & Storage Operations
+
+```bash
+# Upgrade an existing v2/v3/v4 coord DB to schema v5 (backup-first; quarantines pre-v5 unverified decisions)
+env TT_COORD_HOME="/var/tmp/thinktank-$(id -u)/coord" python3 -B tools/tt coord migrate
+
+# Read-only CLI dashboard (text / markdown / json / specific --view / --watch)
+env TT_COORD_HOME="/var/tmp/thinktank-$(id -u)/coord" python3 -B tools/tt panel --project ai-lib --format markdown
+env TT_COORD_HOME="/var/tmp/thinktank-$(id -u)/coord" python3 -B tools/tt panel --project ai-lib --view blackboard --json
+env TT_COORD_HOME="/var/tmp/thinktank-$(id -u)/coord" python3 -B tools/tt panel --project ai-lib --view ownership --json
 
 # Storage quota, WAL checkpoint plan, and verified Online Backup
 env TT_COORD_HOME="/var/tmp/thinktank-$(id -u)/coord" python3 -B tools/tt storage status --project ai-lib --json

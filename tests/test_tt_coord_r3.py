@@ -161,7 +161,7 @@ class TestCoordR3AndG3(unittest.TestCase):
         self.cli('coord-task', 'transition', '--project', 'proj-r3', '--task', 'T1',
                  '--next-state', 'DONE', '--owner-epoch', str(ep), '--owner-session', 's1',
                  '--verification-ref', 'verify:ac-1:pass', expect_code=2)
-        from tests._trusted_fixtures import make_verifier_receipt
+        from _trusted_fixtures import make_verifier_receipt
         vref = make_verifier_receipt(self.base, project_id='proj-r3', task_id='T1', owner_epoch=ep)
         done = self.cli('coord-task', 'transition', '--project', 'proj-r3', '--task', 'T1',
                         '--next-state', 'DONE', '--owner-epoch', str(ep), '--owner-session', 's1',
@@ -175,7 +175,7 @@ class TestCoordR3AndG3(unittest.TestCase):
                  '--status', 'APPROVED', '--content-sha256', 'aaa',
                  '--authority-path', '/srv/records/D1.json', expect_code=2)
 
-        from tests._trusted_fixtures import make_trusted_approval
+        from _trusted_fixtures import make_trusted_approval
         auth1, rec1, _ = make_trusted_approval(
             self.base, self.repo, project_id='proj-r3', goal_id=None,
             decision_id='D1', decision_text='Keep SQLite WAL local', version=1,

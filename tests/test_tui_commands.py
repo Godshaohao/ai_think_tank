@@ -144,7 +144,7 @@ console.log('OK');
                            '--owner-agent', 'builder', '--owner-session', 'chief_3')['status'],
             'NOT_READY',
         )
-        from tests._trusted_fixtures import make_verifier_receipt
+        from _trusted_fixtures import make_verifier_receipt
         for tid, sess, ep in (('T_PARSE', 'chief_1', c1['owner_epoch']), ('T_STORE', 'chief_2', c2['owner_epoch'])):
             for st in ('WORKING', 'SUBMITTED', 'VERIFYING'):
                 self.coord_cli('coord-task', 'transition', '--project', 'proj-ui', '--task', tid,

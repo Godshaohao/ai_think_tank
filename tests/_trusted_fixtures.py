@@ -21,6 +21,8 @@ def make_trusted_approval(base_dir: Path, workspace: Path, *, project_id: str,
                           records_dir: Path | None = None, approval_dir: Path | None = None):
     """Create a real operator authorization + saved minutes + approved receipt via review_records.py."""
     base = Path(base_dir).resolve()
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(base, 0o700)
     ws = Path(workspace).resolve()
     scope = {'project': project_id, 'principal': 'operator-test', 'goal_id': goal_id, 'version': version}
     tag = f'{project_id}_{goal_id or "proj"}_{decision_id}_v{version}'

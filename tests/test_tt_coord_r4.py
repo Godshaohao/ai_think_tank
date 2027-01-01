@@ -131,7 +131,7 @@ class TestCoordR4MailboxMcp(unittest.TestCase):
         self.assertEqual(self.cli('review', 'issues', '--project', 'proj-a', '--open')['objections'], [])
 
     def test_g4_human_correction_sync_across_chiefs_and_supersedes(self):
-        from tests._trusted_fixtures import make_trusted_approval
+        from _trusted_fixtures import make_trusted_approval
         rdir = self.base / 'rr_records_proj_a'
         adir = self.base / 'rr_approvals_proj_a'
         auth1, d1, _ = make_trusted_approval(

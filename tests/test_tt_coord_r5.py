@@ -55,7 +55,7 @@ class TestCoordR5ContextPack(unittest.TestCase):
         wiki_doc = self.base / 'wiki_adr.md'
         wiki_doc.write_text('# Approved ADR\nDo not add memory quotas.\n', encoding='utf-8')
         # Add an approved human decision via real review_records API + sync
-        from tests._trusted_fixtures import make_trusted_approval
+        from _trusted_fixtures import make_trusted_approval
         auth, apr, _ = make_trusted_approval(
             self.base, self.repo, project_id='proj-r5', goal_id=None,
             decision_id='D1', decision_text='Keep CPU/disk only', version=1,

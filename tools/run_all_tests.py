@@ -48,6 +48,12 @@ def offline_suites(with_graphviz=False, with_opencode_e2e=False):
     yield 'context-pack-v2-p2', [*PYTHON, 'tests/test_context_pack_v2.py']
     yield 'fork-experiments-p5', [*PYTHON, 'tests/test_tt_coord_experiments.py']
     yield 'tui-commands-swarm-p6p7', [*PYTHON, 'tests/test_tui_commands.py']
+    yield 'monitor-batch-a-correctness', [*PYTHON, '-m', 'unittest', 'tests/test_batch_a_correctness.py']
+    yield 'monitor-batch-b-identity-events', [*PYTHON, '-m', 'unittest', 'tests/test_batch_b_identity_events.py']
+    yield 'monitor-batch-c-panel-mcp', [*PYTHON, '-m', 'unittest', 'tests/test_batch_c_monitor_panel.py']
+    yield 'monitor-batch-d-blackboard-reviews', [*PYTHON, '-m', 'unittest', 'tests/test_batch_d_blackboard_reviews.py']
+    yield 'monitor-batch-e-context-recovery-storage', [*PYTHON, '-m', 'unittest', 'tests/test_batch_e_context_recovery_storage.py']
+    yield 'monitor-batch-f-superhao-adapter', [*PYTHON, '-m', 'unittest', 'tests/test_batch_f_superhao_adapter.py']
     yield 'runtime-guard-python', [*PYTHON, 'tests/test_runtime_guard.py']
     for name in ('test_controller', 'test_v2_adapter', 'test_review_records'):
         yield name, [*PYTHON, '-m', 'unittest', 'discover', '-s', 'tests', '-p', f'{name}.py']

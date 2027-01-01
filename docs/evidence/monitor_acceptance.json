@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "spec": "AI Think Tank v1.4 — Monitor Chief, Real-Time Team Blackboard & In-Chat Collaboration Control Plane",
+  "branch": "codex/chief-collab-p0",
+  "baseline_commit": "d9b8dfadb6dbcee135cc8775b245d847550dda9f",
+  "observed_at": "2027-01-01T10:25:00+08:00",
+  "related_manifests": [
+    "docs/evidence/activation_acceptance.json",
+    "docs/evidence/coordination_acceptance.json"
+  ],
+  "reproduced_defects_before_after": [
+    {
+      "id": "A1",
+      "defect": "setup_bootstrap('/var/tmp') rejected sticky 1777 local parent (FOREIGN_OWNER_UID:0 / PERMISSIONS_TOO_OPEN:0o777); start_plan omitted TT_COORD_PROJECT; doctor.py checked <TT_STATE_HOME>/runtime/events.jsonl while runtime.mjs wrote projects/<pid>/worktrees/<wid>/events.jsonl.",
+      "before_commit": "d9b8dfadb6dbcee135cc8775b245d847550dda9f",
+      "before_evidence": "setup_bootstrap('/var/tmp', apply=False) -> BLOCKED ['FOREIGN_OWNER_UID:0', 'PERMISSIONS_TOO_OPEN:0o777']; TT_COORD_PROJECT in start_plan -> False",
+      "fixed_in_commit": "f34b96b",
+      "after_evidence": "check_local_parent_dir accepts verified sticky /var/tmp without chmodding parent; setup creates 0700 thinktank-<uid>; start_plan emits TT_COORD_PROJECT + quoted bash/csh commands; doctor & runtime.mjs share resolve_effective_config/compute_runtime_state_dir."
+    },
+    {
+      "id": "A2",
+      "defect": "Self-forged JSON with approved=true & non-empty approval_ref claiming projA synced into projB with scope_level='project' returned PROJECTED + authority_origin='trusted_human'.",
+      "before_commit": "d9b8dfadb6dbcee135cc8775b245d847550dda9f",
+      "before_evidence": "sync_decision_from_review_record(coord, 'projB', forged.json, scope_level='project') -> PROJECTED project projA notified_origin=trusted_human",
+      "fixed_in_commit": "f34b96b",
+      "after_evidence": "verify_approved_decision_record enforces operator authorization outside workspace, approver whitelist, project match, derived scope (rejects goal->project escalation), stale revision replay rejection, and idempotent decision_outbox."
+    },
+    {
+      "id": "A3",
+      "defect": "dispatch_review_via_bridge called twice when bridge.start returned None (RESULT_UNKNOWN) invoked bridge.start 2 times.",
+      "before_commit": "d9b8dfadb6dbcee135cc8775b245d847550dda9f",
+      "before_evidence": "r1=RESULT_UNKNOWN, r2=RESULT_UNKNOWN, start_calls=2",
+      "fixed_in_commit": "f34b96b",
+      "after_evidence": "Atomic short-tx CAS claim before bridge.start; in-flight/RESULT_UNKNOWN states strictly run bridge.lookup() (start_calls=1, status=RECONCILED_PENDING_NO_DUPLICATE_START); retry only after host confirms VERIFIED_NOT_CREATED."
+    },
+    {
+      "id": "A4",
+      "defect": "transition_coord_task('DONE', verification_ref='nonexistent-fake-ref') marked task A DONE and unlocked downstream task B to READY.",
+      "before_commit": "d9b8dfadb6dbcee135cc8775b245d847550dda9f",
+      "before_evidence": "tr.status=OK, unlocked=['TB'], dag={'TA': 'DONE', 'TB': 'READY'}",
+      "fixed_in_commit": "f34b96b",
+      "after_evidence": "Fake/unbacked verification_ref raises UNVERIFIED_COMPLETION_EVIDENCE (TA stays VERIFYING, TB stays PROPOSED); DONE requires verified Cargo v2 build_receipt_refs or independent Verifier JSON receipt (rejects self-verify & stale epoch/candidate)."
+    }
+  ],
+  "checks": [
+    {"id": "MC-A01", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_a_correctness.py", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test_batch_a_correctness.py", "reason": "Verified sticky /var/tmp plan + 0700 private root creation"},
+    {"id": "MC-A02", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_a_correctness.py", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test_batch_a_correctness.py", "reason": "Verified NFS/symlink rejection, config conflict, and space-bearing path quoting"},
+    {"id": "MC-A03", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_a_correctness.py", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test_batch_a_correctness.py", "reason": "start_plan emits TT_COORD_PROJECT; doctor aligns with runtime.mjs events.jsonl path; live 2.5.0 host probe remains NOT_TESTED"},
+    {"id": "MC-A04", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_a_correctness.py", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test_batch_a_correctness.py", "reason": "Forged JSON, fake ref, cross-project sync, and goal->project escalation all rejected"},
+    {"id": "MC-A05", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_a_correctness.py", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test_batch_a_correctness.py", "reason": "Real review_records approval, outbox replay, supersedes, and stale replay rejection verified"},
+    {"id": "MC-A06", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_a_correctness.py", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test_batch_a_correctness.py", "reason": "RESULT_UNKNOWN reconciles via lookup without duplicate START"},
+    {"id": "MC-A07", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_a_correctness.py", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test_batch_a_correctness.py", "reason": "CAS claim, observe->enforce promotion, and VERIFIED_NOT_CREATED retry verified offline; live host bridge remains NOT_TESTED"},
+    {"id": "MC-A08", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_a_correctness.py", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test_batch_a_correctness.py", "reason": "Unbacked fake verification_ref rejected; downstream task remains PROPOSED"},
+    {"id": "MC-A09", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_a_correctness.py", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test_batch_a_correctness.py", "reason": "Independent Verifier receipt unlocks once & replays idempotently; self-verify & stale candidate rejected"},
+    {"id": "MC-A10", "status": "PASS", "level": "OFFLINE", "command": "node tests/test-monitor-worktree-guard.mjs && python3 -B -m unittest tests/test_batch_a_correctness.py", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test-monitor-worktree-guard.mjs", "reason": "Same-worktree canonical overlap, symlink escape, uncontrolled shell fail-closed, and CAS scope-update verified"},
+    {"id": "MC-A11", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_a_correctness.py tests/test_tt_build.py", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test_batch_a_correctness.py", "reason": "Separate worktrees and disjoint paths run in parallel; 4-way live HPC Cargo concurrency remains NOT_TESTED"},
+    {"id": "MC-B01", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_b_identity_events.py", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test_batch_b_identity_events.py", "reason": "Composite (project, source, session) identity, UNKNOWN default role, and cross-project isolation verified"},
+    {"id": "MC-B02", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_b_identity_events.py", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test_batch_b_identity_events.py", "reason": "ANSI/OSC/secret sanitization and RESET_REQUIRED on pruned cursor verified"},
+    {"id": "MC-B03", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_b_identity_events.py", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test_batch_b_identity_events.py", "reason": "Heartbeat normalization, IDLE != COMPLETED, and STALE takeover_allowed=False verified"},
+    {"id": "MC-C01", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_c_monitor_panel.py && node tests/test-monitor-worktree-guard.mjs", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test_batch_c_monitor_panel.py", "reason": "Monitor Chief read-only mode coexists with 4 Chiefs and multiple observers without write/dispatch/ACK"},
+    {"id": "MC-C02", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_c_monitor_panel.py && node tests/test-monitor-worktree-guard.mjs", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test-monitor-worktree-guard.mjs", "reason": "Both runtime execute.before and MCP server hard-reject mutating calls in monitor mode"},
+    {"id": "MC-C03", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_c_monitor_panel.py", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test_batch_c_monitor_panel.py", "reason": "CLI text/markdown/json and MCP coord_panel_snapshot share identical read-only projection with zero DB writes"},
+    {"id": "MC-C04", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_c_monitor_panel.py", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test_batch_c_monitor_panel.py", "reason": "Exact SQL blocking/material count preserved across 105+ older objections; severe items pinned to page 1"},
+    {"id": "MC-C05", "status": "NOT_TESTED", "level": "HOST", "command": "/tools/dk/tools/opencode/2.5.0/opencode.bin (/tt-panel)", "fixture_or_real_host": "REAL_HOST_REQUIRED", "evidence_ref": "docs/RUNBOOK_OPENCODE_2_5_0.md", "reason": "Company intranet OpenCode 2.5.0 CLI unavailable on external dev workstation", "next_action": "Execute /tt-panel in company OpenCode 2.5.0 session"},
+    {"id": "MC-C06", "status": "PASS", "level": "FIXTURE", "command": "python3 -B -m unittest tests/test_batch_c_monitor_panel.py tests/test_tui_commands.py", "fixture_or_real_host": "FIXTURE", "evidence_ref": "tests/test_batch_c_monitor_panel.py", "reason": "TUI shim dynamic probe, honest CLI_WATCH fallback, and reload dispose deduplication verified via fixture; real 2.5.0 host slot NOT_TESTED"},
+    {"id": "MC-C07", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_c_monitor_panel.py", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test_batch_c_monitor_panel.py", "reason": "Watch loop idle backoff and 0 LLM calls verified offline; 30m real-host watch remains NOT_TESTED"},
+    {"id": "MC-C08", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_c_monitor_panel.py", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test_batch_c_monitor_panel.py", "reason": "Pruned event cursor surfaces RESET_REQUIRED and DEGRADED status"},
+    {"id": "MC-D01", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_d_blackboard_reviews.py", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test_batch_d_blackboard_reviews.py", "reason": "Shared SQLite Blackboard posts, threads, idempotency, conflict check, and project isolation verified"},
+    {"id": "MC-D02", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_d_blackboard_reviews.py", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test_batch_d_blackboard_reviews.py", "reason": "TASK_REQUEST -> ACK vs ACCEPT distinction -> correlated RESPONSE -> claim -> verified DONE verified offline"},
+    {"id": "MC-D03", "status": "NOT_TESTED", "level": "HOST", "command": "live busy/offline Chief delivery check", "fixture_or_real_host": "REAL_HOST_REQUIRED", "evidence_ref": "docs/RUNBOOK_OPENCODE_2_5_0.md", "reason": "Requires real OpenCode 2.5.0 multi-session host hooks", "next_action": "Verify busy/offline inbox retention on intranet host"},
+    {"id": "MC-D04", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_d_blackboard_reviews.py tests/test_tt_coord_review.py", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test_batch_d_blackboard_reviews.py", "reason": "Deduplicated active time, backwards clock jump safety, failure/objection triggers verified"},
+    {"id": "MC-D05", "status": "NOT_TESTED", "level": "LIVE", "command": "real trigger -> independent expert child session", "fixture_or_real_host": "REAL_HOST_REQUIRED", "evidence_ref": "docs/RUNBOOK_OPENCODE_2_5_0.md", "reason": "Requires live company DeepSeek gateway and OpenCode 2.5.0 subagent bridge"},
+    {"id": "MC-D06", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_d_blackboard_reviews.py", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test_batch_d_blackboard_reviews.py", "reason": "DEFERRED MATERIAL objections remain user-visible in open_only listings"},
+    {"id": "MC-D07", "status": "NOT_TESTED", "level": "LIVE", "command": "live human correction propagation across concurrent Chiefs", "fixture_or_real_host": "REAL_HOST_REQUIRED", "evidence_ref": "docs/RUNBOOK_OPENCODE_2_5_0.md", "reason": "Offline supersedes & decision_summary propagation verified; live LLM recall requires intranet model"},
+    {"id": "MC-E01", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_e_context_recovery_storage.py", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test_batch_e_context_recovery_storage.py", "reason": "Goal-scoped decision_summary injection and cross-goal objection isolation verified"},
+    {"id": "MC-E02", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_e_context_recovery_storage.py", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test_batch_e_context_recovery_storage.py", "reason": "Pure mode=ro cache hit & --no-persist runtime hook verified with zero unnecessary write locks"},
+    {"id": "MC-E03", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_e_context_recovery_storage.py && node tests/test-recovery-decoupled.mjs", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test_batch_e_context_recovery_storage.py", "reason": "Durable manual WAIT_APPROVAL/approve/reject and auto missing-enforce-fencing BLOCKED verified"},
+    {"id": "MC-E04", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_e_context_recovery_storage.py tests/test_storage_manager.py", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test_batch_e_context_recovery_storage.py", "reason": "Exclusive rotation lock, streaming 64KiB SHA-256/gzip verification, and generation rollover verified"},
+    {"id": "MC-E05", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_e_context_recovery_storage.py", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test_batch_e_context_recovery_storage.py", "reason": "10,000-event snapshot p95 < 250ms verified with EXPLAIN QUERY PLAN using idx_events_proj_seq"},
+    {"id": "MC-F01", "status": "NOT_TESTED", "level": "HOST", "command": "/tools/dk/tools/opencode/2.5.0/opencode.bin host probe", "fixture_or_real_host": "REAL_HOST_REQUIRED", "evidence_ref": "docs/RUNBOOK_OPENCODE_2_5_0.md", "reason": "Company intranet OpenCode 2.5.0 binary unavailable on external workstation"},
+    {"id": "MC-F02", "status": "NOT_TESTED", "level": "LIVE", "command": "4 Chiefs + 8 roles + independent Cargo + Monitor", "fixture_or_real_host": "REAL_HOST_REQUIRED", "evidence_ref": "docs/RUNBOOK_OPENCODE_2_5_0.md", "reason": "Requires live multi-session intranet OpenCode 2.5.0 + DeepSeek model"},
+    {"id": "MC-F03", "status": "NOT_TESTED", "level": "LIVE", "command": "8h soak + live fault injection", "fixture_or_real_host": "REAL_HOST_REQUIRED", "evidence_ref": "docs/RUNBOOK_OPENCODE_2_5_0.md", "reason": "Requires live company server soak run"},
+    {"id": "MC-F04", "status": "PASS", "level": "OFFLINE", "command": "python3 -B -m unittest tests/test_batch_f_superhao_adapter.py", "fixture_or_real_host": "OFFLINE", "evidence_ref": "tests/test_batch_f_superhao_adapter.py", "reason": "Optional WezTerm/Superhao pane identity separation & safe spawn argv verified offline; live Superhao terminal NOT_TESTED"}
+  ]
+}
