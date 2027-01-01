@@ -1,5 +1,17 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2027-01-01 v1.5 Follow-up（生产协作闭环补充修复 Batches G–J：`CL-01..CL-07`）
+
+- **分支与基线**：`codex/chief-collab-p0`（基线 `40bc4fcdfc835c1a4d4e2c78aec8a9b7cbb5cdc7`；保持 `main` @ `b3c6524` 与 Draft PR #1 @ `ff6419e` 不变；维持 **14 Agent / 37 Skill / 1 生产插件入口**）。
+- **增量修复（4 批独立提交）**：
+  - **Batch G (`c4bfc42`, `CL-01`/`CL-05`)**：将 `tools/tt_coord/review_scheduler.py` 严格对齐正式 `goal_loop_v2.review_bridge.ReviewBridge`（`start(request, on_prepared)` / `reconcile(request, intent)` / `quiescent(receipt)`），在外部调用前经短事务 CAS 持久化不可变 `intent`；在 `mailbox.py` 同步人类决定 `v1 -> v2` 时自动将同作用域旧修订标为 `SUPERSEDED`；在 `runtime.mjs` 接入默认 `observe`、DB CAS 去重、零 LLM、永不由 Monitor 触发的评审触发链路（`tests/test_batch_g_review_bridge.py` 使用未修改的真实 `ReviewBridge` 与隔离可执行 fixture）。
+  - **Batch H (`ee2a4a5`, `CL-02`/`CL-03`)**：在 `review_records.py` 新增 `verify_verifier_acceptance_receipt` 与 `verify_recovery_approval_receipt`；`tasks.py` 拒绝任意磁盘 JSON、缺失必填字段、符号链接、工作区内文件、调用方替换已固定 `candidate_ref` 及跨任务/候选复用回执；`recovery.py` 强制 `approve_recovery_request` 仅转 `WAIT_APPROVAL -> APPROVED` 并新增 `execute_approved_recovery`（需受信桥执行回执证明 `old_writer_stopped=True`、`fencing_enforced=True` 与新 `owner_epoch` 绑定才转 `EXECUTED`）；`runtime.mjs` `manual` 恢复分支幂等落库 `WAIT_APPROVAL` 并可在 Monitor 面板可见（`tests/test_batch_h_verified_done_recovery.py`）。
+  - **Batch I (`f4f2bf5`, `CL-04`/`CL-06`)**：`runtime.mjs`/`coord-client.mjs` 自动解析真实 Git `worktree_id`（与 `store.py` 同源算法），默认接通跨进程 `coord.listActiveIntents()` 守卫且在 `ownershipMode=enforce` 遇到数据库不可用时 **fail-closed**（`COORD_INTENTS_UNAVAILABLE`）；修复默认角色为 `UNKNOWN`（绝不默认 `chief`）、跨宿主活跃 ID 冲突检测（`HOST_INSTANCE_CONFLICT`）、轻量节流心跳（`RUNNING`/`WAITING_TOOL`/`IDLE`/`BLOCKED`/`EXITED`）、`context`/`compaction` 传递真实绑定 `goalId`/`taskId` 与未读信箱非自动 ACK 摘要及 `events.jsonl` 自动入库（`tests/test-batch-i-live-runtime-coord.mjs` 双独立进程实测）。
+  - **Batch J (`CL-07`)**：新增 4 Chief + Monitor 端到端集成测试（`tests/test_batch_j_monitor_e2e.py`）、扩充 `docs/RUNBOOK_OPENCODE_2_5_0.md` §6 内网隔离库实机剧本、归档 [docs/evidence/v1_5_acceptance.json](docs/evidence/v1_5_acceptance.json) 并全量重跑测试与 `SHA256SUMS.txt`。
+- **验证分级（严格诚实）**：
+  - `OFFLINE_PASS` / `INTEGRATION_PASS`：`python3 -B tools/run_all_tests.py --with-graphviz` 全量套件通过（含新增 Batch G/H/I/J 及 `SHA256SUMS.txt` 校验）。
+  - `NOT_TESTED`：公司内网 OpenCode 2.5.0 CLI 实机、真实 DeepSeek 网关独立子专家会话（`G07`）、内网 4-way Cargo 实机（GitHub CI 仅 2-way smoke）及实时 Superhao/WezTerm 终端联调。
+
 ## 2026-12-28 v1.2 P0-FOLLOWUP + R2（SQLite 只读共享投影与稳定身份底座）
 
 - **分支**：`codex/chief-collab-p0`（保留 `main` @ `b3c6524` 与 Draft PR #1 @ `ff6419e` 不变）。

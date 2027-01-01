@@ -294,7 +294,7 @@ class TestBatchACorrectness(unittest.TestCase):
         self.assertIn('STALE_REVISION_REPLAY', str(ctx3.exception))
 
     def test_mc_a06_a07_review_bridge_idempotent_dispatch_and_observe_promote(self):
-        from _trusted_fixtures import make_real_review_bridge_fixture
+        from tests._trusted_fixtures import make_real_review_bridge_fixture
 
         # Observe -> promote -> enforce using the REAL ReviewBridge + executable fixture (zero monkeypatch!)
         rt_obs = review_tick(self.coord, 'proj-a', 'goal:G1', trigger_type='MILESTONE',
@@ -399,7 +399,7 @@ class TestBatchACorrectness(unittest.TestCase):
             )
 
         # MC-A09: Real operator-authorized independent Verifier receipt completes TA & unlocks TB once; replay is idempotent!
-        from _trusted_fixtures import make_verifier_receipt
+        from tests._trusted_fixtures import make_verifier_receipt
         good_rec, good_auth = make_verifier_receipt(
             self.tmp, workspace=self.repo, project_id='proj-a', task_id='TA',
             goal_id='G1', owner_epoch=ep, candidate_ref='commit-123', ac_version=1,

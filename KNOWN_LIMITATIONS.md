@@ -32,6 +32,10 @@
 - 仅本入口参与共享预算。采用短时锁配合有限等待，不承诺严格 FIFO 或无饥饿。-j 与测试线程限制不能阻止脚本、链接器或其他会话独立消耗资源。内存按申报值准入（**已于 2026-12-28 R0 移除强制门槛**），磁盘按启动前余量检查，无 OS 级强制配额。wait4 的 RSS 为单个进程高水位，磁盘为结束时占用，均非全机合计峰值。日志观察到等待不代表精确计时。
 - 指纹覆盖 Git HEAD、受跟踪改动、普通未跟踪文件、根锁文件、所选环境和配置。不覆盖被忽略文件、外部生成物、子模块内部完整状态或运行中改动又还原的内容。预检、运行和结束之间不是原子源码快照。重要候选应使用独立受控 worktree 和外部验收。
 - 支持的日志关键词为启发式分类。过滤常见凭据后仍可能包含敏感路径或业务文本，不得直接对外发送。只提供清理预览，无自动过期或删除，无 sccache 实验。异常退出保留记录，子进程脱离后需人工核对。依赖缓存、构建脚本、端口、数据库及共享目录都需单独审查。
+- **v1.5 生产协作闭环补充修复后的边界说明（2027-01-01，基于 `40bc4fc` 增量提交 Batches G–J）**：
+  - `CL-01..CL-06` 的生产调用链与证据可信边界已在离线/跨进程真实类集成测试中闭环（未 monkeypatch `ReviewBridge`，双独立 Node 进程共享本地 SQLite 验证写冲突与 fail-closed，操作者授权 `verify_verifier_acceptance_receipt` 与恢复批准/执行分离）；详见 [docs/evidence/v1_5_acceptance.json](docs/evidence/v1_5_acceptance.json)。
+  - **仍为 `NOT_TESTED`（严禁混作实机通过）**：公司内网真实 OpenCode 2.5.0 CLI（`/tools/dk/tools/opencode/2.5.0/opencode.bin`）上的 4 Chief + Monitor 实机联调、真实 DeepSeek 网关下独立子专家会话回执（`G07`）、内网真实 4-way Cargo 工作站验收（GitHub CI 仅覆盖 2-way smoke）、8 小时 soak 与可选 Superhao/WezTerm 终端联动。
+  - **同 UID 安全边界**：操作者授权目录与受信回执防线在同 OS UID 且开放无约束 Shell 的环境下不能替代 OS 级多账号/容器隔离；强隔离仍须依赖受管宿主或独立账号。
 - **v1.4 Monitor Chief / Control Plane 边界说明**：
   - 同 OS UID 下，若宿主开放不受限制的任意 Shell 执行，插件层只读守卫不能替代操作系统级多账号/容器隔离；强防篡改需由受管账号或独立受信 broker 提供。
   - 当前 `coord.sqlite` 为单机本地盘 WAL 架构，不支持跨主机直接共享 NFS 并发写 SQLite；`agent_list` 与 `tt panel` 已显式标注 `scope=single_host_sqlite_wal`。

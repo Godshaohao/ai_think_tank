@@ -121,3 +121,27 @@ env TT_COORD_HOME="/var/tmp/thinktank-$(id -u)/coord" python3 -B tools/tt storag
 python3 -B tools/tt storage verify --backup-file /var/tmp/thinktank-$(id -u)/backups/<file>.sqlite
 python3 -B tools/tt storage restore --backup-file /var/tmp/thinktank-$(id -u)/backups/<file>.sqlite --target-dir /var/tmp/thinktank-$(id -u)/coord-restored --apply
 ```
+
+## 6. Intranet OpenCode 2.5.0 Acceptance Playbook (v1.5 Batch J — Isolated Test Repo Only)
+
+> **NEVER run fault-injection acceptance steps against a live production branch.** Run on a dedicated isolated Git test repository with local `/var/tmp` SQLite WAL.
+
+1. **4 Chiefs + 1 Monitor Chief startup**:
+   - Create two extra linked Git worktrees (`git worktree add ../wt-c -b exp-c`, `git worktree add ../wt-d -b exp-d`) and register them via `tt coord register-worktree`.
+   - Launch Chief A and Chief B in the main worktree, Chief C in `wt-c`, Chief D in `wt-d` (`THINKTANK_RUNTIME_MODE=enforce`, `THINKTANK_OWNERSHIP_MODE=observe`, `THINKTANK_RECOVERY_MODE=manual`, `THINKTANK_REVIEW_MODE=observe`).
+   - Launch the 5th session with `THINKTANK_CHIEF_MODE=monitor` and open `/tt-panel` (or run `python3 -B tools/tt panel --project <pid> --watch --interval 2` in an adjacent pane — 0 LLM calls).
+2. **Cross-Chief task, mailbox & write-intent verification**:
+   - Register & claim disjoint tasks on the shared worktree + parallel same-path tasks on `wt-c`/`wt-d`.
+   - Send a `BLOCKED` or `TASK_REQUEST` message (`tt coord mail send`), confirm read in prompt/context does NOT auto-ACK, then explicitly ACK (`tt coord mail ack`).
+   - In an isolated session with `THINKTANK_OWNERSHIP_MODE=enforce`, verify overlapping write on the shared worktree is rejected (`SHARED_WORKTREE_WRITE_CONFLICT`) while disjoint paths and `wt-c`/`wt-d` remain allowed.
+3. **Active review & human decision revision (`v1 -> v2`)**:
+   - Record an observe-mode review (`tt coord review tick`), promote to enforce (`tt coord review promote`), and dispatch through the verified read-only `ReviewBridge` (`tt coord review dispatch`) confirming real child Session IDs and quiescence.
+   - Approve operator decision `v1`, then revise to `v2` (`review_records.py` + `tt coord decision-ref sync`), confirming all Chiefs' Context Packs project ONLY `v2` while `v1` is `SUPERSEDED`.
+4. **Controlled manual recovery (`WAIT_APPROVAL -> APPROVED -> EXECUTED`)**:
+   - Inject transient transport retry exhaustion in `THINKTANK_RECOVERY_MODE=manual`; confirm Monitor Chief shows `pending_recovery_requests=1`.
+   - Approve via operator receipt (`tt coord recovery approve --approval-file ... --authorization ...` -> `APPROVED` ONLY), then execute via verified Recovery Bridge receipt (`tt coord recovery execute --execution-receipt ...` -> `EXECUTED` + new `owner_epoch`).
+5. **4-way Cargo verification & lifecycle recovery**:
+   - Run 4 concurrent Cargo jobs across isolated target directories/worktrees (`tools/bench_tt_build.py --output /var/tmp/tt-cargo-e2e`) and verify v2 `build_receipt` ingestion and acceptance eligibility.
+   - Close one Chief session, confirm Monitor transitions it to `EXITED` (or `STALE` if killed abruptly), then relaunch cleanly.
+6. **Evidence capture**:
+   - Record OpenCode version, Git SHA, sanitized env config, project/host/session/task/review IDs, event cursor before/after, latency, LLM call count (`0` for watch/observe), and mark any unexecuted step `NOT_TESTED`.

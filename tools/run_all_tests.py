@@ -54,6 +54,9 @@ def offline_suites(with_graphviz=False, with_opencode_e2e=False):
     yield 'monitor-batch-d-blackboard-reviews', [*PYTHON, '-m', 'unittest', 'tests/test_batch_d_blackboard_reviews.py']
     yield 'monitor-batch-e-context-recovery-storage', [*PYTHON, '-m', 'unittest', 'tests/test_batch_e_context_recovery_storage.py']
     yield 'monitor-batch-f-superhao-adapter', [*PYTHON, '-m', 'unittest', 'tests/test_batch_f_superhao_adapter.py']
+    yield 'v15-batch-g-review-bridge', [*PYTHON, '-m', 'unittest', 'tests/test_batch_g_review_bridge.py']
+    yield 'v15-batch-h-verified-done-recovery', [*PYTHON, '-m', 'unittest', 'tests/test_batch_h_verified_done_recovery.py']
+    yield 'v15-batch-j-monitor-e2e', [*PYTHON, '-m', 'unittest', 'tests/test_batch_j_monitor_e2e.py']
     yield 'runtime-guard-python', [*PYTHON, 'tests/test_runtime_guard.py']
     for name in ('test_controller', 'test_v2_adapter', 'test_review_records'):
         yield name, [*PYTHON, '-m', 'unittest', 'discover', '-s', 'tests', '-p', f'{name}.py']

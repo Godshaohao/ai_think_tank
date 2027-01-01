@@ -106,7 +106,7 @@ class TestBatchEContextRecoveryStorage(unittest.TestCase):
 
         # Manual recovery persists WAIT_APPROVAL, approves idempotently with trusted operator receipt (APPROVED != EXECUTED!),
         # and transitions to EXECUTED ONLY with a verified Recovery Bridge execution receipt!
-        from _trusted_fixtures import make_recovery_receipts
+        from tests._trusted_fixtures import make_recovery_receipts
         from tt_coord.recovery import execute_approved_recovery
 
         r_man = create_recovery_request(

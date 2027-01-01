@@ -1,0 +1,132 @@
+{
+  "spec": "AI Think Tank — Production Collaboration Loop Follow-up Fixes & Host Acceptance (v1.5)",
+  "audit_baseline_sha": "40bc4fcdfc835c1a4d4e2c78aec8a9b7cbb5cdc7",
+  "branch": "codex/chief-collab-p0",
+  "untouched_branches": {
+    "main": "b3c6524",
+    "codex/p0-1-cargo-build-isolation": "ff6419e"
+  },
+  "package_boundary": {
+    "agents": 14,
+    "skills": 37,
+    "production_plugin_entries": 1,
+    "slash_commands": 14,
+    "no_super_chief": true,
+    "no_second_goal_state_machine": true,
+    "no_memory_quotas": true
+  },
+  "batch_commits": {
+    "G": "c4bfc42",
+    "H": "ee2a4a5",
+    "I": "f4f2bf5",
+    "J": "pending_current_commit"
+  },
+  "closure_matrix": [
+    {
+      "id": "CL-01",
+      "priority": "P0",
+      "batch": "G",
+      "commit": "c4bfc42",
+      "before_evidence": "dispatch_review_via_bridge returned BLOCKED_UNVERIFIED_BRIDGE ('bridge lacks lookup/quiescent/start contract') on real goal_loop_v2.review_bridge.ReviewBridge",
+      "after_evidence": "tests/test_batch_g_review_bridge.py (G01-G03) + tests/test_batch_a_correctness.py (MC-A06/A07) exercise UNMODIFIED ReviewBridge + isolated executable fixture across START -> RECONCILE -> QUIESCENCE and 2-process CAS racing",
+      "offline_status": "INTEGRATION_PASS",
+      "host_live_status": "NOT_TESTED",
+      "remaining_gap": "Real intranet OpenCode 2.5.0 read-only child expert sessions (G07)"
+    },
+    {
+      "id": "CL-02",
+      "priority": "P0",
+      "batch": "H",
+      "commit": "ee2a4a5",
+      "before_evidence": "transition_coord_task('DONE', verification_ref='/tmp/.../plain_untrusted.json') returned OK, A=DONE, unlocked_tasks=['B'] without operator authorization or goal/epoch/candidate/ac_version",
+      "after_evidence": "review_records.verify_verifier_acceptance_receipt + hardened tasks._verify_completion_evidence reject plain JSON, missing fields, symlinks, workspace files, caller candidate override, and receipt reuse (tests/test_batch_h_verified_done_recovery.py H01-H02 PASS)",
+      "offline_status": "INTEGRATION_PASS",
+      "host_live_status": "NOT_TESTED",
+      "remaining_gap": "Same-UID unconstrained shell OS isolation disclosure remains; intranet live Verifier receipt flow"
+    },
+    {
+      "id": "CL-03",
+      "priority": "P0",
+      "batch": "H",
+      "commit": "ee2a4a5",
+      "before_evidence": "approve_recovery_request(approval_ref='fake', approver='fake', new_session_id='ses-fake-new') returned EXECUTED directly; runtime.mjs manual branch emitted event without SQLite row",
+      "after_evidence": "approve_recovery_request requires operator-authorized recovery_approval receipt and transitions WAIT_APPROVAL -> APPROVED ONLY; execute_approved_recovery requires verified bridge receipt (old_writer_stopped=True, fencing_enforced=True, new_owner_epoch > old); runtime.mjs persists idempotent WAIT_APPROVAL visible in Monitor panel (tests/test_batch_h_verified_done_recovery.py H03-H07 PASS)",
+      "offline_status": "INTEGRATION_PASS",
+      "host_live_status": "NOT_TESTED",
+      "remaining_gap": "Live OpenCode 2.5.0 fault injection + real RecoveryBridge execution"
+    },
+    {
+      "id": "CL-04",
+      "priority": "P0",
+      "batch": "I",
+      "commit": "f4f2bf5",
+      "before_evidence": "runtime.mjs defaulted activeIntentsProvider=null and worktreeId=process.env.TT_WORKTREE_ID??null, leaving cross-Chief write-intent guard empty in production entry",
+      "after_evidence": "runtime.mjs auto-resolves real Git worktree_id matching store.py and wires default coord.listActiveIntents() provider with fail-closed COORD_INTENTS_UNAVAILABLE in enforce mode; tests/test-batch-i-live-runtime-coord.mjs (I01-I05) proves 2 real independent Node processes sharing SQLite block overlapping writes, allow disjoint paths and separate worktrees, and fail closed when DB is unavailable",
+      "offline_status": "INTEGRATION_PASS",
+      "host_live_status": "NOT_TESTED",
+      "remaining_gap": "Real 2.5.0 multi-session host verification + 4-way HPC Cargo run (CI covers 2-way smoke)"
+    },
+    {
+      "id": "CL-05",
+      "priority": "P0",
+      "batch": "G",
+      "commit": "c4bfc42",
+      "before_evidence": "runtime.mjs never invoked reviewTick/evaluateReviews from live hooks; only counted pending inbox messages",
+      "after_evidence": "runtime.mjs triggers observe-mode, DB-CAS-deduped review_tick on repeated failures, worktree conflicts, and bounded active step duration (capped against idle, 0 LLM, never in monitor mode); G04 & G06 PASS; human revision v1->v2 supersedes v1 across all Chiefs (G05 PASS)",
+      "offline_status": "INTEGRATION_PASS",
+      "host_live_status": "NOT_TESTED",
+      "remaining_gap": "Live 2.5.0 multi-Chief session event stream & independent expert child sessions"
+    },
+    {
+      "id": "CL-06",
+      "priority": "P1",
+      "batch": "I",
+      "commit": "f4f2bf5",
+      "before_evidence": "coord-client.mjs defaulted role='chief', permanently cached session registration, lacked heartbeat/EXITED/WAITING_TOOL, and context hook did not bind real goal/task or surface unread mailbox messages",
+      "after_evidence": "Missing role defaults to UNKNOWN; failed registrations retry; cross-host active ID conflicts rejected (HOST_INSTANCE_CONFLICT); throttled programmatic heartbeats track RUNNING/WAITING_TOOL/IDLE/BLOCKED/EXITED; context/compaction hooks pass real session goalId/taskId, surface unread mailbox messages without auto-ACKing (read != ack), include untrusted-data boundary & pagination/budget warnings, and auto-ingest events.jsonl (tests/test-batch-i-live-runtime-coord.mjs I07-I14 PASS)",
+      "offline_status": "INTEGRATION_PASS",
+      "host_live_status": "NOT_TESTED",
+      "remaining_gap": "Long-running 8h soak & live OpenCode 2.5.0 session event schema audit"
+    },
+    {
+      "id": "CL-07",
+      "priority": "P1",
+      "batch": "J",
+      "commit": "pending_current_commit",
+      "before_evidence": "No v1.5 end-to-end 4-Chief + Monitor integration suite covering fixed ReviewBridge/DONE/recovery/EXITED/v1->v2 workflow or intranet J2 acceptance playbook",
+      "after_evidence": "tests/test_batch_j_monitor_e2e.py PASS (4 Chiefs + 1 read-only Monitor Chief, 3 Git worktrees, real ReviewBridge fixture, v1->v2 decision revision, manual recovery WAIT_APPROVAL->APPROVED->EXECUTED, verified Verifier DONE, EXITED status, 0-LLM watch) + updated docs/RUNBOOK_OPENCODE_2_5_0.md §6 playbook",
+      "offline_status": "INTEGRATION_PASS",
+      "host_live_status": "NOT_TESTED",
+      "remaining_gap": "Company intranet OpenCode 2.5.0 CLI, real DeepSeek gateway, 4-way HPC Cargo, and optional live Superhao/WezTerm run"
+    }
+  ],
+  "test_items": {
+    "G01_real_review_bridge_start_reconcile_quiescence": "INTEGRATION_PASS",
+    "G02_two_process_scheduler_cas_single_start": "INTEGRATION_PASS",
+    "G03_stale_candidate_plan_role_host_quiescence_reject": "INTEGRATION_PASS",
+    "G04_production_runtime_hooks_deduped_reviews": "INTEGRATION_PASS",
+    "G05_human_revision_v1_to_v2_and_anti_forgery": "INTEGRATION_PASS",
+    "G06_idle_watch_observe_zero_llm": "INTEGRATION_PASS",
+    "G07_live_host_independent_expert_child_sessions": "NOT_TESTED",
+    "H01_reject_untrusted_forged_incomplete_reused_done": "INTEGRATION_PASS",
+    "H02_trusted_verifier_and_cargo_v2_positive": "INTEGRATION_PASS",
+    "H03_recovery_approval_strict_not_executed": "INTEGRATION_PASS",
+    "H04_recovery_idempotent_replay": "INTEGRATION_PASS",
+    "H05_reject_active_writer_or_unfenced_recovery": "INTEGRATION_PASS",
+    "H06_verified_bridge_execution_binds_new_epoch": "INTEGRATION_PASS",
+    "H07_runtime_manual_recovery_persists_in_monitor": "INTEGRATION_PASS",
+    "I01_two_process_shared_worktree_overlap_blocked": "INTEGRATION_PASS",
+    "I02_two_process_shared_worktree_disjoint_allowed": "INTEGRATION_PASS",
+    "I03_two_process_separate_worktree_same_name_allowed": "INTEGRATION_PASS",
+    "I04_enforce_fail_closed_on_coord_unavailable": "INTEGRATION_PASS",
+    "I05_uncontrolled_shell_blocked_in_shared_worktree": "INTEGRATION_PASS",
+    "I06_cargo_v2_2way_ci_and_4way_intranet": "OFFLINE_2WAY_PASS__INTRANET_4WAY_NOT_TESTED",
+    "I07_unknown_role_default_child_registration_host_conflict": "INTEGRATION_PASS",
+    "I08_heartbeat_waiting_tool_exited_stale": "INTEGRATION_PASS",
+    "I09_monitor_watch_zero_llm_readonly": "INTEGRATION_PASS",
+    "I10_I14_scoped_decisions_unread_mail_no_auto_ack_untrusted_boundary": "INTEGRATION_PASS",
+    "I15_10k_events_indexed_snapshot_perf": "OFFLINE_PASS",
+    "J1_J2_offline_4_chief_monitor_e2e": "INTEGRATION_PASS",
+    "J2_live_intranet_opencode_2_5_0_and_superhao": "NOT_TESTED"
+  }
+}
