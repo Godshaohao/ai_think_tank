@@ -1,18 +1,31 @@
-// P7: OpenCode 2.5.0-compatible read-only TUI plugin shim (§10.1).
+// P7/v1.4: OpenCode 2.5.0-compatible read-only TUI plugin shim (§5 C5).
 // Probes host TUI APIs dynamically; never fabricates embedded panel support when host lacks slots.
+// Deduplicates registrations across reloads, isolates errors, and cleanly disposes timers/listeners.
 import {execFileSync} from 'node:child_process';
 import {dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_TT = join(HERE, '..', '..', '..', 'tools', 'tt');
+const activeControllers = new WeakMap();
 
-export function fetchPanelSnapshot({coordHome, projectId, ttPath = DEFAULT_TT, pythonBin = 'python3', timeoutMs = 2500} = {}) {
+export function fetchPanelSnapshot({
+  coordHome, projectId, view = 'all', limit = 10, cursor = 0,
+  ttPath = DEFAULT_TT, pythonBin = 'python3', timeoutMs = 2500,
+} = {}) {
   if (!coordHome || !projectId) {
-    return {status: 'UNAVAILABLE', stale: true, error: 'TT_COORD_HOME and projectId required'};
+    return {
+      status: 'UNAVAILABLE',
+      stale: true,
+      read_only: true,
+      error: 'TT_COORD_HOME and projectId required',
+      render: {mode: 'chat_snapshot', live: false, reason: 'missing_coord_binding'},
+    };
   }
   try {
-    const out = execFileSync(pythonBin, ['-B', ttPath, 'panel', '--project', String(projectId), '--json'], {
+    const args = ['-B', ttPath, 'panel', '--project', String(projectId), '--view', String(view),
+      '--limit', String(limit), '--cursor', String(cursor), '--json'];
+    const out = execFileSync(pythonBin, args, {
       env: {...process.env, TT_COORD_HOME: coordHome},
       encoding: 'utf8',
       timeout: timeoutMs,
@@ -20,41 +33,83 @@ export function fetchPanelSnapshot({coordHome, projectId, ttPath = DEFAULT_TT, p
     });
     return JSON.parse(out);
   } catch (err) {
-    return {status: 'UNAVAILABLE', stale: true, error: err?.message ? String(err.message).slice(0, 256) : 'panel_fetch_failed'};
+    return {
+      status: 'UNAVAILABLE',
+      stale: true,
+      read_only: true,
+      error: err?.message ? String(err.message).slice(0, 256) : 'panel_fetch_failed',
+      render: {mode: 'chat_snapshot', live: false, reason: 'panel_fetch_failed'},
+    };
   }
 }
 
-export async function setupThinkTankTui(ctx, {coordHome = process.env.TT_COORD_HOME ?? null, projectId = process.env.TT_COORD_PROJECT ?? null, ttPath = DEFAULT_TT} = {}) {
+export async function setupThinkTankTui(ctx, {
+  coordHome = process.env.TT_COORD_HOME ?? null,
+  projectId = process.env.TT_COORD_PROJECT ?? null,
+  ttPath = DEFAULT_TT,
+} = {}) {
+  // Dispose any prior registration on the same host ctx so plugin reload never leaks listeners.
+  const prev = ctx && typeof ctx === 'object' ? activeControllers.get(ctx) : null;
+  if (prev) {
+    try { await prev.dispose(); } catch { /* ignore */ }
+    activeControllers.delete(ctx);
+  }
+
   const disposables = [];
   const hasPanelSlot = typeof ctx?.tui?.registerPanel === 'function';
   const hasCommandSlot = typeof ctx?.tui?.registerCommand === 'function';
+  let panelRegistered = false;
+  let commandRegistered = false;
+  let fallbackReason = null;
 
   if (hasPanelSlot) {
-    const reg = await ctx.tui.registerPanel({
-      id: 'thinktank.control-panel',
-      title: 'ThinkTank Control (Read-Only)',
-      render: () => fetchPanelSnapshot({coordHome, projectId, ttPath}),
-    });
-    if (reg?.dispose) disposables.push(reg);
-  }
-  if (hasCommandSlot) {
-    const reg = await ctx.tui.registerCommand({
-      name: 'tt-panel',
-      description: 'Open ThinkTank read-only control panel',
-      run: () => fetchPanelSnapshot({coordHome, projectId, ttPath}),
-    });
-    if (reg?.dispose) disposables.push(reg);
+    try {
+      const reg = await ctx.tui.registerPanel({
+        id: 'thinktank.control-panel',
+        title: 'ThinkTank Control (Read-Only)',
+        render: opts => {
+          const snap = fetchPanelSnapshot({coordHome, projectId, ttPath, ...(opts || {})});
+          return {...snap, embedded_tui: true, render: {mode: 'EMBEDDED_TUI', live: true, llm_calls: 0}};
+        },
+      });
+      panelRegistered = true;
+      if (reg?.dispose) disposables.push(reg);
+    } catch (err) {
+      fallbackReason = `registerPanel_error:${err?.message ? String(err.message).slice(0, 120) : 'failed'}`;
+    }
+  } else {
+    fallbackReason = 'host_lacks_tui_registerPanel_slot';
   }
 
-  return {
-    embedded: hasPanelSlot,
-    commandRegistered: hasCommandSlot,
-    fallback: hasPanelSlot ? null : 'tools/tt panel --project <id>',
+  if (hasCommandSlot) {
+    try {
+      const reg = await ctx.tui.registerCommand({
+        name: 'tt-panel',
+        description: 'Open ThinkTank read-only control panel',
+        run: opts => fetchPanelSnapshot({coordHome, projectId, ttPath, ...(opts || {})}),
+      });
+      commandRegistered = true;
+      if (reg?.dispose) disposables.push(reg);
+    } catch { /* non-fatal; CLI & markdown slash command remain available */ }
+  }
+
+  const controller = {
+    embedded: panelRegistered,
+    commandRegistered,
+    refreshMode: panelRegistered ? 'EMBEDDED_TUI' : 'CLI_WATCH',
+    fallbackReason: panelRegistered ? null : fallbackReason,
+    fallback: panelRegistered ? null : 'tools/tt panel --project <id>',
+    watchFallback: panelRegistered ? null : 'python3 -B tools/tt panel --project <id> --watch',
     readOnly: true,
     dispose: async () => {
-      for (const d of disposables.reverse()) {
-        await d.dispose?.();
+      for (const d of disposables.splice(0).reverse()) {
+        try { await d.dispose?.(); } catch { /* ignore */ }
+      }
+      if (ctx && typeof ctx === 'object' && activeControllers.get(ctx) === controller) {
+        activeControllers.delete(ctx);
       }
     },
   };
+  if (ctx && typeof ctx === 'object') activeControllers.set(ctx, controller);
+  return controller;
 }

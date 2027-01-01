@@ -12,13 +12,54 @@ import sys
 from .mailbox import ack_message, inbox, list_objections, raise_objection, respond_objection, send_message
 from .review_scheduler import review_list, review_tick
 from .store import events_query, task_list, task_show
-from .tasks import dag_status, list_decision_refs
+from .tasks import check_write_conflicts, dag_status, list_decision_refs
 
 PROTOCOL_VERSION = '2024-11-05'
+READONLY_MCP_TOOLS = frozenset({
+    'coord_panel_snapshot',
+    'coord_blackboard_list',
+    'coord_conflicts',
+    'coord_inbox',
+    'coord_objection_list',
+    'coord_task_list',
+    'coord_task_show',
+    'coord_events_query',
+    'coord_decisions',
+    'coord_review_list',
+    'coord_dag_status',
+    'coord_context_pack',
+})
 
 
-def _tool_defs():
-    return [
+def _tool_defs(mode='execution'):
+    all_tools = [
+        {
+            'name': 'coord_panel_snapshot',
+            'description': 'Read-only deterministic team status snapshot (same source as `tt panel`, never writes DB).',
+            'inputSchema': {
+                'type': 'object',
+                'properties': {
+                    'view': {'type': 'string'},
+                    'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100},
+                    'cursor': {'type': 'integer', 'minimum': 0},
+                },
+            },
+        },
+        {
+            'name': 'coord_blackboard_list',
+            'description': 'Read-only view of shared project blackboard posts and unread mailbox count.',
+            'inputSchema': {
+                'type': 'object',
+                'properties': {
+                    'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100},
+                },
+            },
+        },
+        {
+            'name': 'coord_conflicts',
+            'description': 'Read-only report of active worktree write intents and same-worktree overlaps.',
+            'inputSchema': {'type': 'object', 'properties': {}},
+        },
         {
             'name': 'coord_inbox',
             'description': 'Read targeted coordination mailbox messages for the bound agent instance.',
@@ -189,11 +230,30 @@ def _tool_defs():
             },
         },
     ]
+    if mode == 'monitor':
+        return [t for t in all_tools if t['name'] in READONLY_MCP_TOOLS]
+    return all_tools
 
 
-def dispatch_tool(home, project_id, actor_instance, actor_role, name, args):
+def dispatch_tool(home, project_id, actor_instance, actor_role, name, args, *, mode='execution'):
     a = args or {}
+    if mode == 'monitor' and name not in READONLY_MCP_TOOLS:
+        raise PermissionError(f'MONITOR_READONLY_VIOLATION: tool {name!r} is forbidden in monitor mode')
     # Strictly ignore any caller-supplied project_id/sender/actor override!
+    if name == 'coord_panel_snapshot':
+        from .tui_view import build_panel_snapshot
+        return build_panel_snapshot(
+            home, project_id,
+            view=a.get('view'),
+            limit=int(a.get('limit', 10)),
+            cursor=int(a.get('cursor', 0)),
+        )
+    if name == 'coord_blackboard_list':
+        from .tui_view import build_panel_snapshot
+        snap = build_panel_snapshot(home, project_id, view='blackboard', limit=int(a.get('limit', 20)))
+        return dict(status=snap['status'], project_id=project_id, blackboard=snap['views'].get('blackboard', {}), read_only=True)
+    if name == 'coord_conflicts':
+        return check_write_conflicts(home, project_id)
     if name == 'coord_inbox':
         return inbox(home, project_id, actor_instance,
                      pending_only=bool(a.get('pending_only', False)),
@@ -257,7 +317,7 @@ def dispatch_tool(home, project_id, actor_instance, actor_role, name, args):
     raise ValueError(f'unknown MCP tool: {name}')
 
 
-def serve_stdio(home, project_id, actor_instance, actor_role):
+def serve_stdio(home, project_id, actor_instance, actor_role, *, mode='execution'):
     """Run newline-delimited JSON-RPC 2.0 MCP server over stdin/stdout."""
     for raw_line in sys.stdin:
         line = raw_line.strip()
@@ -275,18 +335,18 @@ def serve_stdio(home, project_id, actor_instance, actor_role):
                     'result': {
                         'protocolVersion': PROTOCOL_VERSION,
                         'capabilities': {'tools': {}},
-                        'serverInfo': {'name': 'tt-coord-mcp', 'version': '0.1.0'},
+                        'serverInfo': {'name': 'tt-coord-mcp', 'version': '0.2.0', 'mode': mode},
                     },
                 }
             elif method == 'notifications/initialized':
                 continue
             elif method == 'tools/list':
-                resp = {'jsonrpc': '2.0', 'id': req_id, 'result': {'tools': _tool_defs()}}
+                resp = {'jsonrpc': '2.0', 'id': req_id, 'result': {'tools': _tool_defs(mode=mode)}}
             elif method == 'tools/call':
                 name = params.get('name')
                 arguments = params.get('arguments') or {}
                 try:
-                    out = dispatch_tool(home, project_id, actor_instance, actor_role, name, arguments)
+                    out = dispatch_tool(home, project_id, actor_instance, actor_role, name, arguments, mode=mode)
                     resp = {
                         'jsonrpc': '2.0', 'id': req_id,
                         'result': {

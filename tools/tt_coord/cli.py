@@ -265,11 +265,12 @@ def parse_coord_args(argv):
     ob.add_argument('--open', dest='open_only', action='store_true')
     ob.add_argument('--limit', type=int, default=20)
 
-    # R4 stdio MCP server (bound at startup to project + actor; no caller override)
+    # R4 stdio MCP server (bound at startup to project + actor + mode; no caller override)
     mc = actions.add_parser('mcp', allow_abbrev=False)
     mc.add_argument('--project', required=True)
     mc.add_argument('--actor', required=True)
     mc.add_argument('--role', required=True)
+    mc.add_argument('--mode', choices=['execution', 'monitor', 'coordination'], default='execution')
 
     # R5 (G5) bounded Context Pack & Wiki reference linkage
     cp = actions.add_parser('context-pack', allow_abbrev=False)
@@ -579,7 +580,7 @@ def run_coord_cli(argv):
                     severity=args.severity, limit=args.limit,
                 )
         elif args.action == 'mcp':
-            serve_stdio(home, args.project, args.actor, args.role)
+            serve_stdio(home, args.project, args.actor, args.role, mode=args.mode)
             return 0
         elif args.action == 'context-pack':
             if args.sub == 'build':
