@@ -93,7 +93,7 @@ export function createCoordClient({
       return invoke(args, {mutate: false});
     },
 
-    reviewTick({scopeKey, trigger = 'PERIODIC', evidenceDigest = null, activeDeltaSeconds = 0, mode = 'observe'} = {}) {
+    reviewTick({scopeKey, trigger = 'PERIODIC', evidenceDigest = null, issueId = null, candidateRef = null, activeDeltaSeconds = 0, mode = 'observe', intervalActiveMinutes = null, minIntervalMinutes = null, nowIso = null} = {}) {
       if (!enabled || !scopeKey) return {status: 'DISABLED'};
       const args = [
         'review', 'tick', '--project', projectId, '--scope', String(scopeKey),
@@ -101,6 +101,32 @@ export function createCoordClient({
         '--mode', String(mode),
       ];
       if (evidenceDigest) args.push('--evidence-digest', String(evidenceDigest));
+      if (issueId) args.push('--issue-id', String(issueId));
+      if (candidateRef) args.push('--candidate-ref', String(candidateRef));
+      if (intervalActiveMinutes != null) args.push('--interval-active-minutes', String(intervalActiveMinutes));
+      if (minIntervalMinutes != null) args.push('--min-interval-minutes', String(minIntervalMinutes));
+      if (nowIso) args.push('--now', String(nowIso));
+      return invoke(args, {mutate: false});
+    },
+
+    evaluateReviews({scopeKey, candidateRef = null, mode = 'observe', intervalActiveMinutes = null, minIntervalMinutes = null, nowIso = null} = {}) {
+      if (!enabled || !scopeKey) return {status: 'DISABLED'};
+      const args = [
+        'review', 'evaluate', '--project', projectId, '--scope', String(scopeKey),
+        '--mode', String(mode),
+      ];
+      if (candidateRef) args.push('--candidate-ref', String(candidateRef));
+      if (intervalActiveMinutes != null) args.push('--interval-active-minutes', String(intervalActiveMinutes));
+      if (minIntervalMinutes != null) args.push('--min-interval-minutes', String(minIntervalMinutes));
+      if (nowIso) args.push('--now', String(nowIso));
+      return invoke(args, {mutate: false});
+    },
+
+    importEvents(sourcePath, {sourceId = null, sourceName = null} = {}) {
+      if (!enabled || !sourcePath || !existsSync(sourcePath)) return {status: 'DISABLED'};
+      const args = ['import', '--project', projectId, '--kind', 'events', '--source', String(sourcePath)];
+      if (sourceId) args.push('--source-id', String(sourceId));
+      if (sourceName) args.push('--source-name', String(sourceName));
       return invoke(args, {mutate: false});
     },
 

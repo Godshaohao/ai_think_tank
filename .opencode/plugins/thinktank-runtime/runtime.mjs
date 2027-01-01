@@ -104,6 +104,7 @@ const PERSISTED_KINDS=new Set([
  'dispatch_intent','dispatch_state','dispatch_reconcile','host_event',
  'task_session_registered','task_generation','task_guard_error','task_guard_protection','task_ownership','monitor_guard','worktree_conflict',
  'context','coord_context_pack','compaction_request','code_mode_guard','quota_exceeded','output_preservation_failed','event_stream_failed',
+ 'review_evaluated',
 ]);
 export async function setupRuntime(ctx,{
  mode=process.env.THINKTANK_RUNTIME_MODE??'disabled',
@@ -114,6 +115,9 @@ export async function setupRuntime(ctx,{
  dispatchGuardMode=process.env.THINKTANK_DISPATCH_GUARD_MODE??null,
  recoveryMode=process.env.THINKTANK_RECOVERY_MODE??null,
  chiefMode=process.env.THINKTANK_CHIEF_MODE??'execution',
+ reviewMode=process.env.THINKTANK_REVIEW_MODE??'observe',
+ reviewThrottleMs=30000,
+ reviewActiveIntervalMinutes=null,
  report=x=>console.error('[thinktank-v2]',JSON.stringify(x)),
  config=base, quota=64*1024*1024, writeEvidence=writeFileSync,
  persistEvents=true, random=Math.random, now=Date.now,
@@ -183,6 +187,8 @@ export async function setupRuntime(ctx,{
  if(!['disabled','observe','enforce'].includes(effDispatchMode))throw Error('invalid dispatch guard mode');
  if(!['off','observe','manual','auto'].includes(effRecoveryMode))throw Error('invalid recovery mode');
  if(!['execution','monitor','coordination'].includes(chiefMode))throw Error('invalid chief mode');
+ const effReviewMode=reviewMode??'observe';
+ if(!['off','observe','enforce'].includes(effReviewMode))throw Error('invalid review mode');
  if(strict&&taskMode==='enforce'&&mode!=='enforce')throw Error('task enforcement requires runtime enforcement');
  const taskPolicy={...(config.task_guard??{}),...(unboundPolicy?{unbound_policy:unboundPolicy}:{})};
  const recoveryPolicy={...(config.recovery??{})};
@@ -209,6 +215,47 @@ export async function setupRuntime(ctx,{
    :`disp_${randomUUID().slice(0,12)}`;
  const inflightDispatches=new Map(),terminalEvents=new Map();
  const completedSessions=new Set(),failedSessions=new Set();
+ const stepActiveStart=new Map();
+ let lastReviewTickAt=0,reviewActiveAccumSec=0;
+ const sessionScopeFor=sid=>{
+  const st=ownership?.status?.();
+  const sRec=sid&&st?.sessions&&Object.hasOwn(st.sessions,sid)?st.sessions[sid]:null;
+  const tRec=sRec?.task_id&&st?.tasks?st.tasks[sRec.task_id]:null;
+  const goalId=sRec?.goal_id??tRec?.goal_id??null;
+  const taskId=sRec?.task_id??null;
+  return {goalId,taskId,scopeKey:goalId?`goal:${goalId}`:`project:${coord?.projectId??'default'}`};
+ };
+ const triggerReviewEvaluation=({session=null,trigger='PERIODIC',issueId=null,evidenceDigest=null,activeDeltaSeconds=0,force=false}={})=>{
+  // Monitor Chief is strictly read-only and NEVER triggers or schedules reviews; observe mode never spawns models.
+  if(chiefMode==='monitor'||effReviewMode==='off'||!coord?.enabled)return null;
+  const ts=now();
+  if(!force&&trigger==='PERIODIC'&&reviewThrottleMs>0&&(ts-lastReviewTickAt)<reviewThrottleMs)return null;
+  lastReviewTickAt=ts;
+  const {scopeKey}=sessionScopeFor(session);
+  const res=coord.reviewTick({
+   scopeKey,
+   trigger,
+   issueId,
+   evidenceDigest,
+   activeDeltaSeconds,
+   mode:effReviewMode==='enforce'?'observe':effReviewMode,
+   intervalActiveMinutes:reviewActiveIntervalMinutes,
+   nowIso:new Date(ts).toISOString(),
+  });
+  emit({
+   kind:'review_evaluated',
+   session,
+   scopeKey,
+   trigger,
+   issueId,
+   reviewMode:effReviewMode,
+   status:res?.status??'DEGRADED',
+   reviewId:res?.review_id??null,
+   requestStatus:res?.request_status??null,
+   llmCalls:0,
+  });
+  return res;
+ };
  const recordModel=(sid,ev)=>{
   const id=extractModelIdentity(ev);
   if(sid&&id)sessionModels.set(sid,id);
@@ -306,6 +353,13 @@ export async function setupRuntime(ctx,{
    const wtConflict=assessSharedWorktreeConflict(e.tool,e.input,workspaceRoot,{session:e.sessionID,worktreeId,activeIntents:intents});
    if(wtConflict?.blocked){
     emit({kind:'worktree_conflict',session:e.sessionID??null,tool:e.tool,ownershipMode:effOwnershipMode,...wtConflict});
+    triggerReviewEvaluation({
+     session:e.sessionID??null,
+     trigger:'CONFLICT',
+     issueId:wtConflict.conflictTaskId?`conflict:${wtConflict.worktreeId}:${wtConflict.conflictTaskId}`:`conflict:${wtConflict.worktreeId}:${e.tool}`,
+     evidenceDigest:createHash('sha256').update(JSON.stringify({code:wtConflict.code,paths:wtConflict.overlappingPaths??[],wt:wtConflict.worktreeId})).digest('hex').slice(0,16),
+     force:true,
+    });
     if(mode==='enforce'&&effOwnershipMode==='enforce'){
      throw Error(`ThinkTank ${wtConflict.code} ${JSON.stringify(wtConflict)}: ${wtConflict.reason}`);
     }
@@ -704,6 +758,7 @@ export async function setupRuntime(ctx,{
     if(e.type==='session.execution.started'){
      terminalEvents.delete(session);
      completedSessions.delete(session);failedSessions.delete(session);
+     stepActiveStart.set(session,now());
      syncDispatchLifecycle(session,'RUNNING',e.type);
      enqueueRecovery('reconcile',{session});
     }
@@ -718,6 +773,20 @@ export async function setupRuntime(ctx,{
      recordModel(session,d);
      const n=usage(d.tokens,cp.usageMode);
      emit({kind:'context',session,input:n,usageMode:cp.usageMode,action:classify(n,d.agent,cp)});
+     const startedAt=stepActiveStart.get(session)??requestStartedAt.get(session)??null;
+     stepActiveStart.delete(session);
+     // Cap per-step active credit at 300s so long idle/sleep is never counted as active work.
+     const activeStepSec=Number.isFinite(startedAt)?Math.min(300,Math.max(1,Math.round((now()-startedAt)/1000))):0;
+     if(activeStepSec>0)reviewActiveAccumSec+=activeStepSec;
+     if(reviewActiveAccumSec>0&&chiefMode!=='monitor'&&effReviewMode!=='off'&&coord?.enabled){
+      const tickRes=triggerReviewEvaluation({
+       session,
+       trigger:'PERIODIC',
+       activeDeltaSeconds:reviewActiveAccumSec,
+       evidenceDigest:createHash('sha256').update(JSON.stringify({session,eventId:e.id,input:n})).digest('hex').slice(0,16),
+      });
+      if(tickRes&&tickRes.status!=='DISABLED')reviewActiveAccumSec=0;
+     }
      failures.set(session,0);
      requestAttempts.set(session,0);
      requestStartedAt.delete(session);
@@ -727,15 +796,26 @@ export async function setupRuntime(ctx,{
      // Always reset per-step attempt counter so a failed step never poisons the next turn into 0-retry exhaustion.
      requestAttempts.set(session,0);
      requestStartedAt.delete(session);
+     stepActiveStart.delete(session);
      if(d.error?.type==='provider.transport'){
       const n=(failures.get(session)??0)+1;
       failures.set(session,n);
       emit({kind:'failure',code:'PROVIDER_TRANSPORT_ERROR',session,count:n,
        action:n>=config.failure.stop_after?'STOP_REVIEW':n>=config.failure.review_after?'CHANGE_STRATEGY':'CHECK_STATE'});
+      if(n>=2){
+       triggerReviewEvaluation({
+        session,
+        trigger:'FAILURE',
+        issueId:`failure:${session}:provider.transport`,
+        evidenceDigest:createHash('sha256').update(JSON.stringify({session,type:'provider.transport',count:n})).digest('hex').slice(0,16),
+        force:true,
+       });
+      }
      }
     }
     if(e.type==='session.deleted'){
      failures.delete(session);requestAttempts.delete(session);requestStartedAt.delete(session);
+     stepActiveStart.delete(session);
      sessionModels.delete(session);terminalEvents.delete(session);
      completedSessions.delete(session);failedSessions.delete(session);
      transportCleanup?.onSessionDeleted?.(session);
@@ -759,7 +839,7 @@ export async function setupRuntime(ctx,{
  startupReconcile=enqueueRecovery('reconcile',{});
  emit({kind:'loaded',mode,taskMode:strict?taskMode:'disabled',strictOrchestration:strict,
   ownershipMode:effOwnershipMode,dispatchGuardMode:effDispatchMode,recoveryMode:effRecoveryMode,
-  chiefMode,codeMode:cmPolicy.mode,hostInstanceId:hostId,worktreeId,runtimeDir:dir,
+  reviewMode:effReviewMode,chiefMode,codeMode:cmPolicy.mode,hostInstanceId:hostId,worktreeId,runtimeDir:dir,
   unboundPolicy:tasks?.policy.unbound_policy??'disabled',
   maxRetries:rp.max_retries,version:ctx.app.version,recoveryExecutor:recovery?.available===true,
   coordEnabled:Boolean(coord?.enabled),coordProject:coord?.projectId??null,

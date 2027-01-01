@@ -294,76 +294,62 @@ class TestBatchACorrectness(unittest.TestCase):
         self.assertIn('STALE_REVISION_REPLAY', str(ctx3.exception))
 
     def test_mc_a06_a07_review_bridge_idempotent_dispatch_and_observe_promote(self):
-        # Observe -> promote -> enforce
+        from _trusted_fixtures import make_real_review_bridge_fixture
+
+        # Observe -> promote -> enforce using the REAL ReviewBridge + executable fixture (zero monkeypatch!)
         rt_obs = review_tick(self.coord, 'proj-a', 'goal:G1', trigger_type='MILESTONE',
                              evidence_digest='sha-1', candidate_ref='cand-1',
                              config={'mode': 'observe'}, bridge_verified=False)
         rid = rt_obs['review_id']
-        manifest = self.tmp / 'bridge.json'
-        manifest.write_text('{}', encoding='utf-8')
+        manifest, state_file, log_file = make_real_review_bridge_fixture(
+            self.tmp, self.repo, host_scope='a06-host', tag='a06',
+        )
 
-        start_calls = []
-        lookup_calls = []
+        def read_ops():
+            if not log_file.exists():
+                return []
+            return [json.loads(line)['operation'] for line in log_file.read_text(encoding='utf-8').splitlines() if line.strip()]
 
-        class StubBridge:
-            lookup_return = None
-            start_return = None
+        obs_res = dispatch_review_via_bridge(self.coord, 'proj-a', rid, str(self.repo), manifest)
+        self.assertEqual(obs_res['status'], 'OBSERVE_MODE_NO_DISPATCH')
+        self.assertEqual(read_ops(), [])
 
-            def __init__(self, ws, mf):
-                pass
+        prom = promote_observe_review(self.coord, 'proj-a', rid, expected_candidate_ref='cand-1')
+        self.assertEqual(prom['status'], 'PROMOTED_TO_ENFORCE')
 
-            def start(self, req, on_prepared=None):
-                start_calls.append(req)
-                if on_prepared:
-                    on_prepared({'prepared': True})
-                return self.start_return
+        # MC-A06: First dispatch crashes / loses response (RESULT_UNKNOWN) -> second dispatch ONLY calls RECONCILE!
+        cfg = json.loads(state_file.read_text(encoding='utf-8'))
+        cfg['start_mode'] = 'CRASH'
+        cfg['reconcile_mode'] = 'PENDING'
+        state_file.write_text(json.dumps(cfg), encoding='utf-8')
 
-            def lookup(self, review_id):
-                lookup_calls.append(review_id)
-                return self.lookup_return
+        r1 = dispatch_review_via_bridge(self.coord, 'proj-a', rid, str(self.repo), manifest)
+        self.assertEqual(r1['status'], 'RESULT_UNKNOWN')
+        self.assertEqual(read_ops(), ['START'])
 
-            def quiescent(self, receipt):
-                return True
+        r2 = dispatch_review_via_bridge(self.coord, 'proj-a', rid, str(self.repo), manifest)
+        self.assertEqual(r2['status'], 'RECONCILED_PENDING_NO_DUPLICATE_START')
+        self.assertFalse(r2['start_called'])
+        self.assertTrue(r2['reconciled_via_bridge'])
+        self.assertEqual(read_ops(), ['START', 'RECONCILE'])
 
-        with mock.patch('goal_loop_v2.review_bridge.ReviewBridge', StubBridge):
-            obs_res = dispatch_review_via_bridge(self.coord, 'proj-a', rid, str(self.repo), str(manifest))
-            self.assertEqual(obs_res['status'], 'OBSERVE_MODE_NO_DISPATCH')
-            self.assertEqual(len(start_calls), 0)
+        # Host now confirms NOT_CREATED -> controlled retry starts once & completes via QUIESCENCE!
+        cfg['reconcile_mode'] = 'NOT_CREATED'
+        cfg['start_mode'] = 'COMPLETED'
+        state_file.write_text(json.dumps(cfg), encoding='utf-8')
+        r3 = dispatch_review_via_bridge(
+            self.coord, 'proj-a', rid, str(self.repo), manifest,
+            allow_retry_after_verified_not_created=True,
+        )
+        self.assertEqual(r3['status'], 'DISPATCHED_AND_COMPLETED', r3)
+        self.assertEqual(read_ops(), ['START', 'RECONCILE', 'RECONCILE', 'START', 'QUIESCENCE'])
+        shown = review_show(self.coord, rid)['review']
+        self.assertEqual(shown['status'], 'COMPLETED')
 
-            prom = promote_observe_review(self.coord, 'proj-a', rid, expected_candidate_ref='cand-1')
-            self.assertEqual(prom['status'], 'PROMOTED_TO_ENFORCE')
-
-            # MC-A06: First dispatch returns None (RESULT_UNKNOWN) -> second dispatch ONLY calls lookup!
-            r1 = dispatch_review_via_bridge(self.coord, 'proj-a', rid, str(self.repo), str(manifest))
-            self.assertEqual(r1['status'], 'RESULT_UNKNOWN')
-            self.assertEqual(len(start_calls), 1)
-
-            r2 = dispatch_review_via_bridge(self.coord, 'proj-a', rid, str(self.repo), str(manifest))
-            self.assertEqual(r2['status'], 'RECONCILED_PENDING_NO_DUPLICATE_START')
-            self.assertFalse(r2['start_called'])
-            self.assertEqual(len(start_calls), 1)
-            self.assertEqual(len(lookup_calls), 1)
-
-            # Lookup now reports host confirmed NOT_FOUND + verified_not_created -> controlled retry completes!
-            StubBridge.lookup_return = {'status': 'NOT_FOUND', 'verified_not_created': True}
-            StubBridge.start_return = {
-                'status': 'COMPLETED', 'disposition': 'APPROVED',
-                'candidate': 'cand-1', 'sessions': ['ses-dec-1'],
-                'participants': ['decision-expert', 'challenger'], 'objections': [],
-            }
-            r3 = dispatch_review_via_bridge(
-                self.coord, 'proj-a', rid, str(self.repo), str(manifest),
-                allow_retry_after_verified_not_created=True,
-            )
-            self.assertEqual(r3['status'], 'DISPATCHED_AND_COMPLETED')
-            self.assertEqual(len(start_calls), 2)
-            shown = review_show(self.coord, rid)['review']
-            self.assertEqual(shown['status'], 'COMPLETED')
-
-            # Already completed -> zero extra calls
-            r4 = dispatch_review_via_bridge(self.coord, 'proj-a', rid, str(self.repo), str(manifest))
-            self.assertEqual(r4['status'], 'ALREADY_COMPLETED')
-            self.assertEqual(len(start_calls), 2)
+        # Already completed -> zero extra calls
+        r4 = dispatch_review_via_bridge(self.coord, 'proj-a', rid, str(self.repo), manifest)
+        self.assertEqual(r4['status'], 'ALREADY_COMPLETED')
+        self.assertEqual(read_ops(), ['START', 'RECONCILE', 'RECONCILE', 'START', 'QUIESCENCE'])
 
     def test_mc_a08_a09_unforgeable_dag_done_evidence(self):
         register_coord_task(self.coord, 'proj-a', 'TA', goal_id='G1', write_paths=['src/a.rs'])

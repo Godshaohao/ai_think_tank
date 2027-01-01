@@ -615,6 +615,13 @@ def sync_decision_from_review_record(home, project_id, approval_file, *,
                         "WHERE project_id=? AND decision_id=? AND scope_level=? AND scope_ref=? AND status='APPROVED'",
                         (pid, str(supersedes), eff_scope_level, eff_scope_ref),
                     )
+                # Newer verified revision of the same decision_id automatically supersedes older revisions in the same scope (G3).
+                if verified['status'] == 'APPROVED':
+                    c.execute(
+                        "UPDATE decision_refs SET status='SUPERSEDED' "
+                        "WHERE project_id=? AND decision_id=? AND scope_level=? AND scope_ref=? AND revision < ? AND status='APPROVED'",
+                        (pid, did, eff_scope_level, eff_scope_ref, rev),
+                    )
                 c.execute(
                     'INSERT INTO decision_refs(project_id, decision_id, scope_level, scope_ref, revision, '
                     'status, trust_status, approval_ref, approver, principal, decision_summary, '

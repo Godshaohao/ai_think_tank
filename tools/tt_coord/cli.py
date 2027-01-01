@@ -228,6 +228,11 @@ def parse_coord_args(argv):
     rv.add_argument('--candidate-ref', default=None)
     rv.add_argument('--issue-id', default=None)
     rv.add_argument('--active-delta-seconds', type=int, default=0)
+    rv.add_argument('--interval-active-minutes', type=int, default=None)
+    rv.add_argument('--min-interval-minutes', type=int, default=None)
+    rv.add_argument('--scope-version', type=int, default=1)
+    rv.add_argument('--required-role', action='append', default=[])
+    rv.add_argument('--allow-retry', action='store_true', default=False)
     rv.add_argument('--now', default=None)
     rv.add_argument('--mode', choices=['observe', 'enforce'], default='observe')
     rv.add_argument('--bridge-verified', action='store_true')
@@ -527,8 +532,14 @@ def run_coord_cli(argv):
             elif args.sub == 'dispatch':
                 if not args.project or not args.review_id or not args.workspace or not args.bridge_manifest:
                     raise ValueError('review dispatch requires --project, --review-id, --workspace, --bridge-manifest')
+                req_roles = tuple(args.required_role) if args.required_role else ('decision-expert', 'challenger')
                 result = dispatch_review_via_bridge(
                     home, args.project, args.review_id, args.workspace, args.bridge_manifest,
+                    required_roles=req_roles,
+                    scope_version=args.scope_version,
+                    expected_candidate_ref=args.candidate_ref,
+                    claimed_by=args.claimed_by,
+                    allow_retry_after_verified_not_created=args.allow_retry,
                     now_iso=args.now,
                 )
             elif args.sub == 'reconcile':
@@ -546,20 +557,30 @@ def run_coord_cli(argv):
             elif args.sub == 'evaluate':
                 if not args.project or not args.scope:
                     raise ValueError('review evaluate requires --project and --scope')
+                ev_cfg = {}
+                if args.interval_active_minutes is not None:
+                    ev_cfg['interval_active_minutes'] = args.interval_active_minutes
+                if args.min_interval_minutes is not None:
+                    ev_cfg['min_interval_minutes'] = args.min_interval_minutes
                 result = evaluate_events_for_reviews(
                     home, args.project, args.scope,
                     candidate_ref=args.candidate_ref, mode=args.mode,
-                    bridge_verified=args.bridge_verified, now_iso=args.now,
+                    bridge_verified=args.bridge_verified, config=ev_cfg or None, now_iso=args.now,
                 )
             else:
                 if not args.project or not args.scope:
                     raise ValueError('review tick requires --project and --scope')
+                tick_cfg = {'mode': args.mode}
+                if args.interval_active_minutes is not None:
+                    tick_cfg['interval_active_minutes'] = args.interval_active_minutes
+                if args.min_interval_minutes is not None:
+                    tick_cfg['min_interval_minutes'] = args.min_interval_minutes
                 result = review_tick(
                     home, args.project, args.scope,
                     trigger_type=args.trigger, evidence_digest=args.evidence_digest,
                     candidate_ref=args.candidate_ref, issue_id=args.issue_id,
                     active_delta_seconds=args.active_delta_seconds, now_iso=args.now,
-                    claimed_by=args.claimed_by, config={'mode': args.mode},
+                    claimed_by=args.claimed_by, config=tick_cfg,
                     bridge_verified=args.bridge_verified,
                 )
         elif args.action == 'mail':
