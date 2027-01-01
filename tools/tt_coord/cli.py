@@ -51,6 +51,7 @@ from .review_scheduler import (
 from .store import (
     SCHEMA_VERSION,
     VALID_SOURCE_KINDS,
+    agent_heartbeat,
     agent_list,
     coord_home,
     doctor,
@@ -134,12 +135,17 @@ def parse_coord_args(argv):
     ps.add_argument('--project', required=True)
 
     ag = actions.add_parser('agent', allow_abbrev=False)
-    ag.add_argument('sub', choices=['list', 'register'])
+    ag.add_argument('sub', choices=['list', 'register', 'heartbeat'])
     ag.add_argument('--project', required=True)
     ag.add_argument('--instance-id', default=None)
     ag.add_argument('--role', default=None)
     ag.add_argument('--alias', default=None)
     ag.add_argument('--host-instance-id', default=None)
+    ag.add_argument('--worktree-id', default=None)
+    ag.add_argument('--mode', choices=['execution', 'monitor', 'coordination'], default='execution')
+    ag.add_argument('--model', default=None)
+    ag.add_argument('--status', default=None)
+    ag.add_argument('--stale-after-seconds', type=int, default=90)
     ag.add_argument('--limit', type=int, default=20)
 
     tk = actions.add_parser('task', allow_abbrev=False)
@@ -357,14 +363,25 @@ def run_coord_cli(argv):
             result = project_status(home, args.project)
         elif args.action == 'agent':
             if args.sub == 'register':
-                if not args.instance_id or not args.role:
-                    raise ValueError('agent register requires --instance-id and --role')
+                if not args.instance_id:
+                    raise ValueError('agent register requires --instance-id')
                 result = register_agent(
                     home, args.project, args.instance_id, args.role,
                     alias=args.alias, host_instance_id=args.host_instance_id,
+                    worktree_id=args.worktree_id, mode=args.mode, model=args.model,
+                    status=args.status or 'ACTIVE',
+                )
+            elif args.sub == 'heartbeat':
+                if not args.instance_id:
+                    raise ValueError('agent heartbeat requires --instance-id')
+                result = agent_heartbeat(
+                    home, args.project, args.instance_id, status=args.status,
+                    host_instance_id=args.host_instance_id, worktree_id=args.worktree_id,
+                    model=args.model,
                 )
             else:
-                result = agent_list(home, args.project, limit=args.limit)
+                result = agent_list(home, args.project, limit=args.limit,
+                                    stale_after_seconds=args.stale_after_seconds)
         elif args.action == 'task':
             if args.sub == 'show':
                 if not args.task:

@@ -152,13 +152,103 @@ def _require_schema_v2(con):
     return ver
 
 
-def register_agent(home, project_id, agent_instance_id, role, *, alias=None, host_instance_id=None, status='ACTIVE'):
-    """Register an agent instance (distinct from role) within a project for Mailbox/MCP routing."""
+DEFAULT_STALE_AFTER_SECONDS = 90
+VALID_AGENT_MODES = ('execution', 'monitor', 'coordination')
+_ANSI_OSC_RE = re.compile(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]')
+_CTRL_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]')
+_SECRET_RE = re.compile(
+    r'(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9._-]{12,}|'
+    r'(?:api[_-]?key|token|secret|password)\s*[=:]\s*[^\s,;"\']{6,})',
+    re.I,
+)
+
+
+def sanitize_untrusted_text(text, max_len=512):
+    """Strip ANSI/OSC escapes and control chars, redact secret patterns, and bound length (B2)."""
+    if text is None:
+        return ''
+    s = str(text)
+    s = _ANSI_OSC_RE.sub('', s)
+    s = _CTRL_RE.sub('', s)
+    s = _SECRET_RE.sub('[REDACTED]', s)
+    if len(s) > max_len:
+        return s[:max(0, max_len - 12)] + ' [truncated]'
+    return s
+
+
+def _parse_utc(ts):
+    if not isinstance(ts, str) or not ts.strip():
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(ts.replace('Z', '+00:00'))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+def normalize_agent_status(raw_status, *, heartbeat_at=None, last_seen=None,
+                           now_iso=None, stale_after_seconds=DEFAULT_STALE_AFTER_SECONDS):
+    """Normalize host status + heartbeat age into display status without conflating IDLE/STALE/DONE (B3)."""
+    raw = str(raw_status or 'UNKNOWN').strip().upper()
+    now_dt = _parse_utc(now_iso) if now_iso else datetime.datetime.now(datetime.timezone.utc)
+    ts_dt = _parse_utc(heartbeat_at) or _parse_utc(last_seen)
+    age = max(0, int((now_dt - ts_dt).total_seconds())) if (now_dt and ts_dt) else None
+    stale_thresh = max(1, int(stale_after_seconds))
+
+    mapping = {
+        'ACTIVE': 'RUNNING',
+        'RUNNING': 'RUNNING',
+        'WORKING': 'RUNNING',
+        'VERIFYING': 'RUNNING',
+        'REVIEWING': 'RUNNING',
+        'WAITING_USER': 'WAITING_USER',
+        'WAIT_USER': 'WAITING_USER',
+        'USER_REVIEW': 'WAITING_USER',
+        'IDLE': 'IDLE',
+        'REGISTERED': 'IDLE',
+        'COMPLETED': 'COMPLETED',
+        'SUCCEEDED': 'COMPLETED',
+        'ERROR': 'ERROR',
+        'FAILED': 'ERROR',
+        'BLOCKED': 'BLOCKED',
+        'STALE': 'STALE',
+        'OFFLINE': 'UNKNOWN',
+        'UNKNOWN': 'UNKNOWN',
+    }
+    norm = mapping.get(raw, 'UNKNOWN')
+    is_stale = False
+    if norm == 'RUNNING' and (age is None or age > stale_thresh):
+        norm = 'STALE'
+        is_stale = True
+    elif norm == 'STALE':
+        is_stale = True
+
+    return dict(
+        display_status=norm,
+        raw_host_state=raw,
+        heartbeat_age_seconds=age,
+        stale=is_stale,
+        stale_after_seconds=stale_thresh,
+        takeover_allowed=False,  # Heartbeat staleness NEVER authorizes forced takeover!
+    )
+
+
+def register_agent(home, project_id, agent_instance_id, role=None, *, alias=None,
+                   host_instance_id=None, worktree_id=None, mode='execution',
+                   model=None, read_only=None, status='ACTIVE'):
+    """Register an agent instance (distinct from role) within a project for Mailbox/MCP/Monitor (B1)."""
     pid = stable_id(project_id, 'project_id')
     aid = stable_id(agent_instance_id, 'agent_instance_id')
-    role_s = stable_id(role, 'role')
+    # Missing/empty role MUST default to UNKNOWN, never 'chief' (B1).
+    role_s = stable_id(role, 'role') if (isinstance(role, str) and role.strip()) else 'UNKNOWN'
+    require(mode in VALID_AGENT_MODES, f'invalid agent mode: {mode}')
     alias_s = stable_id(alias, 'alias') if alias else None
     host_s = stable_id(host_instance_id, 'host_instance_id') if host_instance_id else None
+    wt_s = stable_id(worktree_id, 'worktree_id') if worktree_id else None
+    model_s = sanitize_untrusted_text(model, 128) if model else None
+    ro_flag = 1 if (mode == 'monitor' or bool(read_only)) else 0
     now = utc_now()
     con = connect(home, readonly=False)
     try:
@@ -167,18 +257,56 @@ def register_agent(home, project_id, agent_instance_id, role, *, alias=None, hos
             require(c.execute('SELECT 1 FROM projects WHERE project_id=?', (pid,)).fetchone() is not None,
                     'unknown project_id')
             c.execute(
-                'INSERT INTO agents(project_id, agent_instance_id, alias, role, host_instance_id, '
-                'status, last_seen, source_id, source) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?) '
+                'INSERT INTO agents(project_id, agent_instance_id, alias, role, mode, model, worktree_id, '
+                'host_instance_id, status, read_only, heartbeat_at, last_seen, source_id, source) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?) '
                 'ON CONFLICT(project_id, agent_instance_id) DO UPDATE SET '
                 'alias=COALESCE(excluded.alias, agents.alias), role=excluded.role, '
+                'mode=excluded.mode, model=COALESCE(excluded.model, agents.model), '
+                'worktree_id=COALESCE(excluded.worktree_id, agents.worktree_id), '
                 'host_instance_id=COALESCE(excluded.host_instance_id, agents.host_instance_id), '
-                'status=excluded.status, last_seen=excluded.last_seen',
-                (pid, aid, alias_s, role_s, host_s, status, now, 'operator_registered'),
+                'status=excluded.status, read_only=excluded.read_only, '
+                'heartbeat_at=excluded.heartbeat_at, last_seen=excluded.last_seen',
+                (pid, aid, alias_s, role_s, mode, model_s, wt_s, host_s, status, ro_flag, now, now, 'operator_registered'),
             )
             row = dict(c.execute(
                 'SELECT * FROM agents WHERE project_id=? AND agent_instance_id=?', (pid, aid)
             ).fetchone())
             return dict(status='REGISTERED', agent=row, schema_version=SCHEMA_VERSION)
+        return write_tx(con, op)
+    finally:
+        con.close()
+
+
+def agent_heartbeat(home, project_id, agent_instance_id, *, status=None,
+                    host_instance_id=None, worktree_id=None, model=None, now_iso=None):
+    """Record a lightweight programmatic survival heartbeat (never invokes LLM or grants DB write rights, B3)."""
+    pid = stable_id(project_id, 'project_id')
+    aid = stable_id(agent_instance_id, 'agent_instance_id')
+    now = (_parse_utc(now_iso) or datetime.datetime.now(datetime.timezone.utc)).isoformat()
+    host_s = stable_id(host_instance_id, 'host_instance_id') if host_instance_id else None
+    wt_s = stable_id(worktree_id, 'worktree_id') if worktree_id else None
+    model_s = sanitize_untrusted_text(model, 128) if model else None
+    con = connect(home, readonly=False)
+    try:
+        def op(c):
+            _require_schema_v2(c)
+            ex = c.execute(
+                'SELECT * FROM agents WHERE project_id=? AND agent_instance_id=?', (pid, aid)
+            ).fetchone()
+            require(ex is not None, f'unknown agent_instance_id={aid} in project={pid}')
+            eff_status = str(status).upper() if status else ex['status']
+            c.execute(
+                'UPDATE agents SET status=?, heartbeat_at=?, last_seen=?, '
+                'host_instance_id=COALESCE(?, host_instance_id), '
+                'worktree_id=COALESCE(?, worktree_id), model=COALESCE(?, model) '
+                'WHERE project_id=? AND agent_instance_id=?',
+                (eff_status, now, now, host_s, wt_s, model_s, pid, aid),
+            )
+            row = dict(c.execute(
+                'SELECT * FROM agents WHERE project_id=? AND agent_instance_id=?', (pid, aid)
+            ).fetchone())
+            return dict(status='HEARTBEAT_RECORDED', project_id=pid, agent=row, schema_version=SCHEMA_VERSION)
         return write_tx(con, op)
     finally:
         con.close()
@@ -521,7 +649,8 @@ def doctor(home):
                       'import_cursors', 'build_receipt_refs', 'coord_tasks',
                       'write_intents', 'decision_refs', 'review_requests',
                       'mailbox_messages', 'mailbox_recipients', 'objections',
-                      'context_packs', 'eval_runs', 'experiments', 'experiment_candidates')
+                      'context_packs', 'eval_runs', 'experiments', 'experiment_candidates',
+                      'decision_outbox', 'recovery_requests')
         }
         stale_cursors = [
             dict(r) for r in con.execute(
@@ -619,22 +748,70 @@ def project_status(home, project_id):
         con.close()
 
 
-def agent_list(home, project_id, *, limit=DEFAULT_PAGE_LIMIT):
+def agent_list(home, project_id, *, limit=DEFAULT_PAGE_LIMIT,
+               stale_after_seconds=DEFAULT_STALE_AFTER_SECONDS, now_iso=None):
     pid = stable_id(project_id, 'project_id')
     lim = _clamp_limit(limit)
     con = connect(home, readonly=True)
     try:
         _require_schema_v2(con)
-        rows = [dict(r) for r in con.execute(
-            'SELECT * FROM agents WHERE project_id=? ORDER BY agent_instance_id LIMIT ?',
-            (pid, lim),
+        all_agents = [dict(r) for r in con.execute(
+            'SELECT * FROM agents WHERE project_id=? ORDER BY agent_instance_id', (pid,)
         ).fetchall()]
+        enriched = []
+        reg_chiefs = 0
+        active_chiefs = 0
+        monitors = 0
+        stale_cnt = 0
+        unknown_cnt = 0
+        for r in all_agents:
+            norm = normalize_agent_status(
+                r.get('status'), heartbeat_at=r.get('heartbeat_at'),
+                last_seen=r.get('last_seen'), now_iso=now_iso,
+                stale_after_seconds=stale_after_seconds,
+            )
+            r.update(norm)
+            r['read_only'] = bool(r.get('read_only'))
+            r['managed'] = (r.get('source') == 'operator_registered')
+            if r.get('mode') == 'monitor' or r['read_only']:
+                monitors += 1
+            elif r.get('role') == 'chief':
+                reg_chiefs += 1
+                if norm['display_status'] in ('RUNNING', 'WAITING_USER', 'IDLE'):
+                    active_chiefs += 1
+            if norm['display_status'] == 'STALE':
+                stale_cnt += 1
+            if norm['display_status'] == 'UNKNOWN' or r.get('role') == 'UNKNOWN':
+                unknown_cnt += 1
+            enriched.append(r)
+
         sessions = [dict(r) for r in con.execute(
             'SELECT * FROM sessions WHERE project_id=? ORDER BY observed_at DESC, source_id, session_id LIMIT ?',
             (pid, lim),
         ).fetchall()]
-        return dict(status='OK', project_id=pid, agents=rows, sessions=sessions,
-                    projection=True, claim_enabled=False, schema_version=SCHEMA_VERSION)
+        for s in sessions:
+            s.update(normalize_agent_status(
+                s.get('status'), last_seen=s.get('observed_at'),
+                now_iso=now_iso, stale_after_seconds=stale_after_seconds,
+            ))
+            s['composite_id'] = f"{s['project_id']}:{s['source_id']}:{s['session_id']}"
+            if not s.get('role'):
+                s['role'] = 'UNKNOWN'
+
+        return dict(
+            status='OK', project_id=pid,
+            agents=enriched[:lim], total_agents=len(enriched),
+            sessions=sessions,
+            coverage=dict(
+                scope='single_host_sqlite_wal',
+                registered_chiefs=reg_chiefs,
+                observed_active_chiefs=active_chiefs,
+                monitor_observers=monitors,
+                stale_count=stale_cnt,
+                unknown_count=unknown_cnt,
+            ),
+            projection=True, claim_enabled=False, schema_version=SCHEMA_VERSION,
+        )
     finally:
         con.close()
 
@@ -718,13 +895,22 @@ def task_show(home, project_id, task_id, *, source_id=None):
 
 
 def events_query(home, project_id, *, after_seq=0, task_id=None, goal_id=None,
-                 dispatch_id=None, source_id=None, limit=DEFAULT_PAGE_LIMIT):
+                 dispatch_id=None, source_id=None, session_id=None, kind=None,
+                 limit=DEFAULT_PAGE_LIMIT, sanitize=True):
     pid = stable_id(project_id, 'project_id')
     lim = _clamp_limit(limit)
     after = max(0, int(after_seq))
     con = connect(home, readonly=True)
     try:
         _require_schema_v2(con)
+        bounds = con.execute(
+            'SELECT MIN(seq) AS min_seq, MAX(seq) AS max_seq, COUNT(*) AS cnt FROM event_projection WHERE project_id=?',
+            (pid,),
+        ).fetchone()
+        min_seq = bounds['min_seq']
+        max_seq = bounds['max_seq'] or 0
+        reset_required = bool(after > 0 and min_seq is not None and after < (min_seq - 1))
+
         clauses = ['project_id=?', 'seq>?']
         params = [pid, after]
         if task_id:
@@ -739,14 +925,35 @@ def events_query(home, project_id, *, after_seq=0, task_id=None, goal_id=None,
         if source_id:
             clauses.append('source_id=?')
             params.append(stable_id(source_id, 'source_id'))
+        if session_id:
+            clauses.append('session_id=?')
+            params.append(stable_id(session_id, 'session_id'))
+        if kind:
+            clauses.append('kind=?')
+            params.append(str(kind))
         where = ' AND '.join(clauses)
         rows = [dict(r) for r in con.execute(
             f'SELECT * FROM event_projection WHERE {where} ORDER BY seq LIMIT ?',
             (*params, lim),
         ).fetchall()]
-        next_cursor = rows[-1]['seq'] if rows else after
-        return dict(status='OK', project_id=pid, events=rows, next_cursor=next_cursor,
-                    limit=lim, projection=True, schema_version=SCHEMA_VERSION)
+        if sanitize:
+            for r in rows:
+                r['summary_json'] = sanitize_untrusted_text(r.get('summary_json', ''), 1024)
+                r['evidence_ref'] = f"event:{r['event_id']}"
+                r['authority_origin'] = 'validated_runtime_event'
+        next_cursor = rows[-1]['seq'] if rows else max(after, 0)
+        return dict(
+            status='RESET_REQUIRED' if reset_required else 'OK',
+            reset_required=reset_required,
+            project_id=pid,
+            events=rows,
+            min_available_seq=min_seq,
+            max_seq=max_seq,
+            next_cursor=next_cursor,
+            limit=lim,
+            projection=True,
+            schema_version=SCHEMA_VERSION,
+        )
     finally:
         con.close()
 
