@@ -569,10 +569,10 @@ def sync_decision_from_review_record(home, project_id, approval_file, *,
             require(c.execute('SELECT 1 FROM projects WHERE project_id=?', (pid,)).fetchone() is not None,
                     'unknown project_id')
 
-            # Reject stale revision replay when a newer verified revision already exists for (pid, did).
+            # Reject stale revision replay when a newer verified (human or policy) revision already exists for (pid, did).
             max_row = c.execute(
                 "SELECT MAX(revision) AS max_rev FROM decision_refs "
-                "WHERE project_id=? AND decision_id=? AND trust_status='VERIFIED_HUMAN'",
+                "WHERE project_id=? AND decision_id=? AND trust_status IN ('VERIFIED_HUMAN', 'POLICY_AUTHORIZED')",
                 (pid, did),
             ).fetchone()
             if max_row and max_row['max_rev'] is not None and rev < int(max_row['max_rev']):
@@ -622,8 +622,16 @@ def sync_decision_from_review_record(home, project_id, approval_file, *,
                         "WHERE project_id=? AND decision_id=? AND scope_level=? AND scope_ref=? AND status='APPROVED'",
                         (pid, str(supersedes), eff_scope_level, eff_scope_ref),
                     )
-                # Newer verified revision of the same decision_id automatically supersedes older revisions in the same scope (G3).
+                # Newer verified human revision ALWAYS supersedes older human or policy revisions in same scope (G3/DE-05).
+                superseded_policy = False
                 if verified['status'] == 'APPROVED':
+                    pol_prev = c.execute(
+                        "SELECT 1 FROM decision_refs WHERE project_id=? AND decision_id=? "
+                        "AND scope_level=? AND scope_ref=? AND revision < ? AND status='APPROVED' "
+                        "AND trust_status='POLICY_AUTHORIZED'",
+                        (pid, did, eff_scope_level, eff_scope_ref, rev),
+                    ).fetchone()
+                    superseded_policy = pol_prev is not None
                     c.execute(
                         "UPDATE decision_refs SET status='SUPERSEDED' "
                         "WHERE project_id=? AND decision_id=? AND scope_level=? AND scope_ref=? AND revision < ? AND status='APPROVED'",
@@ -631,11 +639,11 @@ def sync_decision_from_review_record(home, project_id, approval_file, *,
                     )
                 c.execute(
                     'INSERT INTO decision_refs(project_id, decision_id, scope_level, scope_ref, revision, '
-                    'status, trust_status, approval_ref, approver, principal, decision_summary, '
+                    'status, trust_status, proof_kind, approval_ref, approver, principal, decision_summary, '
                     'evidence_refs_json, supersedes, content_sha256, authority_path, observed_at) '
-                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                     (pid, did, eff_scope_level, eff_scope_ref, rev, verified['status'],
-                     'VERIFIED_HUMAN', approval_ref, verified['approver'], verified['principal'],
+                     'VERIFIED_HUMAN', 'VERIFIED_HUMAN', approval_ref, verified['approver'], verified['principal'],
                      verified['decision_summary'], json.dumps(verified['evidence_refs'], ensure_ascii=False),
                      supersedes, csha, verified['authority_path'], now),
                 )

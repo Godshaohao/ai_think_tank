@@ -702,6 +702,255 @@ def verify_recovery_approval_receipt(*, approval_file, expected_project, expecte
     )
 
 
+VALID_AUTONOMY = ('consultative', 'delegated', 'autonomous')
+VALID_RISK_APPETITE = ('conservative', 'balanced', 'aggressive')
+VALID_ARCH_PRIORITIES = ('stability', 'balanced', 'performance', 'simplicity', 'evolution')
+HARD_RESERVED_ACTIONS = frozenset({
+    'change_approved_goal_or_mandatory_ac',
+    'expand_permissions_or_policy_scope',
+    'bypass_verification_or_owner_fencing',
+    'destructive_or_external_production_effect',
+    'trusted_recovery_takeover',
+    'publish_or_merge_to_protected_branch_without_grant',
+})
+
+
+def _parse_iso_utc(raw):
+    if not _text(raw):
+        return None
+    val = raw.strip()
+    if val.endswith('Z'):
+        val = val[:-1] + '+00:00'
+    dt = datetime.fromisoformat(val)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def verify_decision_policy_record(policy_file, *, expected_project, authorization=None, workspace=None, now_iso=None):
+    """Verify an operator-authorized Decision Policy JSON outside the candidate workspace (v1.6 AU-02/03/04).
+
+    Enforces:
+      - Canonical protected path outside workspace, owned by trusted UID, mode 0600, single-fd read+hash
+      - Matching operator authorization with project scope and approver allowlist
+      - 3 orthogonal variables: autonomy, risk_appetite, architecture.priority (+ optional scope_preferences)
+      - Hard reserved actions CANNOT be placed in delegated_decisions even when autonomy='autonomous'
+      - Non-expired valid_until (if supplied)
+    """
+    _require(_text(policy_file), 'UNVERIFIED_POLICY: policy file path required')
+    auth_path = authorization or os.environ.get(AUTHORIZATION_ENV)
+    _require(_text(auth_path), 'UNVERIFIED_POLICY: trusted operator authorization required')
+    ws, _, config = _scope_config(workspace, auth_path)
+    _assert_scope_authorized(
+        config,
+        expected_project=expected_project,
+        expected_goal=None,
+        required_actions=('decision', 'policy'),
+        code='UNVERIFIED_POLICY',
+    )
+    policy_dir_raw = config.get('policy_dir') or config.get('approval_dir')
+    _require(_text(policy_dir_raw), 'UNVERIFIED_POLICY: authorization missing policy_dir/approval_dir')
+    policy_dir = _protected_path(policy_dir_raw, ws)
+    pdir_info = policy_dir.stat()
+    _require(stat.S_ISDIR(pdir_info.st_mode) and pdir_info.st_uid in _TRUSTED_UIDS and not pdir_info.st_mode & 0o022,
+             'UNVERIFIED_POLICY: policy directory is not operator-controlled')
+
+    target = _protected_path(policy_file, ws)
+    _require(target.parent == policy_dir, 'UNVERIFIED_POLICY: policy file must reside in operator-controlled policy_dir')
+    doc, digest = _protected_json_and_digest(target, _MAX_ITEM)
+
+    _require(doc.get('schema_version') == 1, 'UNVERIFIED_POLICY: unsupported policy schema_version')
+    _require(doc.get('project_id') == expected_project,
+             f"UNVERIFIED_POLICY: project_id mismatch ({doc.get('project_id')!r} != {expected_project!r})")
+    policy_id = doc.get('policy_id')
+    policy_rev = doc.get('policy_revision')
+    _require(_text(policy_id), 'UNVERIFIED_POLICY: missing policy_id')
+    _require(_revision(policy_rev), 'UNVERIFIED_POLICY: policy_revision must be positive int')
+
+    autonomy = doc.get('autonomy')
+    risk_appetite = doc.get('risk_appetite')
+    arch = doc.get('architecture')
+    _require(autonomy in VALID_AUTONOMY, f'UNVERIFIED_POLICY: invalid autonomy={autonomy!r}')
+    _require(risk_appetite in VALID_RISK_APPETITE, f'UNVERIFIED_POLICY: invalid risk_appetite={risk_appetite!r}')
+    _require(isinstance(arch, dict), 'UNVERIFIED_POLICY: architecture must be an object')
+    arch_priority = arch.get('priority')
+    _require(arch_priority in VALID_ARCH_PRIORITIES, f'UNVERIFIED_POLICY: invalid architecture.priority={arch_priority!r}')
+    scope_prefs = arch.get('scope_preferences') or []
+    _require(isinstance(scope_prefs, list), 'UNVERIFIED_POLICY: architecture.scope_preferences must be a list')
+    for sp in scope_prefs:
+        _require(isinstance(sp, dict) and _text(sp.get('scope')) and sp.get('priority') in VALID_ARCH_PRIORITIES,
+                 'UNVERIFIED_POLICY: malformed architecture.scope_preferences entry')
+
+    authority = doc.get('authority')
+    _require(isinstance(authority, dict), 'UNVERIFIED_POLICY: authority block required')
+    allowed_roles = authority.get('allowed_roles')
+    delegated = authority.get('delegated_decisions')
+    allowed_scope = authority.get('allowed_scope') or {}
+    reserved = authority.get('reserved_actions') or []
+    _require(_strings(allowed_roles), 'UNVERIFIED_POLICY: authority.allowed_roles must be non-empty string list')
+    _require(_strings(delegated), 'UNVERIFIED_POLICY: authority.delegated_decisions must be string list')
+    _require(isinstance(allowed_scope, dict), 'UNVERIFIED_POLICY: authority.allowed_scope must be an object')
+    _require(isinstance(reserved, list) and all(_text(x) for x in reserved),
+             'UNVERIFIED_POLICY: authority.reserved_actions must be string list')
+    # Hard safety floor: reserved actions can NEVER be delegated even in autonomous mode!
+    forbidden_overlap = sorted((set(delegated) & HARD_RESERVED_ACTIONS) | (set(delegated) & set(reserved)))
+    _require(not forbidden_overlap,
+             f'UNVERIFIED_POLICY: reserved actions cannot be delegated: {forbidden_overlap}')
+
+    approvers = config.get('approvers')
+    approver = doc.get('approver')
+    _require(_strings(approvers) and _text(approver) and approver in approvers,
+             'UNVERIFIED_POLICY: policy approver is unauthorized')
+
+    valid_until = authority.get('valid_until') or doc.get('valid_until')
+    if valid_until is not None:
+        exp_dt = _parse_iso_utc(valid_until)
+        _require(exp_dt is not None, 'UNVERIFIED_POLICY: invalid valid_until timestamp')
+        now_dt = _parse_iso_utc(now_iso) if now_iso else datetime.now(timezone.utc)
+        _require(exp_dt > now_dt, f'POLICY_EXPIRED: policy valid_until={valid_until} is in the past')
+
+    return dict(
+        verified=True,
+        project_id=expected_project,
+        policy_id=policy_id.strip(),
+        policy_revision=int(policy_rev),
+        autonomy=autonomy,
+        risk_appetite=risk_appetite,
+        arch_priority=arch_priority,
+        scope_preferences=scope_prefs,
+        authority=authority,
+        approver=approver.strip(),
+        principal=config['scope']['principal'],
+        valid_until=valid_until,
+        policy_digest=digest,
+        authority_path=str(target),
+    )
+
+
+def verify_policy_authorized_decision_record(decision_file, *, expected_project, policy_record,
+                                             authorization=None, workspace=None, now_iso=None):
+    """Verify a Decision Expert formal decision record under an active operator-authorized policy (v1.6 DE-01/02/04).
+
+    Produces `proof_kind='POLICY_AUTHORIZED'` (NEVER `'VERIFIED_HUMAN'`).
+    Rejects:
+      - files inside candidate workspace or non-private permissions
+      - non-decision-expert caller claims or forged proof_kind='VERIFIED_HUMAN'
+      - operations in HARD_RESERVED_ACTIONS or outside policy.delegated_decisions
+      - expired/revoked policy or mismatched policy_id/policy_revision/policy_digest
+      - cross-project or out-of-scope goal_id / worktree_id
+    """
+    _require(_text(decision_file), 'UNVERIFIED_POLICY_DECISION: decision file path required')
+    _require(isinstance(policy_record, dict) and policy_record.get('status') == 'ACTIVE',
+             'POLICY_INACTIVE_OR_REVOKED: active policy required to verify delegated decision')
+    auth_path = authorization or os.environ.get(AUTHORIZATION_ENV)
+    _require(_text(auth_path), 'UNVERIFIED_POLICY_DECISION: trusted operator authorization required')
+    ws, _, config = _scope_config(workspace, auth_path)
+
+    # Check policy expiry at decision verification time
+    valid_until = policy_record.get('valid_until')
+    if valid_until:
+        exp_dt = _parse_iso_utc(valid_until)
+        now_dt = _parse_iso_utc(now_iso) if now_iso else datetime.now(timezone.utc)
+        _require(exp_dt is not None and exp_dt > now_dt, 'POLICY_EXPIRED: delegated policy has expired')
+
+    rec_dir_raw = config.get('records_dir') or config.get('approval_dir')
+    _require(_text(rec_dir_raw), 'UNVERIFIED_POLICY_DECISION: authorization missing records_dir')
+    rec_dir = _protected_path(rec_dir_raw, ws)
+    target = _protected_path(decision_file, ws)
+    _require(target.parent == rec_dir or (config.get('approval_dir') and target.parent == _protected_path(config['approval_dir'], ws)),
+             'UNVERIFIED_POLICY_DECISION: decision file resides outside operator-controlled directory')
+    doc, digest = _protected_json_and_digest(target, _MAX_ITEM)
+
+    # Never allow a delegated decision file to forge VERIFIED_HUMAN!
+    _require(doc.get('proof_kind', 'POLICY_AUTHORIZED') == 'POLICY_AUTHORIZED',
+             'FORGED_PROVENANCE_REJECTED: delegated decision cannot claim proof_kind other than POLICY_AUTHORIZED')
+    _require(doc.get('project_id') == expected_project,
+             f"UNVERIFIED_POLICY_DECISION: project_id mismatch ({doc.get('project_id')!r} != {expected_project!r})")
+
+    did = doc.get('decision_id')
+    rev = doc.get('revision')
+    scope_level = doc.get('scope_level')
+    scope_ref = doc.get('scope_ref')
+    operation = doc.get('operation')
+    selected = doc.get('selected') or doc.get('decision')
+    decider_session = doc.get('decider_session')
+    decider_role = doc.get('decider_role')
+    decider_role_rev = doc.get('decider_role_revision')
+    dispatch_receipt_id = doc.get('dispatch_receipt_id')
+    evidence_refs = doc.get('evidence_refs') or []
+
+    _require(_text(did), 'UNVERIFIED_POLICY_DECISION: missing decision_id')
+    _require(_revision(rev), 'UNVERIFIED_POLICY_DECISION: revision must be positive int')
+    _require(scope_level in ('project', 'goal', 'task'), f'UNVERIFIED_POLICY_DECISION: invalid scope_level={scope_level!r}')
+    _require(_text(scope_ref), 'UNVERIFIED_POLICY_DECISION: missing scope_ref')
+    _require(_text(operation), 'UNVERIFIED_POLICY_DECISION: missing operation')
+    _require(_text(selected), 'UNVERIFIED_POLICY_DECISION: missing selected decision text')
+    _require(_text(decider_session), 'UNVERIFIED_POLICY_DECISION: missing decider_session')
+    _require(decider_role == 'decision-expert',
+             f'UNAUTHORIZED_DECIDER_ROLE: delegated formal decision requires decision-expert, got {decider_role!r}')
+    _require(_revision(decider_role_rev), 'UNVERIFIED_POLICY_DECISION: decider_role_revision must be >= 1')
+    _require(_text(dispatch_receipt_id), 'UNVERIFIED_POLICY_DECISION: missing dispatch_receipt_id proof')
+    _require(_strings(evidence_refs) and len(evidence_refs) >= 1,
+             'UNVERIFIED_POLICY_DECISION: at least one evidence_ref is required')
+
+    # Verify policy binding matches active policy
+    _require(doc.get('policy_id') == policy_record['policy_id']
+             and doc.get('policy_revision') == int(policy_record['policy_revision'])
+             and doc.get('policy_digest') == policy_record['policy_digest'],
+             'POLICY_BINDING_MISMATCH: decision policy_id/revision/digest does not match active policy')
+
+    authority = json.loads(policy_record['authority_json']) if isinstance(policy_record.get('authority_json'), str) else (policy_record.get('authority') or {})
+    allowed_roles = set(authority.get('allowed_roles') or [])
+    delegated_ops = set(authority.get('delegated_decisions') or [])
+    reserved_ops = HARD_RESERVED_ACTIONS | set(authority.get('reserved_actions') or [])
+    _require('decision-expert' in allowed_roles, 'UNAUTHORIZED_DECIDER_ROLE: decision-expert not in policy allowed_roles')
+    _require(operation not in reserved_ops, f'RESERVED_ACTION_DENIED: operation {operation!r} requires explicit human approval')
+    _require(operation in delegated_ops, f'OPERATION_NOT_DELEGATED: operation {operation!r} is not in policy delegated_decisions')
+
+    # Exact scope intersection (never substring/prefix matching!)
+    allowed_scope = authority.get('allowed_scope') or {}
+    goal_allow = allowed_scope.get('goal_ids')
+    wt_allow = allowed_scope.get('worktree_ids')
+    doc_goal = doc.get('goal_id') or (scope_ref if scope_level == 'goal' else None)
+    if goal_allow is not None:
+        _require(doc_goal is not None and doc_goal in set(goal_allow),
+                 f'SCOPE_OUT_OF_POLICY: goal_id={doc_goal!r} not in policy allowed_scope.goal_ids={goal_allow!r}')
+    doc_wt = doc.get('worktree_id')
+    if wt_allow is not None and doc_wt is not None:
+        _require(doc_wt in set(wt_allow),
+                 f'SCOPE_OUT_OF_POLICY: worktree_id={doc_wt!r} not in policy allowed_scope.worktree_ids={wt_allow!r}')
+
+    return dict(
+        verified=True,
+        proof_kind='POLICY_AUTHORIZED',
+        trust_status='POLICY_AUTHORIZED',
+        project_id=expected_project,
+        decision_id=did.strip(),
+        revision=int(rev),
+        scope_level=scope_level,
+        scope_ref=scope_ref.strip(),
+        goal_id=doc_goal,
+        operation=operation.strip(),
+        decision_summary=selected.strip(),
+        evidence_refs=evidence_refs,
+        supersedes=doc.get('supersedes'),
+        decider_session=decider_session.strip(),
+        decider_role='decision-expert',
+        decider_role_revision=int(decider_role_rev),
+        dispatch_receipt_id=dispatch_receipt_id.strip(),
+        policy_id=policy_record['policy_id'],
+        policy_revision=int(policy_record['policy_revision']),
+        policy_digest=policy_record['policy_digest'],
+        allow_supersede_human_technical=bool(authority.get('allow_supersede_human_technical', False)),
+        approval_ref=f"policy:{policy_record['policy_id']}@r{policy_record['policy_revision']}:{dispatch_receipt_id.strip()}",
+        approver=f"decision-expert:{decider_session.strip()}",
+        principal=policy_record['principal'],
+        content_sha256=digest,
+        authority_path=str(target),
+        status='APPROVED',
+    )
+
+
 def add_record_commands(sub):
     for name, help_text in (
             ('review-save', 'Save or retry minutes in the authorized task record'),

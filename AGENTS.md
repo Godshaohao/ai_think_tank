@@ -14,7 +14,7 @@
 ## 协作与运行边界
 
 - Chief 按 `.opencode/agents/chief.md` §5 选择协作方式。已有规格直接引用，仅补新增信息；无充分材料的新任务可参考 `templates/EXPERT_TASK.md`。专家只回传能影响决定的结论、证据定位、反例与未决项。任务进度沿用项目记录，正式 Wiki 单独审批。
-- 五种任务模式与审议等级独立，审议深度（L0–L3）也与人工授权等级正交。普通事实直接答。按 Chief §5–6，在重要取舍、冲突、明确联合审议或重复返工时，由 Decision Expert 主持并可直接派发获准的只读专业专家（它是独立审议负责人和建议者，非最终批准人；禁派 Builder、禁改 Goal/AC/预算/权限、禁自批用户保留事项、禁与 Chief 递归互派；宿主不支持嵌套派发时由 Chief 或可信宿主桥协助），Chief 负责工程实施并逐项回应实质异议。全局权限、验收标准、重要目标、重大契约变化或难回退改动另需独立 Challenger、领域证据与用户/授权操作者的受信回执。审议不扩大授权，沉默不等于批准。
+- 五种任务模式与审议等级独立，审议深度（L0–L3）也与决策授权等级正交；自治程度（`consultative/delegated/autonomous`）、风险偏好（`conservative/balanced/aggressive`）与架构质量优先级（`stability/balanced/performance/simplicity/evolution`）三轴独立。对已批准 Goal 内的技术和执行问题，自行查证并优先通过角色职责、工具、Decision Expert 和专业专家解决；授权内的技术决策由 Decision Expert 经 `POLICY_AUTHORIZED` 正式生效，不需要再次要求用户确认。Decision Expert 仍禁派 Builder、禁改 Goal/AC/预算/权限、禁自批保留事项、禁与 Chief 递归互派；宿主不支持嵌套派发时由 Chief 或可信宿主桥协助。Chief 负责工程实施并逐项回应实质异议。对影响目标/验收的未知业务意图、授权不足或明确保留操作（Goal/AC/权限/安全红线/不可逆生产变更/受保护发布/可信恢复接管），仅在证据无法解决时提交一次有实质内容的升级；保留用户随时纠正、拒绝、暂停及最终权威。实际权限和验收由运行层验证，任何 Agent 不得自行批准越权行为或伪造 `VERIFIED_HUMAN`。
 - 多阶段任务加载 `context-management`。获准的多文件实现、完整 HTML、长报告交 Builder，实施加载 `engineering-delivery`，运行机制变更加载 `harness-engineering`。简单改动可按授权直接处理。委托后 Chief 只协调、诊断和重规划。接管须可信操作者确认旧写入者停止并批准限定范围，禁止自批。
 - 同一工作区只保留一个写入者。并行写入先隔离工作区。现有多 Chief 放行（不同 Goal）仅属角色/任务准入控制，**不保证同一物理工作区文件的写入隔离**（R3 前并行写必须使用独立 `git worktree`）。回执未知先查证，不重复派发。运行时不可用时明确降级，依赖严格控制的任务保持阻塞。
 - Goal 明确获批后才启动。唯一入口为 `PYTHONPATH=tools python3 -B -m goal_loop_v2`，支持 `verify`、`run`、`status`、`resume`。外部单次验收可独立运行。需宿主的操作若缺能力则报告 BLOCKED，不回退 V1。

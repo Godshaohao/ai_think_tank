@@ -48,4 +48,4 @@ When a user provides a file or pattern argument:
 3. Apply all rules from the guidelines
 4. Output findings using the format specified in the guidelines
 
-If no files specified, ask the user which files to review.
+If no files are explicitly specified, inspect the workspace's recently modified or primary UI files first and review them directly; escalate to the user only if multiple unrelated UI apps exist and the target cannot be inferred from task context.

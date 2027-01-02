@@ -41,6 +41,13 @@ from .mailbox import (
 )
 from .mcp_server import serve_stdio
 from .migrate import migrate_v1_to_v2
+from .policy import (
+    activate_decision_policy,
+    activate_policy_decision,
+    active_decision_policy,
+    evaluate_decision_route,
+    revoke_decision_policy,
+)
 from .recovery import (
     approve_recovery_request,
     create_recovery_request,
@@ -217,23 +224,43 @@ def parse_coord_args(argv):
     ct.add_argument('--lease-seconds', type=int, default=600)
     ct.add_argument('--claim-receipt-id', default=None)
 
-    # G3 read-only decision_refs projection (authoritative record stays in review_records.py)
+    # G3/v1.6 decision_refs projection & delegated policy decision activation
     dr = actions.add_parser('decision-ref', allow_abbrev=False)
-    dr.add_argument('sub', choices=['project', 'list', 'sync', 'flush-outbox'])
+    dr.add_argument('sub', choices=['project', 'list', 'sync', 'flush-outbox', 'activate-policy'])
     dr.add_argument('--project', required=True)
     dr.add_argument('--decision-id', default=None)
     dr.add_argument('--scope-level', choices=['goal', 'project', 'task'], default=None)
     dr.add_argument('--scope-ref', default=None)
     dr.add_argument('--revision', type=int, default=1)
+    dr.add_argument('--expected-revision', type=int, default=None)
     dr.add_argument('--status', choices=['DRAFT', 'PROPOSAL', 'APPROVED', 'SUPERSEDED', 'REVOKED'], default='APPROVED')
     dr.add_argument('--approval-ref', default=None)
     dr.add_argument('--supersedes', default=None)
     dr.add_argument('--content-sha256', default=None)
     dr.add_argument('--authority-path', default=None)
     dr.add_argument('--approval-file', default=None)
+    dr.add_argument('--decision-file', default=None)
+    dr.add_argument('--policy-id', default=None)
     dr.add_argument('--authorization', default=None)
     dr.add_argument('--workspace', default=None)
     dr.add_argument('--notify-chief', action='append', default=[])
+
+    # v1.6 Operator-authorized Decision Policy (3 orthogonal variables: autonomy, risk_appetite, architecture.priority)
+    pl = actions.add_parser('policy', allow_abbrev=False)
+    pl.add_argument('sub', choices=['activate', 'revoke', 'status', 'evaluate'])
+    pl.add_argument('--project', required=True)
+    pl.add_argument('--policy-file', default=None)
+    pl.add_argument('--policy-id', default=None)
+    pl.add_argument('--policy-revision', type=int, default=None)
+    pl.add_argument('--authorization', default=None)
+    pl.add_argument('--workspace', default=None)
+    pl.add_argument('--reason', default='operator_revoked')
+    pl.add_argument('--operation', default=None)
+    pl.add_argument('--scope-level', choices=['project', 'goal', 'task'], default='goal')
+    pl.add_argument('--scope-ref', default=None)
+    pl.add_argument('--worktree-id', default=None)
+    pl.add_argument('--caller-session', default=None)
+    pl.add_argument('--review-depth', default='L2')
 
     # G1 deterministic review scheduler (default mode: observe; reuses Goal V2 review_gate semantics)
     rv = actions.add_parser('review', allow_abbrev=False)
@@ -533,6 +560,18 @@ def run_coord_cli(argv):
                 result = list_decision_refs(home, args.project, scope_ref=args.scope_ref)
             elif args.sub == 'flush-outbox':
                 result = flush_decision_outbox(home, args.project)
+            elif args.sub == 'activate-policy':
+                dfile = args.decision_file or args.approval_file
+                if not dfile:
+                    raise ValueError('decision-ref activate-policy requires --decision-file')
+                result = activate_policy_decision(
+                    home, args.project, dfile,
+                    policy_id=args.policy_id,
+                    authorization=args.authorization,
+                    workspace=args.workspace,
+                    expected_revision=args.expected_revision,
+                    notify_chiefs=args.notify_chief,
+                )
             elif args.sub == 'sync':
                 if not args.approval_file:
                     raise ValueError('decision-ref sync requires --approval-file')
@@ -558,6 +597,33 @@ def run_coord_cli(argv):
                     authorization=args.authorization,
                     workspace=args.workspace,
                 )
+        elif args.action == 'policy':
+            if args.sub == 'activate':
+                if not args.policy_file:
+                    raise ValueError('policy activate requires --policy-file')
+                result = activate_decision_policy(
+                    home, args.project, args.policy_file,
+                    authorization=args.authorization, workspace=args.workspace,
+                )
+            elif args.sub == 'revoke':
+                if not args.policy_id:
+                    raise ValueError('policy revoke requires --policy-id')
+                result = revoke_decision_policy(
+                    home, args.project, args.policy_id,
+                    reason=args.reason, authorization=args.authorization,
+                    workspace=args.workspace, policy_revision=args.policy_revision,
+                )
+            elif args.sub == 'evaluate':
+                if not args.operation:
+                    raise ValueError('policy evaluate requires --operation')
+                result = evaluate_decision_route(
+                    home, args.project, operation=args.operation,
+                    scope_level=args.scope_level, scope_ref=args.scope_ref,
+                    worktree_id=args.worktree_id, caller_session=args.caller_session,
+                    review_depth=args.review_depth, policy_id=args.policy_id,
+                )
+            else:
+                result = active_decision_policy(home, args.project, policy_id=args.policy_id)
         elif args.action == 'review':
             if args.sub == 'show':
                 if not args.review_id:
