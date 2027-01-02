@@ -76,6 +76,8 @@ export function createCoordClient({
   const registeredSessions = new Map();
   const registeredEventSources = new Map();
   const latenciesMs = [];
+  let totalCalls = 0;
+  let totalMs = 0;
 
   function invoke(args, {mutate = false} = {}) {
     if (!enabled) {
@@ -90,11 +92,15 @@ export function createCoordClient({
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       const ms = performance.now() - t0;
+      totalCalls += 1;
+      totalMs += ms;
       latenciesMs.push(ms);
       if (latenciesMs.length > 200) latenciesMs.shift();
       return JSON.parse(stdout);
     } catch (err) {
       const ms = performance.now() - t0;
+      totalCalls += 1;
+      totalMs += ms;
       latenciesMs.push(ms);
       if (latenciesMs.length > 200) latenciesMs.shift();
       const rawOut = err?.stdout ? String(err.stdout).trim() : '';
@@ -117,6 +123,10 @@ export function createCoordClient({
     enabled,
     coordHome,
     projectId,
+    ttPath,
+    cliStats() {
+      return {totalCalls, totalMs: Number(totalMs.toFixed(2))};
+    },
 
     resolveWorktreeId(workspaceRoot) {
       if (!workspaceRoot) return null;

@@ -99,4 +99,17 @@
 | **E** | P1 | Controlled shell-free DE submission channel (`policy.py::submit_policy_decision` + MCP `coord_policy_decision_submit` restricted to `decision-expert` without granting shell/edit) | **INTEGRATION_PASS** (`test_v161_production_closure.py`) | **NOT_TESTED** |
 | **F** | P1 | Behavioral 3-axis policy engine (`compute_behavioral_requirements`, activation evidence gates for `conservative` & `performance`, injected into `context_pack.py` and `runtime.mjs` `session.context`) | **INTEGRATION_PASS** (`test_v161_production_closure.py`, `test-v161-identity-closure.mjs`) | **NOT_TESTED** |
 | **G** | P1 | Read-only shell allowlist expansion (`chief.md`, `builder.md`, `verifier.md`, `validate_package.py`) keeping mutating `edit:*` & `shell:*` as `ask`; updated permission audit & Stage 2 H runbook | **OFFLINE_PASS** (`validate_package.py`, 71/71 suites) | **NOT_TESTED** |
-| **H** | Required | Intranet OpenCode 2.5.0 K4 Stage 2 (4 Chief + Monitor + active expert review + 4-way Cargo + §13.1 A/B) | — | **NOT_TESTED** |
+| **H** | Required | Intranet OpenCode 2.5.0 K4 Stage 1 + Stage 2 Round 1/2 real-machine runs | — | **PARTIAL_HOST_PASS** (Stage 1 8/8, S2-A/B/C-member/D/E-cli/F 2&4-way Cargo 36 samples PASS; recovery approval, `role_revision>=2` restart, interactive prompts & `exp4` clean A/B pending) |
+
+---
+
+# v1.6.2 Harness De-bloat & Execution Efficiency Report (Baseline `7673527`)
+
+- **Baseline**: `7673527761c2b0f53a2b4af382f1d17d2f4a8063` (`codex/chief-collab-p0`)
+- **Boundary Preserved**: 14 Agents / 37 Skills / 1 production plugin entry / Schema v6 (zero new DBs, zero hard shell caps, measure before any Rust rewrite).
+- **Changes**:
+  - `environment-context.mjs`: deterministic host/project/tools/`tt_bin`/3-axis behavioral directive pre-injection replacing the self-probe-inducing `re-verify authoritative state before write` wording.
+  - `exploration-control.mjs` + `policy.json`: non-blocking soft reminder after `soft_threshold=3` consecutive redundant or Harness self-probes (resets on productive/build/test calls; never blocks EDA/Cargo/code work).
+  - `context_pack.py` + `coord-client.mjs` + `runtime.mjs`: bundles read-only `pending_inbox_preview` (zero auto-ACK) into `context_pack` cutting steady-state `session.context` Python CLI spawns from 2 to **1**, and emits `contextHookMs`, `pythonCliCalls`, `pythonCliMs`, `explorationStats`.
+  - Round 1/2 closure: `THINKTANK_EXTRA_AGENTS` operator allowlist in `identity-resolver.mjs`, loud `stderr` `[THINKTANK FATAL]` banner in `index.ts`, `performance` evidence gate covering `in_scope_technical_design` in `policy.py`, `chief.md` §4.1 investigation stop conditions, `decision-expert.md` no-handwritten-minutes rule, and intranet test-isolation fixes (`tests/test_v16*.py`, `tests/test-v16*.mjs`).
+- **Verification**: `tests/test-v162-harness-efficiency.mjs` + full **72/72** offline/integration suites PASS; intranet `exp4` A/B benchmark remains `NOT_TESTED`.

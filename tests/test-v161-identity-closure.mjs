@@ -159,6 +159,8 @@ try {
     heartbeatIntervalMs: 0,
     heartbeatMinGapMs: 0,
     eventIngestThrottleMs: 0,
+    transportEnv: {},
+    transportOverrides: {enabled: false},
     report: x => events.push(x),
   });
 

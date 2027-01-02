@@ -20,9 +20,9 @@ import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / 'tools'))
-sys.path.insert(0, str(REPO_ROOT))
+sys.path.insert(0, str(REPO_ROOT / 'tests'))
 
-from tests._trusted_fixtures import (
+from _trusted_fixtures import (
     make_recovery_receipts,
     make_verifier_receipt,
 )

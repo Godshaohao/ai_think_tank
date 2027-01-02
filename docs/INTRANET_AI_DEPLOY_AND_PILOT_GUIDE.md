@@ -142,6 +142,19 @@ env -u PYTHONHOME TT_COORD_HOME="$TT_ROOT/coord" python3 -B "$AI_TT_ROOT/tools/t
 - **S2-F（2 路 / 4 路 Rust Cargo 构建）**：分开记录 2 路与 4 路真实 target 隔离、锁等待、耗时与 Cargo v2 回执校验。
 - **S2-G（零 LLM Monitor 持续刷新、进程重启恢复 & 宿主权限减噪）**：核验 OpenCode 重启后已有 `role_revision >= 2` 的会话能自动对齐 SQLite 水位线递增 `activation_epoch`（无 `STALE_ROLE_REVISION` 死锁）；核验只读 `git`/`tools/tt panel|coord` 查证不再反复弹窗，同时隔离 worktree 无人值守测试需由操作者显式使用 `--auto` 或 worktree 级宿主白名单（不放开全局 `edit:* allow`）。
 
+#### 阶段 3（v1.6.2）：推荐日常环境变量与 `exp4` 环境预注入/探索效率对照实验
+
+日常与 `exp4` 建议补充以下环境变量（不拷 `tools/tt` 进业务仓，依赖运行时注入的全局 `tt_bin`）：
+```bash
+export THINKTANK_DISPATCH_GUARD_MODE=observe          # 落盘 dispatch_attempts，不阻断日常派发
+export THINKTANK_EXTRA_AGENTS="lib-ws,project-steward" # 若 ~/.config/opencode/.opencode/agents/ 含业务自定义 Agent
+mkdir -p "$TT_STATE_HOME" && chmod 700 "$TT_STATE_HOME" # 严防 0755 导致插件静默未加载！
+```
+- **开跑前强制核对**：`events.jsonl` 必须出现 `kind="loaded"`、`coordEnabled: true` 与 `environmentContext.tt_bin`，且 `stderr` 无 `[THINKTANK FATAL]`。
+- **`exp4` A/B 对照（外部干净业务仓，无 `tools/tt`，同模型/同任务/同时间预算）**：
+  - 对比 `A (consultative)` vs `B (autonomous + performance)` vs `C (autonomous + conservative)`，采用存在**未实测性能/风险争议**的题目；
+  - 重点采集 7 项指标：① 环境与插件探查次数（对照此前 57 次）；② 插件源码读取次数（业务仓目标为 0）；③ `coord_context_pack` 中的 `contextHookMs` / `pythonCliCalls` / `pythonCliMs`；④ 首次派发 Builder 耗时；⑤ 外部仓经 MCP 或全局 `tt_bin` 真实写入 `decision_refs (POLICY_AUTHORIZED)`（且缺实测证据被 `POLICY_BEHAVIORAL_EVIDENCE_MISSING` 拦一次）；⑥ 人类再批 `VERIFIED_HUMAN` 覆写闭环；⑦ 完整跑完 Verifier 且人工打断次数清晰可比。
+
 ---
 
 ## 3. 常见异常速查（内网 AI 排障指引）

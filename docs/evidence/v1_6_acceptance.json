@@ -56,8 +56,15 @@
       "E": {"priority": "P1", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "scope": "Controlled shell-free MCP coord_policy_decision_submit restricted to decision-expert"},
       "F": {"priority": "P1", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "scope": "Behavioral 3-axis policy engine & evidence gates injected into Context Pack and Runtime session.context"},
       "G": {"priority": "P1", "offline": "OFFLINE_PASS", "host": "NOT_TESTED", "scope": "Read-only shell allowlist for chief/builder/verifier (keeping edit:* ask & mutating shell:* ask) + Stage 2 H runbook"},
-      "H": {"priority": "REQUIRED", "offline": "NOT_APPLICABLE", "host": "NOT_TESTED", "scope": "Live intranet OpenCode 2.5.0 Stage 2 four-Chief + active expert review + 4-way Cargo + §13.1 autonomy A/B"}
+      "H": {"priority": "REQUIRED", "offline": "NOT_APPLICABLE", "host": "PARTIAL_HOST_PASS", "scope": "Intranet OpenCode 2.5.0 Round 1/2: Stage 1 8/8 (incl. role=chief VERIFIED), S2-A 4 Chief+Monitor+4 subagents, S2-B 4 worktrees, S2-C member CAS, S2-D policy injection, S2-E CLI POLICY_AUTHORIZED, S2-F 2/4-way Cargo 36 samples PASS; recovery approval, role_revision>=2 restart, interactive prompts & clean exp4 A/B remain pending"}
     }
+  },
+  "v1_6_2_harness_efficiency": {
+    "baseline": "7673527761c2b0f53a2b4af382f1d17d2f4a8063",
+    "suite": "tests/test-v162-harness-efficiency.mjs",
+    "offline": "INTEGRATION_PASS",
+    "host": "NOT_TESTED",
+    "scope": "Deterministic Environment Context with global tt_bin & behavioral 3-axis directive, non-blocking Exploration Control, bundled context_pack pending_inbox_preview (1 Python CLI/turn) + timing telemetry, THINKTANK_EXTRA_AGENTS, index.ts FATAL stderr banner, performance gate on in_scope_technical_design, intranet test-isolation fixes & exp4 A/B guide"
   },
   "cases": [
     {"id": "ID-01", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test-v16-batch-a-identity.mjs"], "limitations": ["Reproduces 2.5.0 prompt(null)->context(chief) offline; intranet OpenCode 2.5.0 re-probe required in Stage 2"]},

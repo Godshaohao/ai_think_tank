@@ -32,6 +32,10 @@
 - 仅本入口参与共享预算。采用短时锁配合有限等待，不承诺严格 FIFO 或无饥饿。-j 与测试线程限制不能阻止脚本、链接器或其他会话独立消耗资源。内存按申报值准入（**已于 2026-12-28 R0 移除强制门槛**），磁盘按启动前余量检查，无 OS 级强制配额。wait4 的 RSS 为单个进程高水位，磁盘为结束时占用，均非全机合计峰值。日志观察到等待不代表精确计时。
 - 指纹覆盖 Git HEAD、受跟踪改动、普通未跟踪文件、根锁文件、所选环境和配置。不覆盖被忽略文件、外部生成物、子模块内部完整状态或运行中改动又还原的内容。预检、运行和结束之间不是原子源码快照。重要候选应使用独立受控 worktree 和外部验收。
 - 支持的日志关键词为启发式分类。过滤常见凭据后仍可能包含敏感路径或业务文本，不得直接对外发送。只提供清理预览，无自动过期或删除，无 sccache 实验。异常退出保留记录，子进程脱离后需人工核对。依赖缓存、构建脚本、端口、数据库及共享目录都需单独审查。
+- **v1.6.2 Harness 减负与执行效率优化后的边界说明（2027-01-02，基于 `7673527`，保持 14/37/1 与 Schema v6）**：
+  - 已离线/跨进程验证：确定性 Environment Context 预注入（含全局 `tt_bin` 与直白三轴策略指令）、非阻塞软提醒探索控制（不设硬性 Shell 上限）、`session.context` Python CLI 合并（稳态 1 次/轮）与耗时遥测、`THINKTANK_EXTRA_AGENTS`、插件加载失败 `stderr` 显式告警及 `performance` 门禁扩展（72/72 套件 PASS）。
+  - **内网实机已证实（Round 1/2 `HOST_PASS`）**：K4 Stage 1 全 8 项（含 `role=chief VERIFIED`）、Stage 2 四 Chief + 只读 Monitor + 4 类子专家派发、4 linked worktree 冲突边界、Member Mailbox CAS + `STALE_HANDLER_EPOCH`、三轴 Policy 注入、受控 CLI 激活 `POLICY_AUTHORIZED`、以及真实 2/4 路 Cargo 36 样本并发构建。
+  - **仍为 `NOT_TESTED` / 待 `exp4` 复验**：v1.6.2 在外部干净业务仓（无 `tools/tt`）上的 `exp4` A/B 效率与自治闭环（探查次数、首派 Builder 耗时、真实 `decision_refs` 落库、`conservative` 触发 Challenger、人类覆写闭环）、S2-C 恢复审批实机、`role_revision >= 2` 重启、交互弹窗减噪及 `sccache` A/B。
 - **v1.6.1 生产闭环修复后的边界说明（2027-01-02，基于 `22243b4` 修复 Batches A–G，保持 Schema v6 与 14/37/1）**：
   - 已离线/跨进程复现并关闭 4 项 P0 与 3 项 P1 缺陷：真实决策作用域推导与防扩权（Batch A）、Decision Expert 完整验证链含实库派发回执/证据/角色版本匹配（Batch B）、身份轮次隔离/迟到旧轮次拦截/`CONFLICT` 入库与重启水位线恢复（Batch C）、Mailbox `handler_epoch` 全链防陈旧写（Batch D）、无 Shell 受控 MCP `coord_policy_decision_submit`（Batch E）、三轴策略行为门禁与 `session.context` 注入（Batch F）及只读 Shell 白名单减噪（Batch G）；回归 **71/71** 套件通过。
   - **仍为 `NOT_TESTED`（Batch H 必验，严禁以离线/CI 替代实机）**：内网真实 OpenCode 2.5.0 K4 Stage 2（4 Chief + 1 Monitor + 真实 `role=chief` 识别与重启续接）、真实 LLM 下系统架构师/Verifier/Challenger/Decision Expert 主动评审与 MCP 决策闭环、内网 4-way Cargo 与 `sccache` A/B、§13.1 自治对照实验。

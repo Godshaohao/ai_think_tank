@@ -19,9 +19,9 @@ import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / 'tools'))
-sys.path.insert(0, str(REPO_ROOT))
+sys.path.insert(0, str(REPO_ROOT / 'tests'))
 
-from tests._trusted_fixtures import make_trusted_approval
+from _trusted_fixtures import make_trusted_approval
 from tt_coord.mailbox import raise_objection, sync_decision_from_review_record
 from tt_coord.policy import (
     activate_decision_policy,

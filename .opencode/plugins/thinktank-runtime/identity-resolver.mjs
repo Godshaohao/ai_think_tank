@@ -26,12 +26,29 @@ const CANONICAL_SET = new Set(CANONICAL_AGENTS);
 const AUXILIARY_KINDS = new Set(['title', 'summary', 'compaction', 'background', 'auxiliary', 'title_generation']);
 const ROLE_SENSITIVE_TOOLS = new Set(['subagent', 'task', 'write', 'edit', 'apply_patch', 'bash', 'shell']);
 const READONLY_TOOLS = new Set(['read', 'glob', 'grep', 'ls', 'search', 'view', 'list']);
+const SAFE_AGENT_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
-export function normalizeCanonicalRole(rawRole) {
+export function parseExtraAgents(raw) {
+  const list = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(',')
+      : [];
+  const out = [];
+  for (const item of list) {
+    const s = String(item ?? '').trim();
+    if (s && SAFE_AGENT_SLUG_RE.test(s) && !CANONICAL_SET.has(s) && !out.includes(s)) {
+      out.push(s);
+    }
+  }
+  return out;
+}
+
+export function normalizeCanonicalRole(rawRole, extraSet = null) {
   if (typeof rawRole !== 'string') return null;
   const trimmed = rawRole.trim();
   if (!trimmed || trimmed.toUpperCase() === 'UNKNOWN') return null;
-  if (!CANONICAL_SET.has(trimmed)) return null;
+  if (!CANONICAL_SET.has(trimmed) && !(extraSet && extraSet.has(trimmed))) return null;
   return trimmed;
 }
 
@@ -44,8 +61,11 @@ export function createIdentityResolver({
   hostInstanceId = 'unknown-host',
   chiefMode = 'execution',
   sourceNamespace = 'opencode',
+  extraAgents = [],
   now = Date.now,
 } = {}) {
+  const extraList = parseExtraAgents(extraAgents);
+  const extraSet = new Set(extraList);
   // sessionId -> {
   //   role: string,                 // current active turn effective role ('UNKNOWN' until verified in this turn)
   //   lastVerifiedRole: string,     // historical last verified canonical role (never grants active-turn privilege alone!)
@@ -144,7 +164,7 @@ export function createIdentityResolver({
       if (Number.isInteger(sqlEpoch) && sqlEpoch > rec.activationEpoch) {
         rec.activationEpoch = sqlEpoch;
       }
-      const histRole = normalizeCanonicalRole(coordAgent.role);
+      const histRole = normalizeCanonicalRole(coordAgent.role, extraSet);
       if (histRole && rec.lastVerifiedRole === 'UNKNOWN') {
         rec.lastVerifiedRole = histRole;
       }
@@ -220,7 +240,7 @@ export function createIdentityResolver({
         return {changed: false, ignored: true, reason: 'stale_closed_turn', record: snapshot(rec)};
       }
 
-      const canonical = normalizeCanonicalRole(rawAgent);
+      const canonical = normalizeCanonicalRole(rawAgent, extraSet);
       const rawNonEmpty = typeof rawAgent === 'string' && rawAgent.trim().length > 0 && rawAgent.trim().toUpperCase() !== 'UNKNOWN';
 
       // Non-canonical role strings (e.g. model-invented 'super-chief') are NEVER accepted as verified!

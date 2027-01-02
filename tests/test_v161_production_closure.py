@@ -22,11 +22,11 @@ import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / 'tools'))
-sys.path.insert(0, str(REPO_ROOT))
+sys.path.insert(0, str(REPO_ROOT / 'tests'))
 
 from goal_loop_v2.review_records import AUTHORIZATION_ENV, verify_policy_authorized_decision_record
-from tests._trusted_fixtures import make_trusted_approval
-from tests.test_v16_batch_c_policy_and_decisions import _make_policy_fixture, _seed_real_de_review, _write_de_decision
+from _trusted_fixtures import make_trusted_approval
+from test_v16_batch_c_policy_and_decisions import _make_policy_fixture, _seed_real_de_review, _write_de_decision
 from tt_coord.context_pack import build_context_pack
 from tt_coord.mailbox import (
     ack_message,

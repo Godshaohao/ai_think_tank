@@ -773,9 +773,9 @@ def activate_policy_decision(home, project_id, decision_file, *, policy_id=None,
             if behavioral['risk']['require_challenger_or_review_evidence']:
                 require(any(k in ('review', 'receipt', 'objection') for k in ev_kinds),
                         'POLICY_BEHAVIORAL_EVIDENCE_MISSING: conservative risk_appetite requires independent review, build receipt, or objection evidence')
-            if eff_priority == 'performance' and verified['operation'] == 'selection_between_verified_candidates':
+            if eff_priority == 'performance' and verified['operation'] in ('selection_between_verified_candidates', 'in_scope_technical_design'):
                 require(any(k in ('receipt', 'experiment', 'file') for k in ev_kinds),
-                        'POLICY_BEHAVIORAL_EVIDENCE_MISSING: performance priority candidate selection requires build receipt, experiment, or measured benchmark file evidence')
+                        'POLICY_BEHAVIORAL_EVIDENCE_MISSING: performance priority decision requires build receipt, experiment, or measured benchmark file evidence')
 
             # 7. Block activation if there are unresolved BLOCKING objections matching this scope!
             open_blockers = c.execute(

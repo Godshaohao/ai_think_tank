@@ -1,5 +1,23 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2027-01-02 v1.6.2 Harness 减负与执行效率优化（基于 `7673527` + 内网 Round 1/2 实机反馈）
+
+- **分支与基线**：`codex/chief-collab-p0`（基线 `7673527`；`main` @ `b3c6524` 与 Draft PR #1 @ `ff6419e` 未动；维持 **14 Agents / 37 Skills / 1 生产插件入口 / Schema v6**，无新数据库、无硬性 Shell 次数上限、暂不做 Rust 重写，先精准度量）。
+- **核心改进**：
+  1. **确定性 Environment Context 预注入（`environment-context.mjs` + `runtime.mjs`）**：程序化一次生成 `runtime=READY v1.6.2`、`opencode` 版本、`project_root`、`worktree`、项目语言/构建/测试入口、全局 `tt_bin` 绝对路径、工具可用性与当前 `role(VERIFIED,rev)`；移除诱发模型 57 次自检的 `re-verify authoritative state before write` 话术，改为明确“写锁由 Runtime 自动强执，业务仓禁止搜索 Harness 目录、读插件源码或排查 `coord.sqlite`”，并把三轴策略翻译成直白行为指令（`consultative`/`delegated`/`autonomous` + `conservative`/`aggressive` + `performance`/`stability`）。
+  2. **轻量探索控制（`exploration-control.mjs` + `policy.json` `exploration_control.soft_threshold=3`）**：仅对连续冗余只读探查或业务仓内 Harness 自探查在达到软阈值后注入非阻塞提醒并记录 `exploration_efficiency` 事件；**永不阻断**正常代码研究、EDA/STA、Cargo 构建或测试，且任何写/派发/测试动作立即重置计数。
+  3. **Context Hook Python CLI 合并与实测遥测（`context_pack.py` + `coord-client.mjs` + `runtime.mjs`）**：在 `context_pack.py` 内打包只读 `pending_inbox_preview`（`autoAcked=false`），将稳态每轮 `session.context` 的 Python CLI 启动次数从 2 次降为 **1 次**，并在 `coord_context_pack` / `context_preflight` 事件中记录 `contextHookMs`、`pythonCliCalls`、`pythonCliMs` 与 `explorationStats`。
+  4. **收口内网 Round 1/2 暴露的 5 项实机问题**：
+     - `identity-resolver.mjs` 支持操作者显式扩展 `THINKTANK_EXTRA_AGENTS`（兼容内网自定义 Agent 如 `lib-ws,project-steward`，仍拒绝未声明角色）；
+     - `index.ts` 加载失败输出醒目 `stderr` `[THINKTANK FATAL]` 告警，杜绝 `TT_STATE_HOME` `0755` 静默 fail-open；
+     - `policy.py` 将 `performance` 基准证据门禁扩展至 `in_scope_technical_design` + `selection_between_verified_candidates`；
+     - `chief.md` §4.1 增加调查相关性与停止条件，`chief.md` / `decision-expert.md` 明确禁止以手写普通 `minutes.json` 自称 `POLICY_AUTHORIZED`；
+     - 修复内网测试环境坑（`tests/test_v16*.py` 改用本地 `tests/` 导入避开 `site-packages/tests` 冲突；Node 测试显式隔离全局 `THINKTANK_TRANSPORT_ENABLED=1`）。
+- **已验证证据分层（严格诚实）**：
+  - `OFFLINE_PASS` / `INTEGRATION_PASS`：新增 `tests/test-v162-harness-efficiency.mjs`，全量 `python3 -B tools/run_all_tests.py --with-graphviz` **72/72** 套件 PASS（0 FAIL），`SHA256SUMS.txt` 全量通过，`git diff --check` 无告警。
+  - `HOST_PASS`（内网 OpenCode 2.5.0 Round 1/2 已实测）：K4 Stage 1 全 8 项（含 `role=chief VERIFIED`）、Stage 2 `S2-A`（4 Chief + 1 Monitor + 4 类子专家）、`S2-B`（4 linked worktree 冲突边界）、`S2-C`（Member CAS + `STALE_HANDLER_EPOCH`）、`S2-D`（三轴 Policy 注入）、`S2-E`（受控 CLI 激活 `POLICY_AUTHORIZED`）、`S2-F`（真实内网 2/4 路 Cargo 36 样本并发构建全绿）、以及 `exp3-B` 真实 DeepSeek Flash `autonomous` 0 次打断推进 `DE -> Builder -> Verifier`。
+  - `NOT_TESTED` / 待 `exp4` 复验：v1.6.2 在内网外部干净业务仓（无 `tools/tt`）的 `exp4` A/B 效率对照（探查次数/耗时/外部仓真实 `POLICY_AUTHORIZED` 落库/`conservative` 触发 Challenger/人类覆写）、S2-C 恢复审批实机、`role_revision >= 2` 重启与交互弹窗减噪、`sccache` A/B。
+
 ## 2027-01-02 v1.6.1 生产闭环修复（Batches A–G，基于 `22243b4`）
 
 - **分支与基线**：`codex/chief-collab-p0`（基线 `22243b4`；`main` @ `b3c6524` 与 Draft PR #1 @ `ff6419e` 未动；维持 **14 Agents / 37 Skills / 1 生产插件入口**，Schema 仍为 **v6**，无新增数据库或 Super Chief）。

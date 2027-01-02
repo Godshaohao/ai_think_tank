@@ -242,9 +242,10 @@ def _compute_pack_body(c, pid, *, task_id=None, goal_id=None, scope_ref=None,
     blocking_count = sum(1 for ob in scoped_objs if ob['severity'] in ('BLOCKING', 'MATERIAL'))
     open_objections = scoped_objs[off:off + lim]
 
-    # Paginated unread critical mailbox messages
+    # Paginated unread critical mailbox messages + bounded pending inbox preview (read-only, ZERO auto-ACK! v1.6.2)
     msg_total = 0
     unread_critical = []
+    pending_inbox_preview = []
     if recipient:
         rcpt = stable_id(recipient, 'recipient')
         msg_total = c.execute(
@@ -262,6 +263,14 @@ def _compute_pack_body(c, pid, *, task_id=None, goal_id=None, scope_ref=None,
             (pid, rcpt, lim, off),
         ).fetchall()
         unread_critical = [dict(r) for r in m_rows]
+        p_rows = c.execute(
+            "SELECT m.message_id, m.kind, m.sender_instance, m.subject, m.created_at "
+            "FROM mailbox_recipients r JOIN mailbox_messages m ON m.message_id = r.message_id "
+            "WHERE r.project_id=? AND r.recipient_instance=? AND r.delivery_status='PENDING' "
+            "ORDER BY m.seq ASC LIMIT 5",
+            (pid, rcpt),
+        ).fetchall()
+        pending_inbox_preview = [dict(r) for r in p_rows]
 
     build_refs = []
     if task_id:
@@ -302,6 +311,7 @@ def _compute_pack_body(c, pid, *, task_id=None, goal_id=None, scope_ref=None,
         'approved_decisions': decisions,
         'open_objections': open_objections,
         'unread_critical_messages': unread_critical,
+        'pending_inbox_preview': pending_inbox_preview,
         'build_receipts': build_refs,
         'wiki_refs': verified_wiki,
     }

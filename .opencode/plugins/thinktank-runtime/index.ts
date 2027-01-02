@@ -5,7 +5,15 @@ import { setupThinkTankTui } from './tui.mjs'
 export default Plugin.define({
   id: 'thinktank.runtime',
   async setup(ctx) {
-    const runtimeCleanup = await setupRuntime(ctx)
+    let runtimeCleanup
+    try {
+      runtimeCleanup = await setupRuntime(ctx)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      console.error(`[THINKTANK FATAL] thinktank.runtime failed to load and is NOT active: ${msg}`)
+      console.error('[THINKTANK FATAL] Fix the reported prerequisite (e.g. chmod 700 "$TT_STATE_HOME") and restart OpenCode; do NOT treat this session as guarded.')
+      throw err
+    }
     let tuiCtrl = null
     try {
       if (ctx?.tui && (typeof ctx.tui.registerPanel === 'function' || typeof ctx.tui.registerCommand === 'function')) {

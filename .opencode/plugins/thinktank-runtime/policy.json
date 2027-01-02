@@ -99,6 +99,9 @@
     "review_after": 2,
     "stop_after": 3
   },
+  "exploration_control": {
+    "soft_threshold": 3
+  },
   "code_mode": {
     "mode": "readonly",
     "max_script_bytes": 16384,
