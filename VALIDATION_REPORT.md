@@ -1,5 +1,18 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2027-01-02 v1.6 身份、Session、自治决策与多 Chief 协作（Batches A–G：`ID-01..10`, `SE-01..05`, `AU-01..07`, `DE-01..08`, `CO-11..15`, `RU-01..02`, `RV-01..04`, `ME-01..03`, `MO-01..03`）
+
+- **分支与基线**：`codex/chief-collab-p0`（基线 `5969af8`；`main` @ `b3c6524` 与 Draft PR #1 @ `ff6419e` 未改动；维持 **14 Agents / 37 Skills / 1 生产插件入口**，无新数据库、无 Super Chief、无内存准入管控）。
+- **分批增量提交**：
+  - **Batch A (`807e2fd`, `ID-01..04`, `ID-10`)**：新增 `.opencode/plugins/thinktank-runtime/identity-resolver.mjs` 并接入 `runtime.mjs` 与 `tools/validate_package.py`（14-agent manifest 静态一致性核对）；修复 OpenCode 2.5.0 `prompt(e.agent=null)` → `context(e.agent='chief')` 的 `role=UNKNOWN` 升级（同步 `model`）；过滤 `title`/`summary`/`compaction` 辅助请求不覆盖主角色；同轮冲突标 `CONFLICT` 拒角色敏感写/派发并放行只读诊断（`tests/test-v16-batch-a-identity.mjs`）。
+  - **Batch B (`d243793`, `ID-05..09`, `SE-02..05`)**：Schema 升级至 **v6**（`schema.sql` / `store.py` / `migrate.py` 备份优先增量迁移 v1..v5→v6）；新增 `agents.{role_revision,role_status,role_provenance_json,activation_epoch,member_id,source_namespace}`、可选显式 `members`/`member_bindings`（重名不合并、多角色不并权）、`coord_tasks.{author_session,author_member_id}` 强制 Verifier 独立性（`VERIFIER_INDEPENDENCE_VIOLATION`）、以及 `recovery.py` 长进程未停写时拒同 worktree 接管（`ISOLATED_WORKTREE_REQUIRED`）（`tests/test_v16_batch_b_sessions_members.py`）。
+  - **Batch C (`e94759c`, `AU-01..07`, `DE-01..08`)**：在 `review_records.py` 与新增 `tools/tt_coord/policy.py`（`tt coord policy activate|revoke|status|evaluate` & `tt coord decision-ref activate-policy`）落地三轴正交 `Decision Policy`（`autonomy` × `risk_appetite` × `architecture.priority` + `scope_preferences`）与硬性保留操作红线（`HARD_RESERVED_ACTIONS`）；`Decision Expert` 获授权正式裁决产出 `proof_kind='POLICY_AUTHORIZED'`（绝不伪造 `VERIFIED_HUMAN`，核验 SQLite `VERIFIED decision-expert`、无未解 `BLOCKING` 异议、CAS `expected_revision`、不覆写受保护人工决定，而人类修订永远可 supersede 机器决定）；完成全仓 14 Agent / 37 Skill / `AGENTS.md` ask-first 与权限审计（`docs/ASK_FIRST_AND_PERMISSION_AUDIT.md` + 静态防回归 lint）（`tests/test_v16_batch_c_policy_and_decisions.py`）。
+  - **Batches D/E/F (`0dedae2`, `CO-14`, `ME-01..02`, `MO-01..02`, `RV-01..04`)**：`mailbox.py` 支持可选 `recipient_kind=member` 原子单处理者 CAS（`claim_member_message_handler` + `EXITED`/`STALE` 接管递增 `handler_epoch`）；`context_pack.py` 仅注入 `VERIFIED_HUMAN` 与当前未撤销/未过期策略的 `POLICY_AUTHORIZED` 决定；`tui_view.py` 零 LLM 面板新增 `registered_verified_chiefs`、`unique_members`、`conflict_count`、`active_policy` 三轴、`decision_breakdown` 与 `review_lifecycle`（`tests/test_v16_batch_def_collab_memory_monitor.py`）。
+  - **Batch G**：归档 [docs/evidence/v1_6_acceptance.json](docs/evidence/v1_6_acceptance.json)、同步文档与 K4 Stage 2 实机指引、全量回归与 `SHA256SUMS.txt`。
+- **验证分级（严格诚实）**：
+  - `OFFLINE_PASS` / `INTEGRATION_PASS`：`python3 -B tools/run_all_tests.py --with-graphviz` 全量 **69/69** 套件 PASS（0 FAIL），`SHA256SUMS.txt` 全量通过，`git diff --check` 无告警。
+  - `NOT_TESTED`：内网 OpenCode 2.5.0 Stage 2（4 Chief + 1 Monitor + 4 linked worktrees + 真实 `role=chief` 复验 + 真实 DE L2 裁决 + 4-way Cargo + §13.1 Baseline vs Treatment 对照实验）。
+
 ## 2027-01-01 内网 OpenCode 2.5.0 实机兼容性热修（双布局 `DEFAULT_TT`、`PYTHONHOME` 隔离、`EXITED` 退场与内网 AI 操作手册）
 
 - **分支与基线**：`codex/chief-collab-p0`（基线 `28d69ed`；保留 `index.ts` `Plugin.define` 原样，已由内网实机证实 OpenCode 2.5.0 原生解包加载；维持 **14 Agent / 37 Skill / 1 生产插件入口**）。

@@ -213,16 +213,20 @@ class TestCoordR3AndG3(unittest.TestCase):
                         '--authorization', auth_b, expect_code=2)
         self.assertEqual(conf['status'], 'DECISION_CONFLICT')
 
-        # Verify G3 authority wording alignment across agent/skill/AGENTS docs
+        # Verify G3 / v1.6 authority wording alignment across agent/skill/AGENTS docs
         de = (REPO_ROOT / '.opencode/agents/decision-expert.md').read_text(encoding='utf-8')
         ch = (REPO_ROOT / '.opencode/agents/chief.md').read_text(encoding='utf-8')
         ag = (REPO_ROOT / 'AGENTS.md').read_text(encoding='utf-8')
         da = (REPO_ROOT / '.opencode/skills/decision-analysis/SKILL.md').read_text(encoding='utf-8')
-        self.assertIn('并非项目最终决策者', de)
-        self.assertIn('不得自行使用户保留事项生效', de)
-        self.assertIn('不是最终批准人', ch)
-        self.assertIn('非最终批准人', ag)
-        self.assertIn('不得自行使用户保留事项生效', da)
+        self.assertIn('POLICY_AUTHORIZED', de)
+        self.assertIn('不得使用户保留事项生效', de)
+        self.assertIn('不得伪造 `VERIFIED_HUMAN`', de)
+        self.assertIn('POLICY_AUTHORIZED', ch)
+        self.assertIn('保留纠正与最终权威', ch)
+        self.assertIn('POLICY_AUTHORIZED', ag)
+        self.assertIn('伪造 `VERIFIED_HUMAN`', ag)
+        self.assertIn('POLICY_AUTHORIZED', da)
+        self.assertIn('不伪造 `VERIFIED_HUMAN`', da)
 
 
 if __name__ == '__main__':

@@ -124,9 +124,20 @@ env -u PYTHONHOME \
 5. **零 LLM 面板**：
    - Monitor Chief 运行 `/tt-panel` 或旁路终端运行 `tt panel --watch`，确认不触发模型调用且展示活跃 agent、阻塞异议、待处理恢复与写意图。
 
-#### 阶段 2：扩至 4 Chief + 1 Monitor Chief（阶段 1 全绿后执行）
+#### 阶段 2：扩至 4 Chief + 1 Monitor Chief（阶段 1 全绿且落地 v1.6 Schema v6 后执行）
 
-按 `docs/RUNBOOK_OPENCODE_2_5_0.md` §6 新增 2 个 linked Git worktree（`wt-c`、`wt-d`），启动 Chief C / Chief D，验证跨 worktree 并行写同名文件放行、4 路 Cargo 构建与恢复审批流（`WAIT_APPROVAL -> APPROVED -> EXECUTED`）。
+先对既有协调库执行备份优先迁移至 Schema v6：
+```bash
+env -u PYTHONHOME TT_COORD_HOME="$TT_ROOT/coord" python3 -B "$AI_TT_ROOT/tools/tt" coord migrate
+```
+
+按 v1.6 §13（S2-A..S2-G）与 `docs/RUNBOOK_OPENCODE_2_5_0.md` §6 依次验证：
+- **S2-A（4 Chief + 1 Monitor + 真实子专家）**：确认 `tt coord agent list` 显示 `registered_verified_chiefs=4`（复验 `ID-01` 不再为 `UNKNOWN`）、`monitor_observers=1`，且实际派发 Builder / Verifier / Decision Expert / 只读专家回执准确。
+- **S2-B（4 linked worktrees 与冲突边界）**：在 2 个额外 linked worktree（`wt-c`/`wt-d`）并行写同名文件放行，同 worktree 冲突拦截，并实测 `THINKTANK_AUTO_COORD_CLAIM=1` 自动认领与退出释放。
+- **S2-C（跨 Chief 离线信箱 + Member 单处理者 CAS + 恢复审批）**：验证 `tt coord member create/bind` 与 `mail send --recipient-kind member` + `mail claim-handler`、以及 `WAIT_APPROVAL -> APPROVED -> EXECUTED`（确认未停旧写者被 `ISOLATED_WORKTREE_REQUIRED` 拦截）。
+- **S2-D / S2-E（三轴 Decision Policy + Decision Expert 正式裁决）**：经可信操作者激活政策（`tt coord policy activate --policy-file ... --authorization ...`），验证授权内 L2 技术取舍由 Decision Expert 产出 `POLICY_AUTHORIZED` 决定并同步至所有 Chief 的 Context Pack，保留项仍升级给人类，人类修订 `r3` 可覆写机器 `r2` 并触发 `HUMAN_CORRECTION`。
+- **S2-F（2 路 / 4 路 Rust Cargo 构建）**：分开记录 2 路与 4 路真实 target 隔离、锁等待、耗时与 Cargo v2 回执校验。
+- **S2-G（零 LLM Monitor 持续刷新 & Compaction 后恢复）**：核验 `tt panel --project <pid> --json` 准确展示 `registered_verified_chiefs`、`active_policy` 三轴、`decision_breakdown`、`review_lifecycle`，且 0 LLM 写入。
 
 ---
 

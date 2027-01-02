@@ -60,6 +60,9 @@ def offline_suites(with_graphviz=False, with_opencode_e2e=False):
     yield 'v15r-batch-k1-auth-recovery-host', [*PYTHON, '-m', 'unittest', 'tests/test_batch_k1_auth_recovery_host.py']
     yield 'v15r-batch-k2-decisions-intents', [*PYTHON, '-m', 'unittest', 'tests/test_batch_k2_decisions_and_intents.py']
     yield 'v15r-batch-k3-review-mailbox', [*PYTHON, '-m', 'unittest', 'tests/test_batch_k3_review_and_mailbox_chains.py']
+    yield 'v16-batch-b-sessions-members', [*PYTHON, '-m', 'unittest', 'tests/test_v16_batch_b_sessions_members.py']
+    yield 'v16-batch-c-policy-decisions', [*PYTHON, '-m', 'unittest', 'tests/test_v16_batch_c_policy_and_decisions.py']
+    yield 'v16-batch-def-collab-monitor', [*PYTHON, '-m', 'unittest', 'tests/test_v16_batch_def_collab_memory_monitor.py']
     yield 'runtime-guard-python', [*PYTHON, 'tests/test_runtime_guard.py']
     for name in ('test_controller', 'test_v2_adapter', 'test_review_records'):
         yield name, [*PYTHON, '-m', 'unittest', 'discover', '-s', 'tests', '-p', f'{name}.py']

@@ -1,0 +1,103 @@
+{
+  "schema": "ai_think_tank.v1_6_acceptance.v1",
+  "generated_at": "2027-01-02T03:06:00Z",
+  "branch": "codex/chief-collab-p0",
+  "baseline": "5969af8320fb6bdccddef2e162b4bf2880f64835",
+  "protected_refs_untouched": {
+    "main": "b3c6524",
+    "codex/p0-1-cargo-build-isolation": "ff6419e"
+  },
+  "package_boundary": {
+    "agents": 14,
+    "skills": 37,
+    "production_plugin_entries": 1,
+    "schema_version": 6,
+    "new_databases": 0,
+    "super_chief": false,
+    "memory_admission_quotas": false
+  },
+  "batches": {
+    "A": {
+      "commit": "807e2fd",
+      "scope": "ID-01..04, ID-10 — Trusted Identity & Role Resolver (2.5.0 prompt(null)->context(chief), auxiliary filter, same-turn CONFLICT gate, 14-agent manifest parity)",
+      "suite": "tests/test-v16-batch-a-identity.mjs"
+    },
+    "B": {
+      "commit": "d243793",
+      "scope": "ID-05..09, SE-02..05 — Schema v6 backup-first additive migration, monotonic role_revision/activation_epoch, source_namespace, explicit Members, Verifier independence, SE-04 isolated worktree recovery",
+      "suite": "tests/test_v16_batch_b_sessions_members.py"
+    },
+    "C": {
+      "commit": "e94759c",
+      "scope": "AU-01..07, DE-01..08 — 3-axis operator Decision Policy (autonomy/risk_appetite/architecture.priority), hard reserved actions floor, POLICY_AUTHORIZED DE authority with CAS/objection/SQLite-role gates, human override, full 14/37 ask-first & permission audit",
+      "suite": "tests/test_v16_batch_c_policy_and_decisions.py"
+    },
+    "DEF": {
+      "commit": "0dedae2",
+      "scope": "CO-14, ME-01..02, MO-01..02, RV-01..04 — Member-addressed Mailbox single-handler CAS + EXITED takeover, policy-aware Context Pack (revoked policy excluded), read-only Monitor panel v1.6 (verified chiefs, members, conflicts, 3-axis policy, decision breakdown, review lifecycle)",
+      "suite": "tests/test_v16_batch_def_collab_memory_monitor.py"
+    },
+    "G": {
+      "commit": "HEAD",
+      "scope": "Docs sync, v1.6 acceptance manifest, run_all_tests.py registry (69 suites), SHA256SUMS.txt & CI verification"
+    }
+  },
+  "cases": [
+    {"id": "ID-01", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test-v16-batch-a-identity.mjs"], "limitations": ["Reproduces 2.5.0 prompt(null)->context(chief) offline; intranet OpenCode 2.5.0 re-probe required in Stage 2"]},
+    {"id": "ID-02", "offline": "OFFLINE_PASS", "host": "NOT_TESTED", "evidence": ["tools/validate_package.py", "tests/test-v16-batch-a-identity.mjs"]},
+    {"id": "ID-03", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test-v16-batch-a-identity.mjs"]},
+    {"id": "ID-04", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test-v16-batch-a-identity.mjs", "tests/test_v16_batch_b_sessions_members.py"]},
+    {"id": "ID-05", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_v16_batch_b_sessions_members.py"]},
+    {"id": "ID-06", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_v16_batch_b_sessions_members.py"]},
+    {"id": "ID-07", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_v16_batch_b_sessions_members.py"], "limitations": ["TUI attach observer semantics on live OpenCode 2.5.0 require host probe"]},
+    {"id": "ID-08", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_v16_batch_b_sessions_members.py"]},
+    {"id": "ID-09", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_v16_batch_b_sessions_members.py"]},
+    {"id": "ID-10", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test-v16-batch-a-identity.mjs"]},
+    {"id": "SE-01", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test-runtime-ownership-v2.mjs"]},
+    {"id": "SE-02", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_v16_batch_b_sessions_members.py", "tests/test_tt_coord_experiments.py"]},
+    {"id": "SE-03", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_batch_k1_auth_recovery_host.py", "tests/test_batch_h_verified_done_recovery.py"]},
+    {"id": "SE-04", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_v16_batch_b_sessions_members.py"]},
+    {"id": "SE-05", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_v16_batch_b_sessions_members.py", "tests/test_tt_coord.py"]},
+    {"id": "AU-01", "offline": "OFFLINE_PASS", "host": "NOT_TESTED", "evidence": ["docs/ASK_FIRST_AND_PERMISSION_AUDIT.md", "tests/test_v16_batch_c_policy_and_decisions.py"]},
+    {"id": "AU-02", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_v16_batch_c_policy_and_decisions.py"]},
+    {"id": "AU-03", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_v16_batch_c_policy_and_decisions.py"]},
+    {"id": "AU-04", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_v16_batch_c_policy_and_decisions.py"]},
+    {"id": "AU-05", "offline": "OFFLINE_PASS", "host": "NOT_TESTED", "evidence": ["docs/ASK_FIRST_AND_PERMISSION_AUDIT.md", "tools/validate_package.py", "tests/test-batch-i-live-runtime-coord.mjs"]},
+    {"id": "AU-06", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_v16_batch_c_policy_and_decisions.py"]},
+    {"id": "AU-07", "offline": "OFFLINE_PASS", "host": "NOT_TESTED", "evidence": ["docs/ASK_FIRST_AND_PERMISSION_AUDIT.md", "tests/test_v16_batch_c_policy_and_decisions.py"]},
+    {"id": "DE-01", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_v16_batch_c_policy_and_decisions.py"]},
+    {"id": "DE-02", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_v16_batch_c_policy_and_decisions.py", "tests/test_batch_k2_decisions_and_intents.py"]},
+    {"id": "DE-03", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_v16_batch_c_policy_and_decisions.py"]},
+    {"id": "DE-04", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_v16_batch_c_policy_and_decisions.py", "tests/test_v16_batch_def_collab_memory_monitor.py"]},
+    {"id": "DE-05", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_v16_batch_c_policy_and_decisions.py"]},
+    {"id": "DE-06", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_v16_batch_c_policy_and_decisions.py", "tests/test_v16_batch_def_collab_memory_monitor.py"], "limitations": ["Real human interactive UI approval remains NOT_TESTED"]},
+    {"id": "DE-07", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_batch_h_verified_done_recovery.py", "tests/test_v16_batch_b_sessions_members.py"]},
+    {"id": "DE-08", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_batch_a_correctness.py", "tests/test_v16_batch_c_policy_and_decisions.py"]},
+    {"id": "CO-11", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_tt_coord_r3.py", "tests/test_batch_k2_decisions_and_intents.py"]},
+    {"id": "CO-12", "offline": "INTEGRATION_PASS", "host": "HOST_PASS_STAGE1_PARTIAL", "evidence": ["tests/test-batch-i-live-runtime-coord.mjs", "tests/test_batch_j_monitor_e2e.py"], "limitations": ["Single-worktree conflict verified in K4 Stage 1; 4 linked worktrees remain NOT_TESTED in Stage 2"]},
+    {"id": "CO-13", "offline": "INTEGRATION_PASS", "host": "HOST_PASS_STAGE1", "evidence": ["tests/test_batch_k3_review_and_mailbox_chains.py"]},
+    {"id": "CO-14", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_v16_batch_def_collab_memory_monitor.py"]},
+    {"id": "CO-15", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_batch_k1_auth_recovery_host.py", "tests/test_v16_batch_b_sessions_members.py"]},
+    {"id": "RU-01", "two_way": "CI_SMOKE_PASS", "four_way": "NOT_TESTED", "evidence": ["tests/test_tt_build.py"], "limitations": ["Intranet 4-way real Rust Cargo run remains NOT_TESTED"]},
+    {"id": "RU-02", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_tt_build.py", "tests/test_batch_h_verified_done_recovery.py"]},
+    {"id": "RV-01", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_tt_coord_review.py", "tests/test_batch_k3_review_and_mailbox_chains.py", "tests/test_v16_batch_def_collab_memory_monitor.py"]},
+    {"id": "RV-02", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_batch_g_review_bridge.py"]},
+    {"id": "RV-03", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_batch_k3_review_and_mailbox_chains.py", "tests/test_v16_batch_c_policy_and_decisions.py"]},
+    {"id": "RV-04", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_v16_batch_def_collab_memory_monitor.py"]},
+    {"id": "ME-01", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_v16_batch_def_collab_memory_monitor.py"]},
+    {"id": "ME-02", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_context_pack_v2.py", "tests/test_batch_k3_review_and_mailbox_chains.py"]},
+    {"id": "ME-03", "offline": "OFFLINE_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_tt_coord_r5.py"]},
+    {"id": "MO-01", "offline": "INTEGRATION_PASS", "host": "HOST_PASS_STAGE1_PARTIAL", "evidence": ["tests/test_v16_batch_def_collab_memory_monitor.py", "tests/test_batch_j_monitor_e2e.py"], "limitations": ["4 Chief + 1 Monitor live verification pending Stage 2"]},
+    {"id": "MO-02", "offline": "INTEGRATION_PASS", "host": "HOST_PASS_STAGE1", "evidence": ["tests/test_batch_c_monitor_panel.py", "tests/test_v16_batch_def_collab_memory_monitor.py"]},
+    {"id": "MO-03", "offline": "OFFLINE_PASS", "host": "NOT_TESTED", "evidence": ["tests/test_batch_f_superhao_adapter.py"], "limitations": ["Live WezTerm/PD-Terminal pane integration NOT_TESTED"]}
+  ],
+  "stage2_intranet_not_tested": [
+    "S2-A: 4 live OpenCode 2.5.0 Chiefs + 1 Monitor + real subagent dispatch (Builder, Verifier, DE, read-only expert) verifying registered_verified_chiefs=4",
+    "S2-B: 4 linked Git worktrees parallel writes + live THINKTANK_AUTO_COORD_CLAIM=1",
+    "S2-C: Live cross-Chief member/session mailbox handoff & recovery execution bridge",
+    "S2-D/E: Live operator-authorized Decision Policy activation, real DE L2 decision & live human correction",
+    "S2-F: Intranet 4-way Cargo compilation & sccache A/B",
+    "S2-G: Live Monitor continuous refresh & post-compaction Context Pack recovery",
+    "§13.1: Live Baseline vs Treatment autonomy comparison experiment on real DeepSeek Flash model"
+  ]
+}
