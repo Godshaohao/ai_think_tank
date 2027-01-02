@@ -25,6 +25,7 @@ from .store import (
     sha256_bytes,
     stable_id,
     utc_now,
+    validate_runtime_source_path,
     write_tx,
 )
 
@@ -192,7 +193,7 @@ def _resolve_source(con, project_id, source_kind, *, source_id=None, source_path
 def _open_bound_file(src, wt, path=None):
     target = Path(path) if path is not None else Path(src['canonical_path'])
     if wt is not None:
-        assert_no_symlink_components(wt['canonical_root'], target)
+        validate_runtime_source_path(wt['canonical_root'], target)
     else:
         require(not target.is_symlink(), f'symlink refused: {target}')
     fd, st = open_regular_nofollow(target)
@@ -706,6 +707,22 @@ def import_task_guard(home, project_id, source_path=None, *, source_id=None, sou
         con.close()
 
 
+_DISPATCH_STATE_RANK = {
+    'UNKNOWN': 0,
+    'PLANNED': 10,
+    'DISPATCHING': 20,
+    'DISPATCHED': 30,
+    'RUNNING': 40,
+    'DISPATCH_UNKNOWN': 45,
+    'DISPATCH_FAILED': 50,
+    'COMPLETED': 60,
+}
+
+
+def _dispatch_state_rank(state):
+    return _DISPATCH_STATE_RANK.get(str(state or 'UNKNOWN').upper(), 0)
+
+
 def import_dispatch_ledger(home, project_id, source_path=None, *, source_id=None, source_name=None):
     pid = stable_id(project_id, 'project_id')
     con = connect(home, readonly=False)
@@ -735,6 +752,8 @@ def import_dispatch_ledger(home, project_id, source_path=None, *, source_id=None
             seen_tasks = set()
             count = 0
             attempts_recorded = 0
+            regressed_skipped = 0
+            conflicts = []
             for did, d in data['dispatches'].items():
                 if not isinstance(d, dict):
                     continue
@@ -744,6 +763,65 @@ def import_dispatch_ledger(home, project_id, source_path=None, *, source_id=None
                 d_sha = sha256_bytes(json.dumps(d, sort_keys=True).encode('utf-8'))
                 st_val = str(d.get('state') or 'UNKNOWN')
                 att_no = int(d.get('attempts') or 1) if str(d.get('attempts') or '').isdigit() else 1
+                parent_s = d.get('parent_session_id')
+                child_s = d.get('child_session_id')
+                agent_s = d.get('agent')
+                goal_s = d.get('goal_id')
+
+                # DISP-03: Detect cross-source (dispatch_id, attempt_no) identity/state conflict rather than silently merging!
+                other_rows = c.execute(
+                    'SELECT source_id, task_id, goal_id, parent_session_id, child_session_id, agent, state '
+                    'FROM dispatch_attempts WHERE project_id=? AND dispatch_id=? AND attempt_no=? AND source_id<>?',
+                    (pid, did_s, att_no, sid),
+                ).fetchall()
+                cross_conflict = False
+                for orow in other_rows:
+                    if (
+                        (orow['child_session_id'] and child_s and orow['child_session_id'] != child_s)
+                        or (orow['parent_session_id'] and parent_s and orow['parent_session_id'] != parent_s)
+                        or (orow['agent'] and agent_s and orow['agent'] != agent_s)
+                        or (orow['task_id'] and tid and orow['task_id'] != tid)
+                        or (orow['goal_id'] and goal_s and orow['goal_id'] != goal_s)
+                    ):
+                        cross_conflict = True
+                        conflicts.append({
+                            'code': 'DISPATCH_CROSS_SOURCE_CONFLICT',
+                            'dispatch_id': did_s,
+                            'attempt_no': att_no,
+                            'source_id': sid,
+                            'conflicting_source_id': orow['source_id'],
+                        })
+                        break
+                if cross_conflict:
+                    continue
+
+                # DISP-02: Enforce monotonic state progression and immutable child_session_id for the same attempt!
+                existing = c.execute(
+                    'SELECT child_session_id, state, last_error, payload_sha256, parent_session_id, agent, task_id '
+                    'FROM dispatch_attempts WHERE project_id=? AND source_id=? AND dispatch_id=? AND attempt_no=?',
+                    (pid, sid, did_s, att_no),
+                ).fetchone()
+                eff_state = st_val
+                eff_child = child_s
+                eff_err = str(d['last_error'])[:256] if d.get('last_error') else None
+                eff_sha = d_sha
+                if existing:
+                    if existing['child_session_id'] and child_s and existing['child_session_id'] != child_s:
+                        conflicts.append({
+                            'code': 'DISPATCH_CHILD_SESSION_CONFLICT',
+                            'dispatch_id': did_s,
+                            'attempt_no': att_no,
+                            'existing_child': existing['child_session_id'],
+                            'incoming_child': child_s,
+                        })
+                        continue
+                    eff_child = existing['child_session_id'] or child_s
+                    if _dispatch_state_rank(st_val) < _dispatch_state_rank(existing['state']):
+                        # Refuse to regress terminal/higher-rank state from a stale snapshot!
+                        eff_state = existing['state']
+                        eff_err = existing['last_error']
+                        eff_sha = existing['payload_sha256']
+                        regressed_skipped += 1
 
                 # Preserve dispatch attempt history (P0R-02).
                 c.execute(
@@ -751,12 +829,11 @@ def import_dispatch_ledger(home, project_id, source_path=None, *, source_id=None
                     'task_id, goal_id, parent_session_id, child_session_id, agent, state, last_error, '
                     'observed_at, payload_sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
                     'ON CONFLICT(project_id, source_id, dispatch_id, attempt_no) DO UPDATE SET '
-                    'child_session_id=COALESCE(excluded.child_session_id, dispatch_attempts.child_session_id), '
+                    'child_session_id=COALESCE(dispatch_attempts.child_session_id, excluded.child_session_id), '
                     'state=excluded.state, last_error=excluded.last_error, '
                     'observed_at=excluded.observed_at, payload_sha256=excluded.payload_sha256',
-                    (pid, sid, did_s, att_no, tid, d.get('goal_id'), d.get('parent_session_id'),
-                     d.get('child_session_id'), d.get('agent'), st_val,
-                     str(d['last_error'])[:256] if d.get('last_error') else None, now, d_sha),
+                    (pid, sid, did_s, att_no, tid, goal_s, parent_s,
+                     eff_child, agent_s, eff_state, eff_err, now, eff_sha),
                 )
                 attempts_recorded += 1
 
@@ -768,15 +845,15 @@ def import_dispatch_ledger(home, project_id, source_path=None, *, source_id=None
                     'VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?) '
                     'ON CONFLICT(project_id, source_id, task_id) DO UPDATE SET '
                     'worktree_id=excluded.worktree_id, goal_id=excluded.goal_id, '
-                    'owner_role=excluded.owner_role, owner_session=excluded.owner_session, '
+                    'owner_role=excluded.owner_role, owner_session=COALESCE(task_projection.owner_session, excluded.owner_session), '
                     'delegated_by=excluded.delegated_by, state=excluded.state, '
                     'dispatch_state=excluded.dispatch_state, row_state=excluded.row_state, '
                     'snapshot_generation=excluded.snapshot_generation, source_name=excluded.source_name, '
                     'source_version=excluded.source_version, observed_at=excluded.observed_at, '
                     'payload_sha256=excluded.payload_sha256',
-                    (pid, sid, tid, wt_id, d.get('goal_id'), d.get('agent'), d.get('child_session_id'),
-                     d.get('parent_session_id'), st_val, st_val, 'ACTIVE', snap_gen,
-                     sname, str(data.get('version', 'unknown')), now, d_sha),
+                    (pid, sid, tid, wt_id, goal_s, agent_s, eff_child,
+                     parent_s, eff_state, eff_state, 'ACTIVE', snap_gen,
+                     sname, str(data.get('version', 'unknown')), now, eff_sha),
                 )
                 count += 1
 
@@ -793,12 +870,15 @@ def import_dispatch_ledger(home, project_id, source_path=None, *, source_id=None
                     )
                     stale_tasks += 1
 
+            cursor_status = 'DEGRADED' if conflicts else 'OK'
+            conflict_flag = 1 if conflicts else 0
+            last_err = json.dumps(conflicts[:5], sort_keys=True) if conflicts else None
             c.execute(
                 'INSERT INTO import_cursors(project_id, source_id, source_name, source_path, source_dev, '
                 'source_inode, generation, snapshot_generation, cursor_revision, byte_offset, last_sha256, '
                 'prefix_sha256, block_anchors_json, imported_count, error_count, partial_tail_bytes, '
                 'conflict_flag, status, last_error, updated_at) '
-                'VALUES (?, ?, ?, ?, ?, ?, 1, ?, 1, ?, ?, ?, NULL, ?, 0, 0, 0, ?, NULL, ?) '
+                'VALUES (?, ?, ?, ?, ?, ?, 1, ?, 1, ?, ?, ?, NULL, ?, ?, 0, ?, ?, ?, ?) '
                 'ON CONFLICT(project_id, source_id) DO UPDATE SET '
                 'source_name=excluded.source_name, source_path=excluded.source_path, '
                 'source_dev=excluded.source_dev, source_inode=excluded.source_inode, '
@@ -806,13 +886,15 @@ def import_dispatch_ledger(home, project_id, source_path=None, *, source_id=None
                 'cursor_revision=import_cursors.cursor_revision+1, '
                 'byte_offset=excluded.byte_offset, last_sha256=excluded.last_sha256, '
                 'prefix_sha256=excluded.prefix_sha256, imported_count=excluded.imported_count, '
-                'status=excluded.status, updated_at=excluded.updated_at',
+                'error_count=excluded.error_count, conflict_flag=excluded.conflict_flag, '
+                'status=excluded.status, last_error=excluded.last_error, updated_at=excluded.updated_at',
                 (pid, sid, sname, str(target), st.st_dev, st.st_ino, snap_gen,
-                 st.st_size, file_sha, file_sha, count, 'OK', now),
+                 st.st_size, file_sha, file_sha, count, len(conflicts), conflict_flag, cursor_status, last_err, now),
             )
-            return dict(status='OK', project_id=pid, source_id=sid, source_name=sname,
+            return dict(status=cursor_status, project_id=pid, source_id=sid, source_name=sname,
                         snapshot_generation=snap_gen, dispatches_upserted=count,
-                        attempts_recorded=attempts_recorded, tasks_marked_not_observed=stale_tasks,
+                        attempts_recorded=attempts_recorded, regressed_skipped=regressed_skipped,
+                        conflicts=conflicts, tasks_marked_not_observed=stale_tasks,
                         source_sha256=file_sha, authority='legacy_read_only')
 
         return write_tx(con, op)

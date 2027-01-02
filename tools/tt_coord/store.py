@@ -20,7 +20,7 @@ import uuid
 from tt_build.project import digest, ident, require
 from tt_build.state import local, private
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 SCHEMA_PATH = Path(__file__).resolve().parent / 'schema.sql'
 DB_FILENAME = 'coord.sqlite'
 DEFAULT_BUSY_TIMEOUT_MS = 5000
@@ -702,6 +702,27 @@ def open_regular_nofollow(path):
         raise
 
 
+def validate_runtime_source_path(wt_root, raw_p):
+    """Validate source path is strictly inside either the bound worktree root OR private local TT_STATE_HOME."""
+    try:
+        assert_no_symlink_components(wt_root, raw_p)
+        return
+    except ValueError:
+        pass
+    state_home_env = os.environ.get('TT_STATE_HOME', '').strip()
+    if state_home_env:
+        sh = Path(state_home_env)
+        if sh.is_absolute() and str(sh) == str(sh.resolve(strict=False)) and sh.is_dir() and not sh.is_symlink():
+            try:
+                private(sh)
+                local(sh)
+                assert_no_symlink_components(sh, raw_p)
+                return
+            except ValueError:
+                pass
+    raise ValueError(f'source path {raw_p} escapes bound root {wt_root}')
+
+
 def register_source(home, project_id, path, source_kind, *, worktree_id=None, source_id=None,
                     alias=None, host_instance_id=None, registered_by='operator'):
     """Register a trusted source bound to project_id (and worktree_id for workspace sources) (P0R-02/03)."""
@@ -749,9 +770,9 @@ def register_source(home, project_id, path, source_kind, *, worktree_id=None, so
                     (pid, bound_wt_id),
                 ).fetchone()
                 require(wt is not None, 'unknown worktree_id for project')
-                assert_no_symlink_components(wt['canonical_root'], raw_p)
+                validate_runtime_source_path(wt['canonical_root'], raw_p)
                 canon = raw_p.resolve(strict=True)
-                assert_no_symlink_components(wt['canonical_root'], canon)
+                validate_runtime_source_path(wt['canonical_root'], canon)
                 require(str(canon) == str(raw_p), f'require canonical path (got {raw_p}, resolved {canon})')
                 fd, st = open_regular_nofollow(canon)
                 os.close(fd)

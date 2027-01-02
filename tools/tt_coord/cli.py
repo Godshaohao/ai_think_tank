@@ -49,6 +49,11 @@ from .policy import (
     evaluate_decision_route,
     revoke_decision_policy,
 )
+from .proposals import (
+    capture_decision_proposal,
+    get_decision_proposal,
+    list_decision_proposals,
+)
 from .recovery import (
     approve_recovery_request,
     create_recovery_request,
@@ -246,6 +251,32 @@ def parse_coord_args(argv):
     dr.add_argument('--authorization', default=None)
     dr.add_argument('--workspace', default=None)
     dr.add_argument('--notify-chief', action='append', default=[])
+
+    # v1.6.3 Immutable Decision Proposals (captured from completed DE output)
+    pr = actions.add_parser('proposal', allow_abbrev=False)
+    pr.add_argument('sub', choices=['capture', 'list', 'show'])
+    pr.add_argument('--project', required=True)
+    pr.add_argument('--proposal-id', default=None)
+    pr.add_argument('--decision-id', default=None)
+    pr.add_argument('--status', default=None)
+    pr.add_argument('--limit', type=int, default=50)
+    pr.add_argument('--raw-output-file', default=None)
+    pr.add_argument('--raw-output-stdin', action='store_true', default=False)
+    pr.add_argument('--parent-session', default=None)
+    pr.add_argument('--decider-session', default=None)
+    pr.add_argument('--dispatch-id', default=None)
+    pr.add_argument('--attempt-no', type=int, default=1)
+    pr.add_argument('--host-instance-id', default=None)
+    pr.add_argument('--call-id', default=None)
+    pr.add_argument('--goal', default=None)
+    pr.add_argument('--task', default=None)
+    pr.add_argument('--worktree-id', default=None)
+    pr.add_argument('--scope-level', choices=['project', 'goal', 'task'], default=None)
+    pr.add_argument('--scope-ref', default=None)
+    pr.add_argument('--candidate-ref', default=None)
+    pr.add_argument('--completion-status', default='COMPLETED')
+    pr.add_argument('--raw-evidence-path', default=None)
+    pr.add_argument('--captured-by', default='runtime_hook')
 
     # v1.6 Operator-authorized Decision Policy (3 orthogonal variables: autonomy, risk_appetite, architecture.priority)
     pl = actions.add_parser('policy', allow_abbrev=False)
@@ -796,6 +827,46 @@ def run_coord_cli(argv):
                 result = list_objections(
                     home, args.project, open_only=args.open_only,
                     severity=args.severity, limit=args.limit,
+                )
+        elif args.action == 'proposal':
+            if args.sub == 'capture':
+                if not args.parent_session or not args.decider_session:
+                    raise ValueError('proposal capture requires --parent-session and --decider-session')
+                if args.raw_output_file:
+                    with open(args.raw_output_file, 'r', encoding='utf-8') as fh:
+                        raw_out = fh.read()
+                elif args.raw_output_stdin:
+                    import sys as _sys
+                    raw_out = _sys.stdin.read()
+                else:
+                    raise ValueError('proposal capture requires --raw-output-file or --raw-output-stdin')
+                result = capture_decision_proposal(
+                    home, args.project,
+                    raw_output=raw_out,
+                    parent_session_id=args.parent_session,
+                    decider_session=args.decider_session,
+                    dispatch_id=args.dispatch_id,
+                    attempt_no=args.attempt_no,
+                    host_instance_id=args.host_instance_id,
+                    call_id=args.call_id,
+                    goal_id=args.goal,
+                    task_id=args.task,
+                    worktree_id=args.worktree_id,
+                    scope_level=args.scope_level,
+                    scope_ref=args.scope_ref,
+                    candidate_ref=args.candidate_ref,
+                    completion_status=args.completion_status,
+                    raw_evidence_path=args.raw_evidence_path,
+                    captured_by=args.captured_by,
+                )
+            elif args.sub == 'show':
+                if not args.proposal_id:
+                    raise ValueError('proposal show requires --proposal-id')
+                result = get_decision_proposal(home, args.project, args.proposal_id)
+            else:
+                result = list_decision_proposals(
+                    home, args.project, decision_id=args.decision_id,
+                    status=args.status, limit=args.limit,
                 )
         elif args.action == 'mcp':
             serve_stdio(home, args.project, args.actor, args.role, mode=args.mode)

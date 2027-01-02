@@ -61,9 +61,9 @@ def migrate_v1_to_v2(home, *, backup_dir=None, _fault_after_copy=False):
         cur_ver = con.execute('PRAGMA user_version').fetchone()[0]
         if cur_ver == SCHEMA_VERSION:
             return dict(status='ALREADY_MIGRATED', schema_version=SCHEMA_VERSION, db=str(p))
-        if cur_ver in (2, 3, 4, 5):
+        if cur_ver in (2, 3, 4, 5, 6):
             return _migrate_additive_to_latest(con, p, from_ver=cur_ver, backup_dir=backup_dir)
-        require(cur_ver == 1, f'unsupported source schema user_version={cur_ver}; only v1/v2/v3/v4/v5 -> v{SCHEMA_VERSION} is supported')
+        require(cur_ver == 1, f'unsupported source schema user_version={cur_ver}; only v1..v6 -> v{SCHEMA_VERSION} is supported')
 
         backup_path = _backup_db(p, backup_dir=backup_dir)
         started_at = utc_now()
@@ -361,6 +361,8 @@ _V5_ADDITIVE_COLUMNS = (
     ('mailbox_recipients', 'recipient_kind', "TEXT NOT NULL DEFAULT 'session'"),
     ('mailbox_recipients', 'handler_session', 'TEXT'),
     ('mailbox_recipients', 'handler_epoch', 'INTEGER NOT NULL DEFAULT 0'),
+    # v1.6.3 Schema v7 additive columns
+    ('decision_refs', 'proposal_id', 'TEXT'),
 )
 
 

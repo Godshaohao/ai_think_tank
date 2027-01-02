@@ -13,6 +13,7 @@ import {createCoordClient,resolveGitWorktreeIdLocal} from './coord-client.mjs';
 import {createIdentityResolver,parseExtraAgents} from './identity-resolver.mjs';
 import {buildStaticEnvironmentSnapshot,renderEnvironmentContextPrompt,resolveCapabilityRoute} from './environment-context.mjs';
 import {createExplorationController} from './exploration-control.mjs';
+import {extractRawToolResultText,prevalidateDecisionProposal} from './proposal-capture.mjs';
 import {assessCodeModeCall,normalizeCodeModePolicy} from './code-mode.mjs';
 import {assessMonitorMode,assessSharedWorktreeConflict} from './ownership.mjs';
 import {loadAdapterConfig,setupTransportAdapter} from './transport/adapter.mjs';
@@ -353,6 +354,51 @@ export async function setupRuntime(ctx,{
   lastEventIngestAt=ts;
   return coord.importEvents(join(dir,'events.jsonl'),{worktreeId:effWorktreeId});
  };
+ const pendingDispatchSyncs=new Map();
+ const syncDispatchLedgerIfNeeded=({force=false,dispatchId=null,reason='lifecycle'}={})=>{
+  if(!dir||!coord?.enabled||chiefMode==='monitor'||typeof coord.importDispatch!=='function'){
+   return {status:'DISABLED'};
+  }
+  if(!dispatches){
+   emit({
+    kind:'dispatch_sync_result',
+    projectId:coord.projectId,
+    worktreeId:effWorktreeId??null,
+    hostInstanceId:hostId,
+    dispatchId:dispatchId??null,
+    status:'DISPATCH_LEDGER_DISABLED',
+    reason:'dispatch_guard_disabled',
+    nextAction:'enable_dispatch_observe_or_use_review_receipt',
+   });
+   return {status:'DISPATCH_LEDGER_DISABLED'};
+  }
+  const dispPath=join(dir,'dispatch-state.json');
+  const res=coord.importDispatch(dispPath,{worktreeId:effWorktreeId});
+  const ok=res?.status==='OK';
+  const key=dispatchId??'__all__';
+  if(ok){
+   pendingDispatchSyncs.delete(key);
+  }else if(force){
+   const prev=pendingDispatchSyncs.get(key)??{attempts:0};
+   pendingDispatchSyncs.set(key,{dispatchId,reason,attempts:prev.attempts+1,lastStatus:res?.status??'DEGRADED'});
+  }
+  const effectiveStatus=ok?'SYNCED':(res?.status==='DEGRADED'&&Array.isArray(res?.conflicts)&&res.conflicts.length?'DEGRADED':'DISPATCH_SYNC_PENDING');
+  emit({
+   kind:'dispatch_sync_result',
+   projectId:coord.projectId,
+   worktreeId:effWorktreeId??null,
+   hostInstanceId:hostId,
+   dispatchId:dispatchId??null,
+   status:effectiveStatus,
+   rawStatus:res?.status??'DEGRADED',
+   reason,
+   attemptsRecorded:res?.attempts_recorded??0,
+   regressedSkipped:res?.regressed_skipped??0,
+   conflictsCount:Array.isArray(res?.conflicts)?res.conflicts.length:0,
+   nextAction:ok?'ready_for_controlled_activation':'retry_same_dispatch_sync_do_not_redispatch_de',
+  });
+  return {...(res??{}),syncStatus:effectiveStatus};
+ };
  const hbTimer=(coord?.enabled&&heartbeatIntervalMs>0)?setInterval(()=>{
   if(abort.signal.aborted)return;
   for(const [sid,info] of liveSessions.entries()){
@@ -485,6 +531,8 @@ export async function setupRuntime(ctx,{
   if(!dispatches||typeof session!=='string'||!session)return;
   try{
    const taskId=ownership?.status?.()?.sessions?.[session]?.task_id??null;
+   let syncedAny=false;
+   let lastDid=null;
    for(const row of dispatches.list()){
     const matches=row.child_session_id===session||(taskId&&row.task_id===taskId&&row.child_session_id);
     if(!matches||row.state==='COMPLETED'||row.state===nextState)continue;
@@ -492,9 +540,16 @@ export async function setupRuntime(ctx,{
      dispatches.transition(row.dispatch_id,'RUNNING',{childSessionId:session,reason});
     }else if(nextState==='COMPLETED'&&['DISPATCHED','RUNNING','DISPATCH_UNKNOWN'].includes(row.state)){
      dispatches.transition(row.dispatch_id,'COMPLETED',{childSessionId:session,reason});
+     syncedAny=true;
+     lastDid=row.dispatch_id;
     }else if(nextState==='DISPATCH_FAILED'&&['DISPATCHED','RUNNING','DISPATCH_UNKNOWN'].includes(row.state)){
      dispatches.transition(row.dispatch_id,'DISPATCH_FAILED',{childSessionId:session,reason});
+     syncedAny=true;
+     lastDid=row.dispatch_id;
     }
+   }
+   if(syncedAny){
+    try{syncDispatchLedgerIfNeeded({force:true,dispatchId:lastDid,reason});}catch{}
    }
   }catch{ /* do not crash event stream on dispatch backfill error */ }
  };
@@ -687,7 +742,7 @@ export async function setupRuntime(ctx,{
    if(!parentSessionId||!targetAgent){reject('DISPATCH_IDENTITY_UNAVAILABLE');return;}
    if(String(callHostId)!==hostId){reject('DISPATCH_HOST_MISMATCH');return;}
    // A trusted Goal predeclares its task. A host tool need not accept extra Task ID fields.
-   const ownerState=ownership.status();
+   const ownerState=ownership?.status?.()??{sessions:{},tasks:{}};
    const parentRec=Object.hasOwn(ownerState.sessions,parentSessionId)?ownerState.sessions[parentSessionId]:null;
    const parentGoal=parentRec?.goal_id??null;
    const owned=Object.values(ownerState.tasks);
@@ -748,7 +803,7 @@ export async function setupRuntime(ctx,{
    );
    if(related){reject('DUPLICATE_DISPATCH_BLOCKED');return;}
    try{
-    if(!prepared)ownership.declareOwner(taskId,{parentSession:parentSessionId,role:targetAgent,
+    if(!prepared&&ownership)ownership.declareOwner(taskId,{parentSession:parentSessionId,role:targetAgent,
      planVersion:1,dispatchId,goalId:resolvedGoal});
     if(!existing)dispatches.plan({dispatchId,goalId:resolvedGoal,
      taskId,parentSessionId,agent:targetAgent});
@@ -795,6 +850,7 @@ export async function setupRuntime(ctx,{
     }
    }
   }
+  let capturedDispatchEntry=null;
   if(dispatches&&['subagent','task'].includes(e.tool)){
    const parentSessionId=e.sessionID??null;
    const targetAgent=e.input?.agent??e.input?.subagent_type??e.input?.role??'';
@@ -814,6 +870,7 @@ export async function setupRuntime(ctx,{
      emit({kind:'dispatch_reconcile',code:'DISPATCH_IDENTITY_MISMATCH',session:parentSessionId,dispatchId:entry.dispatchId,hostInstanceId:afterHostId});
     }else{
      inflightDispatches.delete(inflightKey);
+     capturedDispatchEntry=entry;
      const childId=e.result?.metadata?.sessionID??e.result?.metadata?.sessionId??e.result?.sessionID??null;
      const record=dispatches.get(entry.dispatchId);
      try{
@@ -821,20 +878,137 @@ export async function setupRuntime(ctx,{
        if(record)dispatches.transition(entry.dispatchId,'DISPATCH_UNKNOWN',{reason:'receipt_identity_mismatch'});
        emit({kind:'dispatch_reconcile',code:'DISPATCH_IDENTITY_MISMATCH',session:parentSessionId,dispatchId:entry.dispatchId,hostInstanceId:hostId});
       }else if(e.status==='completed'&&childId){
-       ownership.bindOwner(record.task_id,{parentSession:record.parent_session_id,session:childId,
+       if(ownership)ownership.bindOwner(record.task_id,{parentSession:record.parent_session_id,session:childId,
         role:record.agent,dispatchId:entry.dispatchId});
        if(!['RUNNING','COMPLETED'].includes(record.state)){
         dispatches.transition(entry.dispatchId,'DISPATCHED',{childSessionId:childId});
        }
+       const deRawForDone=String(targetAgent).trim().toLowerCase()==='decision-expert'?extractRawToolResultText(e.result):null;
        if(completedSessions.has(childId)){
         dispatches.transition(entry.dispatchId,'COMPLETED',{childSessionId:childId,reason:'child_already_succeeded'});
+        try{syncDispatchLedgerIfNeeded({force:true,dispatchId:entry.dispatchId,reason:'child_already_succeeded'});}catch{}
        }else if(failedSessions.has(childId)&&!recovery?.available){
         dispatches.transition(entry.dispatchId,'DISPATCH_FAILED',{childSessionId:childId,reason:'child_already_failed'});
+        try{syncDispatchLedgerIfNeeded({force:true,dispatchId:entry.dispatchId,reason:'child_already_failed'});}catch{}
+       }else if(deRawForDone&&!failedSessions.has(childId)){
+        dispatches.transition(entry.dispatchId,'COMPLETED',{childSessionId:childId,reason:'de_subagent_completed_with_result'});
+        try{syncDispatchLedgerIfNeeded({force:true,dispatchId:entry.dispatchId,reason:'de_subagent_completed_with_result'});}catch{}
        }
       }else dispatches.transition(entry.dispatchId,'DISPATCH_UNKNOWN',{reason:'missing_confirmed_child'});
      }catch{
       try{dispatches.transition(entry.dispatchId,'DISPATCH_UNKNOWN',{reason:'ownership_receipt_invalid'});}catch{}
       emit({kind:'dispatch_reconcile',code:'DISPATCH_OWNERSHIP_UNAVAILABLE',dispatchId:entry.dispatchId,hostInstanceId:hostId});
+     }
+    }
+   }
+  }
+  // v1.6.3 P0-B: Capture immutable Decision Expert DECISION_PROPOSAL BEFORE generic output clipping!
+  if(coord?.enabled&&chiefMode!=='monitor'&&['subagent','task'].includes(e.tool)){
+   const targetAgent=String(e.input?.agent??e.input?.subagent_type??e.input?.role??'').trim().toLowerCase();
+   if(targetAgent==='decision-expert'){
+    const parentSessionId=e.sessionID??null;
+    const childId=e.result?.metadata?.sessionID??e.result?.metadata?.sessionId??e.result?.sessionID??null;
+    const callKey=e.callID??e.callId??e.toolCallID??e.toolCallId??e.id??null;
+    const rawText=extractRawToolResultText(e.result);
+    if(!dispatches){
+     emit({
+      kind:'dispatch_sync_result',
+      projectId:coord.projectId,
+      worktreeId:effWorktreeId??null,
+      hostInstanceId:hostId,
+      dispatchId:null,
+      status:'DISPATCH_LEDGER_DISABLED',
+      reason:'dispatch_guard_disabled',
+      nextAction:'enable_dispatch_observe_or_use_review_receipt',
+     });
+    }
+    if(e.status!=='completed'||!childId||failedSessions.has(childId)){
+     emit({
+      kind:'decision_proposal_captured',
+      projectId:coord.projectId,
+      worktreeId:effWorktreeId??null,
+      hostInstanceId:hostId,
+      parentSession:parentSessionId,
+      childSession:childId,
+      dispatchId:capturedDispatchEntry?.dispatchId??null,
+      status:'REJECTED',
+      reasonCode:'DE_NOT_COMPLETED',
+      nextAction:'inspect_de_failure_do_not_activate',
+     });
+    }else{
+     const pre=prevalidateDecisionProposal(rawText);
+     if(!pre.ok){
+      emit({
+       kind:'decision_proposal_captured',
+       projectId:coord.projectId,
+       worktreeId:effWorktreeId??null,
+       hostInstanceId:hostId,
+       parentSession:parentSessionId,
+       childSession:childId,
+       dispatchId:capturedDispatchEntry?.dispatchId??null,
+       status:'REJECTED',
+       reasonCode:pre.code,
+       detail:pre.detail,
+       rawDigest:pre.rawDigest??null,
+       nextAction:'bounded_single_format_correction_or_manual_review',
+      });
+     }else{
+      let rawEvidencePath=null;
+      if(dir){
+       try{
+        const evName=`proposal-${pre.rawDigest.slice(0,16)}.raw.txt`;
+        const evPath=join(dir,evName);
+        try{writeEvidence(evPath,rawText,{flag:'wx',mode:0o600});}catch(wErr){if(wErr?.code!=='EEXIST')throw wErr;}
+        rawEvidencePath=evPath;
+       }catch{rawEvidencePath=null;}
+      }
+      const scope=sessionScopeFor(parentSessionId);
+      const goalId=typeof e.input?.goal_id==='string'&&e.input.goal_id?e.input.goal_id:scope.goalId;
+      const taskId=capturedDispatchEntry?.taskId??(typeof e.input?.task_id==='string'&&e.input.task_id?e.input.task_id:scope.taskId);
+      const candidateRef=typeof e.input?.candidate_ref==='string'&&e.input.candidate_ref?e.input.candidate_ref:null;
+      const capRes=typeof coord.captureProposal==='function'?coord.captureProposal({
+       rawOutput:rawText,
+       parentSessionId,
+       deciderSession:childId,
+       dispatchId:capturedDispatchEntry?.dispatchId??null,
+       attemptNo:capturedDispatchEntry?.attempt??1,
+       callId:callKey??null,
+       goalId,
+       taskId,
+       worktreeId:effWorktreeId,
+       candidateRef,
+       completionStatus:'COMPLETED',
+       rawEvidencePath,
+       capturedBy:'runtime_hook',
+      }):{status:'DISABLED'};
+      const capturedProp=capRes?.proposal??null;
+      const capOk=['CAPTURED','IDEMPOTENT_REPLAY'].includes(capRes?.status);
+      emit({
+       kind:'decision_proposal_captured',
+       projectId:coord.projectId,
+       worktreeId:effWorktreeId??null,
+       hostInstanceId:hostId,
+       parentSession:parentSessionId,
+       childSession:childId,
+       dispatchId:capturedDispatchEntry?.dispatchId??null,
+       attemptNo:capturedDispatchEntry?.attempt??1,
+       proposalId:capturedProp?.proposal_id??null,
+       decisionId:capturedProp?.decision_id??pre.proposal.decision_id,
+       payloadDigest:capturedProp?.payload_digest??null,
+       rawDigest:pre.rawDigest,
+       rawEvidencePath,
+       status:capRes?.status??'DEGRADED',
+       reasonCode:capRes?.code??capturedProp?.reason_code??null,
+       nextAction:capOk?'request_controlled_activation_by_proposal_id':'inspect_proposal_rejection',
+      });
+      if(capOk&&capturedProp?.proposal_id&&e.result){
+       const footer=`\n[ThinkTank Proposal Captured | proposal_id=${capturedProp.proposal_id} | decision_id=${capturedProp.decision_id}@r${capturedProp.requested_revision} | status=${capRes.status} | dispatch_id=${capturedProp.dispatch_id??'none'} | submit=tt coord decision-ref submit --project ${coord.projectId} --proposal-id ${capturedProp.proposal_id}]`;
+       if(typeof e.result.content==='string'){
+        e.result={...e.result,content:e.result.content+footer};
+       }else if(Array.isArray(e.result.content)){
+        e.result={...e.result,content:[...e.result.content,{type:'text',text:footer}]};
+       }
+      }
      }
     }
    }

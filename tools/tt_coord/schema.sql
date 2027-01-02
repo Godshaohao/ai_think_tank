@@ -1,7 +1,7 @@
 -- Canonical SQLite schema for AI Think Tank Coordination Runtime (R2.1–R6 + P5 + v1.4/v1.5/v1.6: Schema v6).
 -- Shared contract for current Python stdlib implementation and future Rust (rusqlite/sqlx-sqlite) port.
 -- Local filesystem ONLY (WAL mode). Do NOT place on NFS or network filesystems.
--- PRAGMA user_version = 6
+-- PRAGMA user_version = 7
 
 PRAGMA foreign_keys = ON;
 
@@ -286,6 +286,7 @@ CREATE TABLE IF NOT EXISTS decision_refs (
     decider_session TEXT,
     decider_role TEXT,
     decider_role_revision INTEGER,
+    proposal_id TEXT,
     approval_ref TEXT,
     approver TEXT,
     principal TEXT,
@@ -601,3 +602,55 @@ CREATE INDEX IF NOT EXISTS idx_agents_member ON agents(project_id, member_id);
 CREATE INDEX IF NOT EXISTS idx_members_proj ON members(project_id, status);
 CREATE INDEX IF NOT EXISTS idx_member_bindings_session ON member_bindings(project_id, agent_instance_id);
 CREATE INDEX IF NOT EXISTS idx_decision_policies_proj ON decision_policies(project_id, status, policy_id, policy_revision);
+
+-- v1.6.3 Schema v7: Immutable runtime-captured Decision Proposals with trusted provenance
+CREATE TABLE IF NOT EXISTS decision_proposals (
+    project_id TEXT NOT NULL,
+    proposal_id TEXT NOT NULL,
+    decision_id TEXT NOT NULL,
+    requested_revision INTEGER NOT NULL DEFAULT 1,
+    scope_level TEXT NOT NULL DEFAULT 'goal',
+    scope_ref TEXT NOT NULL,
+    goal_id TEXT,
+    task_id TEXT,
+    worktree_id TEXT,
+    candidate_ref TEXT,
+    operation TEXT NOT NULL,
+    selected TEXT NOT NULL,
+    decision_summary TEXT NOT NULL,
+    alternative TEXT,
+    crux TEXT,
+    flip_conditions_json TEXT NOT NULL DEFAULT '[]',
+    residual_risks_json TEXT NOT NULL DEFAULT '[]',
+    evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+    proposal_json TEXT NOT NULL,
+    payload_digest TEXT NOT NULL,
+    raw_digest TEXT NOT NULL,
+    raw_evidence_path TEXT,
+    parent_session_id TEXT NOT NULL,
+    decider_session TEXT NOT NULL,
+    decider_role TEXT NOT NULL,
+    decider_role_revision INTEGER NOT NULL DEFAULT 0,
+    decider_activation_epoch INTEGER NOT NULL DEFAULT 1,
+    dispatch_id TEXT,
+    attempt_no INTEGER NOT NULL DEFAULT 1,
+    host_instance_id TEXT,
+    call_id TEXT,
+    policy_id TEXT,
+    policy_revision INTEGER,
+    policy_digest TEXT,
+    completion_status TEXT NOT NULL DEFAULT 'COMPLETED',
+    status TEXT NOT NULL DEFAULT 'CAPTURED',
+    captured_by TEXT NOT NULL DEFAULT 'runtime_hook',
+    captured_at TEXT NOT NULL,
+    activated_decision_rev INTEGER,
+    activated_approval_ref TEXT,
+    reason_code TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, proposal_id),
+    FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE RESTRICT
+);
+
+CREATE INDEX IF NOT EXISTS idx_decision_proposals_proj ON decision_proposals(project_id, status, captured_at);
+CREATE INDEX IF NOT EXISTS idx_decision_proposals_dec ON decision_proposals(project_id, decision_id, requested_revision);
+CREATE INDEX IF NOT EXISTS idx_decision_proposals_disp ON decision_proposals(project_id, dispatch_id, attempt_no);

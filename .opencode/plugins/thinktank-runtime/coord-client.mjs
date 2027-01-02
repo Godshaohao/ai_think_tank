@@ -2,7 +2,8 @@
 // Calls the single Python `tools/tt coord` domain API (never writes SQLite directly from Node).
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {existsSync, realpathSync, statSync} from 'node:fs';
+import {existsSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
 import {dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
@@ -75,6 +76,7 @@ export function createCoordClient({
   const enabled = Boolean(coordHome && projectId && existsSync(ttPath));
   const registeredSessions = new Map();
   const registeredEventSources = new Map();
+  const registeredDispatchSources = new Map();
   const latenciesMs = [];
   let totalCalls = 0;
   let totalMs = 0;
@@ -376,6 +378,97 @@ export function createCoordClient({
       if (sid) args.push('--source-id', String(sid));
       if (sourceName) args.push('--source-name', String(sourceName));
       return invoke(args, {mutate: false});
+    },
+
+    importDispatch(sourcePath, {sourceId = null, sourceName = null, worktreeId = null} = {}) {
+      if (!enabled || !sourcePath || !existsSync(sourcePath)) return {status: 'DISABLED'};
+      let sid = sourceId ?? registeredDispatchSources.get(sourcePath) ?? null;
+      if (!sid) {
+        const regArgs = ['register-source', '--project', projectId, '--kind', 'dispatch_state', '--path', String(sourcePath)];
+        if (worktreeId) regArgs.push('--worktree-id', String(worktreeId));
+        if (hostInstanceId) regArgs.push('--host-instance-id', String(hostInstanceId));
+        const regRes = invoke(regArgs, {mutate: false});
+        if (regRes?.source?.source_id) {
+          sid = regRes.source.source_id;
+          registeredDispatchSources.set(sourcePath, sid);
+        }
+      }
+      const args = ['import', '--project', projectId, '--kind', 'dispatch', '--source', String(sourcePath)];
+      if (sid) args.push('--source-id', String(sid));
+      if (sourceName) args.push('--source-name', String(sourceName));
+      return invoke(args, {mutate: true});
+    },
+
+    captureProposal({
+      rawOutput,
+      parentSessionId,
+      deciderSession,
+      dispatchId = null,
+      attemptNo = 1,
+      callId = null,
+      goalId = null,
+      taskId = null,
+      worktreeId = null,
+      scopeLevel = null,
+      scopeRef = null,
+      candidateRef = null,
+      completionStatus = 'COMPLETED',
+      rawEvidencePath = null,
+      capturedBy = 'runtime_hook',
+    } = {}) {
+      if (!enabled || !parentSessionId || !deciderSession || typeof rawOutput !== 'string') {
+        return {status: 'DISABLED'};
+      }
+      let tmpDir = null;
+      try {
+        tmpDir = mkdtempSync(join(tmpdir(), 'tt-prop-'));
+        const tmpFile = join(tmpDir, 'proposal.raw.txt');
+        writeFileSync(tmpFile, rawOutput, {mode: 0o600, encoding: 'utf8'});
+        const args = [
+          'proposal', 'capture', '--project', projectId,
+          '--raw-output-file', tmpFile,
+          '--parent-session', String(parentSessionId),
+          '--decider-session', String(deciderSession),
+          '--attempt-no', String(attemptNo || 1),
+          '--completion-status', String(completionStatus || 'COMPLETED'),
+          '--captured-by', String(capturedBy || 'runtime_hook'),
+        ];
+        if (dispatchId) args.push('--dispatch-id', String(dispatchId));
+        if (hostInstanceId) args.push('--host-instance-id', String(hostInstanceId));
+        if (callId) args.push('--call-id', String(callId));
+        if (goalId) args.push('--goal', String(goalId));
+        if (taskId) args.push('--task', String(taskId));
+        if (worktreeId) args.push('--worktree-id', String(worktreeId));
+        if (scopeLevel) args.push('--scope-level', String(scopeLevel));
+        if (scopeRef) args.push('--scope-ref', String(scopeRef));
+        if (candidateRef) args.push('--candidate-ref', String(candidateRef));
+        if (rawEvidencePath) args.push('--raw-evidence-path', String(rawEvidencePath));
+        return invoke(args, {mutate: true});
+      } finally {
+        if (tmpDir) {
+          try { rmSync(tmpDir, {recursive: true, force: true}); } catch {}
+        }
+      }
+    },
+
+    submitProposal({
+      proposalId,
+      expectedRevision = null,
+      submitterSession = null,
+      idempotencyKey = null,
+      workspace = null,
+      authorization = null,
+      notifyChiefs = [],
+    } = {}) {
+      if (!enabled || !proposalId) return {status: 'DISABLED'};
+      const args = ['decision-ref', 'submit', '--project', projectId, '--proposal-id', String(proposalId)];
+      if (expectedRevision != null) args.push('--expected-revision', String(expectedRevision));
+      if (submitterSession) args.push('--submitter-session', String(submitterSession));
+      if (idempotencyKey) args.push('--idempotency-key', String(idempotencyKey));
+      if (workspace) args.push('--workspace', String(workspace));
+      if (authorization) args.push('--authorization', String(authorization));
+      for (const ch of (notifyChiefs || [])) args.push('--notify-chief', String(ch));
+      return invoke(args, {mutate: true});
     },
 
     createRecoveryRequest({sessionId, failureCategory = 'PROVIDER_TRANSPORT_ERROR', recoveryMode = 'manual', goalId = null, taskId = null, ownerEpoch = 0, worktreeId = null, recoveryId = null} = {}) {
