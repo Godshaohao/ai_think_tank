@@ -99,11 +99,48 @@ def _compute_pack_body(c, pid, *, task_id=None, goal_id=None, scope_ref=None,
                 'depends_on': json.loads(row['depends_on_json']),
             }
 
-    # Paginated VERIFIED_HUMAN APPROVED decisions with actual decision summary & scope precedence (E1).
-    # Quarantined/unverified legacy rows are counted separately and NEVER injected as trusted decisions!
+    # Paginated VERIFIED_HUMAN + currently-ACTIVE POLICY_AUTHORIZED decisions with exact scope precedence (E1 / ME-01).
+    # Quarantined/unverified AND revoked/expired policy decisions are NEVER injected as active trusted constraints!
+    import datetime as _dt
+    now_utc = _dt.datetime.now(_dt.timezone.utc)
+
+    def _policy_is_live(p_row):
+        if p_row is None or p_row['status'] != 'ACTIVE':
+            return False
+        vu = p_row['valid_until']
+        if not vu:
+            return True
+        try:
+            s = vu[:-1] + '+00:00' if vu.endswith('Z') else vu
+            dt = _dt.datetime.fromisoformat(s)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=_dt.timezone.utc)
+            return dt.astimezone(_dt.timezone.utc) > now_utc
+        except ValueError:
+            return False
+
+    live_policy_keys = set()
+    active_policy_summary = None
+    for p_row in c.execute(
+        "SELECT policy_id, policy_revision, policy_digest, autonomy, risk_appetite, arch_priority, status, valid_until "
+        "FROM decision_policies WHERE project_id=? ORDER BY activated_at DESC, policy_revision DESC",
+        (pid,),
+    ).fetchall():
+        if _policy_is_live(p_row):
+            live_policy_keys.add((p_row['policy_id'], int(p_row['policy_revision']), p_row['policy_digest']))
+            if active_policy_summary is None:
+                active_policy_summary = {
+                    'policy_id': p_row['policy_id'],
+                    'policy_revision': int(p_row['policy_revision']),
+                    'autonomy': p_row['autonomy'],
+                    'risk_appetite': p_row['risk_appetite'],
+                    'arch_priority': p_row['arch_priority'],
+                    'status': 'ACTIVE',
+                }
+
     quarantined_decisions = c.execute(
         "SELECT COUNT(*) FROM decision_refs WHERE project_id=? AND status='APPROVED' "
-        "AND trust_status!='VERIFIED_HUMAN'",
+        "AND trust_status NOT IN ('VERIFIED_HUMAN', 'POLICY_AUTHORIZED')",
         (pid,),
     ).fetchone()[0]
     eff_goal = goal_id or (coord_task['goal_id'] if coord_task else None)
@@ -122,38 +159,40 @@ def _compute_pack_body(c, pid, *, task_id=None, goal_id=None, scope_ref=None,
             scope_clauses.append("(scope_level='goal' AND scope_ref=?)")
             scope_params.append(str(scope_ref))
         scope_sql = ' OR '.join(scope_clauses)
-        dec_total = c.execute(
-            f"SELECT COUNT(*) FROM decision_refs "
-            f"WHERE project_id=? AND status='APPROVED' AND trust_status='VERIFIED_HUMAN' AND ({scope_sql})",
-            (pid, *scope_params),
-        ).fetchone()[0]
-        dec_rows = c.execute(
-            f"SELECT decision_id, scope_level, scope_ref, revision, status, trust_status, approval_ref, "
-            f"approver, principal, decision_summary, evidence_refs_json, supersedes, content_sha256, authority_path "
+        raw_dec_rows = c.execute(
+            f"SELECT decision_id, scope_level, scope_ref, revision, status, trust_status, proof_kind, "
+            f"policy_id, policy_revision, policy_digest, decider_session, decider_role, decider_role_revision, "
+            f"approval_ref, approver, principal, decision_summary, evidence_refs_json, supersedes, "
+            f"content_sha256, authority_path "
             f"FROM decision_refs "
-            f"WHERE project_id=? AND status='APPROVED' AND trust_status='VERIFIED_HUMAN' AND ({scope_sql}) "
-            f"ORDER BY CASE scope_level WHEN 'task' THEN 0 WHEN 'goal' THEN 1 ELSE 2 END, revision DESC, decision_id "
-            f"LIMIT ? OFFSET ?",
-            (pid, *scope_params, lim, off),
+            f"WHERE project_id=? AND status='APPROVED' AND trust_status IN ('VERIFIED_HUMAN', 'POLICY_AUTHORIZED') AND ({scope_sql}) "
+            f"ORDER BY CASE scope_level WHEN 'task' THEN 0 WHEN 'goal' THEN 1 ELSE 2 END, revision DESC, decision_id",
+            (pid, *scope_params),
         ).fetchall()
     else:
-        dec_total = c.execute(
-            "SELECT COUNT(*) FROM decision_refs WHERE project_id=? AND status='APPROVED' AND trust_status='VERIFIED_HUMAN'",
+        raw_dec_rows = c.execute(
+            "SELECT decision_id, scope_level, scope_ref, revision, status, trust_status, proof_kind, "
+            "policy_id, policy_revision, policy_digest, decider_session, decider_role, decider_role_revision, "
+            "approval_ref, approver, principal, decision_summary, evidence_refs_json, supersedes, "
+            "content_sha256, authority_path "
+            "FROM decision_refs WHERE project_id=? AND status='APPROVED' AND trust_status IN ('VERIFIED_HUMAN', 'POLICY_AUTHORIZED') "
+            "ORDER BY CASE scope_level WHEN 'task' THEN 0 WHEN 'goal' THEN 1 ELSE 2 END, revision DESC, decision_id",
             (pid,),
-        ).fetchone()[0]
-        dec_rows = c.execute(
-            "SELECT decision_id, scope_level, scope_ref, revision, status, trust_status, approval_ref, "
-            "approver, principal, decision_summary, evidence_refs_json, supersedes, content_sha256, authority_path "
-            "FROM decision_refs WHERE project_id=? AND status='APPROVED' AND trust_status='VERIFIED_HUMAN' "
-            "ORDER BY CASE scope_level WHEN 'task' THEN 0 WHEN 'goal' THEN 1 ELSE 2 END, revision DESC, decision_id "
-            "LIMIT ? OFFSET ?",
-            (pid, lim, off),
         ).fetchall()
-    decisions = []
-    for r in dec_rows:
+
+    valid_decisions = []
+    inactive_policy_decisions = 0
+    for r in raw_dec_rows:
         d = dict(r)
+        if d['trust_status'] == 'POLICY_AUTHORIZED':
+            key = (d.get('policy_id'), int(d.get('policy_revision') or 0), d.get('policy_digest'))
+            if key not in live_policy_keys:
+                inactive_policy_decisions += 1
+                continue
         d['evidence_refs'] = json.loads(d.pop('evidence_refs_json') or '[]')
-        decisions.append(d)
+        valid_decisions.append(d)
+    dec_total = len(valid_decisions)
+    decisions = valid_decisions[off:off + lim]
 
     # Paginated OPEN/DEFERRED objections + exact blocking_count with exact goal token matching (no goal:G1 vs goal:G10 prefix collision!).
     all_open_objs = [dict(r) for r in c.execute(
@@ -233,6 +272,8 @@ def _compute_pack_body(c, pid, *, task_id=None, goal_id=None, scope_ref=None,
         'coord_task': coord_task,
         'blocking_count': blocking_count,
         'quarantined_decisions_count': quarantined_decisions,
+        'inactive_policy_decisions_count': inactive_policy_decisions,
+        'active_policy': active_policy_summary,
         'omitted_categories': omitted_categories,
         'pagination': pagination,
         'budget_insufficient_for_required': False,

@@ -27,6 +27,7 @@ from .mailbox import (
     OBJECTION_DISPOSITIONS,
     OBJECTION_SEVERITIES,
     ack_message,
+    claim_member_message_handler,
     flush_decision_outbox,
     inbox,
     list_blackboard,
@@ -291,11 +292,14 @@ def parse_coord_args(argv):
 
     # R4/v1.4 SQLite Mailbox & Blackboard (single authority; no file Mailbox dual-write)
     ml = actions.add_parser('mail', allow_abbrev=False)
-    ml.add_argument('sub', choices=['send', 'inbox', 'ack', 'thread', 'respond', 'blackboard-post', 'blackboard-list'])
+    ml.add_argument('sub', choices=['send', 'inbox', 'ack', 'thread', 'respond', 'claim-handler', 'blackboard-post', 'blackboard-list'])
     ml.add_argument('--project', required=True)
     ml.add_argument('--sender', default=None)
     ml.add_argument('--sender-role', default='chief')
     ml.add_argument('--to', action='append', default=[])
+    ml.add_argument('--recipient-kind', choices=['session', 'member'], default='session')
+    ml.add_argument('--member-id', default=None)
+    ml.add_argument('--handler-session', default=None)
     ml.add_argument('--kind', choices=list(MESSAGE_KINDS), default=None)
     ml.add_argument('--subject', default=None)
     ml.add_argument('--body', default=None)
@@ -708,6 +712,14 @@ def run_coord_cli(argv):
                     sender_instance=args.sender, sender_role=args.sender_role,
                     recipients=args.to, kind=args.kind, subject=args.subject, body=body_val,
                     thread_id=args.thread_id, message_id=args.message_id,
+                    recipient_kind=args.recipient_kind,
+                )
+            elif args.sub == 'claim-handler':
+                if not args.message_id or not args.member_id or not args.handler_session:
+                    raise ValueError('mail claim-handler requires --message-id, --member-id, --handler-session')
+                result = claim_member_message_handler(
+                    home, args.project, args.message_id,
+                    member_id=args.member_id, handler_session=args.handler_session,
                 )
             elif args.sub == 'blackboard-post':
                 if not args.sender or not args.kind or not args.topic or not args.subject or args.body is None:

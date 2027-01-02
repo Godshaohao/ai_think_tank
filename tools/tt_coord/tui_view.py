@@ -158,14 +158,39 @@ def build_panel_snapshot(home, project_id, *, view=None, limit=10, cursor=0,
     own_conflicts = check_write_conflicts(home, pid)
     extras = _exact_read_snapshot_extras(home, pid, limit=lim)
 
-    approved_verified = [
+    from .policy import active_decision_policy
+    pol_res = active_decision_policy(home, pid, now_iso=now_iso)
+    active_pol = pol_res.get('policy') if pol_res.get('status') == 'ACTIVE' else None
+
+    approved_human = [
         d for d in decs['decisions']
         if d['status'] == 'APPROVED' and d.get('trust_status', 'VERIFIED_HUMAN') == 'VERIFIED_HUMAN'
     ]
+    approved_policy = [
+        d for d in decs['decisions']
+        if d['status'] == 'APPROVED' and d.get('trust_status') == 'POLICY_AUTHORIZED'
+        and active_pol is not None
+        and d.get('policy_id') == active_pol['policy_id']
+        and int(d.get('policy_revision') or 0) == int(active_pol['policy_revision'])
+        and d.get('policy_digest') == active_pol['policy_digest']
+    ]
+    approved_verified = approved_human + approved_policy
     quarantined_decs = [
         d for d in decs['decisions']
-        if d.get('trust_status') not in (None, 'VERIFIED_HUMAN')
+        if d.get('trust_status') not in (None, 'VERIFIED_HUMAN', 'POLICY_AUTHORIZED')
     ]
+    rev_lifecycle = {'due': 0, 'dispatched': 0, 'completed': 0, 'failed': 0}
+    for rr in revs['reviews']:
+        st = (rr.get('status') or '').upper()
+        if st in ('DUE', 'NOT_DISPATCHED'):
+            rev_lifecycle['due'] += 1
+        elif st in ('CLAIMED', 'DISPATCHED', 'RUNNING'):
+            rev_lifecycle['dispatched'] += 1
+        elif st == 'COMPLETED':
+            rev_lifecycle['completed'] += 1
+        elif st in ('FAILED', 'RESULT_UNKNOWN', 'BLOCKED'):
+            rev_lifecycle['failed'] += 1
+
     stale_cursors = db_doc.get('stale_or_degraded_cursors') or []
     is_degraded = (
         db_doc.get('status') != 'OK'
@@ -177,6 +202,7 @@ def build_panel_snapshot(home, project_id, *, view=None, limit=10, cursor=0,
         extras['blocking_objections_total'] > 0
         or own_conflicts['conflict_count'] > 0
         or extras['pending_recovery_total'] > 0
+        or (ag['coverage'].get('conflict_count') or 0) > 0
     )
     overall = 'DEGRADED' if is_degraded else ('ATTENTION_REQUIRED' if needs_attention else 'OK')
 
@@ -211,6 +237,19 @@ def build_panel_snapshot(home, project_id, *, view=None, limit=10, cursor=0,
         'memory': {
             'approved_decisions': approved_verified,
             'approved_decisions_total': len(approved_verified),
+            'decision_breakdown': {
+                'verified_human': len(approved_human),
+                'policy_authorized': len(approved_policy),
+                'quarantined': len(quarantined_decs),
+            },
+            'active_policy': {
+                'policy_id': active_pol['policy_id'],
+                'policy_revision': active_pol['policy_revision'],
+                'autonomy': active_pol['autonomy'],
+                'risk_appetite': active_pol['risk_appetite'],
+                'arch_priority': active_pol['arch_priority'],
+                'status': 'ACTIVE',
+            } if active_pol else None,
             'quarantined_decisions_count': len(quarantined_decs),
             'total_decisions': len(decs['decisions']),
             'open_objections_count': extras['open_objections_total'],
@@ -219,6 +258,7 @@ def build_panel_snapshot(home, project_id, *, view=None, limit=10, cursor=0,
         'review': {
             'pending_human': extras['pending_reviews_total'],
             'open_material_objections': extras['blocking_objections_total'],
+            'lifecycle': rev_lifecycle,
             'requests': revs['reviews'],
             'open_objections': extras['open_objections_page'],
             'truncated': extras['open_objections_total'] > len(extras['open_objections_page']),

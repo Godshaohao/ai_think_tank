@@ -78,13 +78,14 @@ def send_message(home, project_id, *, sender_instance, sender_role, recipients=(
                  topic=None, scope_level=None, scope_ref=None, severity=None,
                  visibility='direct', goal_id=None, task_id=None,
                  authority_origin='agent', ref_decision_id=None, ref_review_id=None,
-                 _trusted_sync=False):
-    """Send an immutable targeted Mailbox message or shared Blackboard post inside a single SQLite store (D1)."""
+                 recipient_kind='session', _trusted_sync=False):
+    """Send an immutable targeted Mailbox message or shared Blackboard post inside a single SQLite store (D1 / CO-14)."""
     pid = stable_id(project_id, 'project_id')
     sender = stable_id(sender_instance, 'sender_instance')
     srole = stable_id(sender_role, 'sender_role')
     require(kind in MESSAGE_KINDS, f'invalid message kind: {kind}')
     require(visibility in VISIBILITIES, f'invalid visibility: {visibility}')
+    require(recipient_kind in ('session', 'member'), f'invalid recipient_kind: {recipient_kind}')
     if visibility == 'direct':
         require(isinstance(recipients, (list, tuple)) and len(recipients) > 0,
                 'recipients must be a non-empty list (no implicit broadcast)')
@@ -150,11 +151,18 @@ def send_message(home, project_id, *, sender_instance, sender_role, recipients=(
                  authority_origin, ref_decision_id, ref_review_id, csha, now),
             )
             for r in rcpts:
+                if recipient_kind == 'member':
+                    m_ex = c.execute(
+                        "SELECT 1 FROM members WHERE project_id=? AND member_id=? AND status='ACTIVE'",
+                        (pid, r),
+                    ).fetchone()
+                    require(m_ex is not None, f'UNKNOWN_MEMBER_RECIPIENT: active member_id={r!r} required for recipient_kind=member')
                 c.execute(
                     'INSERT INTO mailbox_recipients(project_id, message_id, recipient_instance, '
-                    'delivery_status, handling_status, acked_at, handled_at, response_message_id, ack_note, created_at) '
-                    'VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?)',
-                    (pid, mid, r, 'PENDING', 'PENDING', now),
+                    'delivery_status, handling_status, acked_at, handled_at, response_message_id, '
+                    'recipient_kind, handler_session, handler_epoch, ack_note, created_at) '
+                    'VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, ?, NULL, 0, NULL, ?)',
+                    (pid, mid, r, 'PENDING', 'PENDING', recipient_kind, now),
                 )
             return dict(
                 status='SENT',
@@ -168,8 +176,92 @@ def send_message(home, project_id, *, sender_instance, sender_role, recipients=(
                 seq=cur.lastrowid,
                 kind=kind,
                 recipients=rcpts,
+                recipient_kind=recipient_kind,
                 authority_origin=authority_origin,
                 content_sha256=csha,
+                schema_version=SCHEMA_VERSION,
+            )
+        return write_tx(con, op)
+    finally:
+        con.close()
+
+
+def claim_member_message_handler(home, project_id, message_id, *, member_id, handler_session):
+    """Atomic single-handler CAS for a member-addressed Mailbox message (v1.6 CO-14).
+
+    - Only a session explicitly bound to `member_id` may claim handler ownership.
+    - At most ONE active session handles the message; competing active session gets `ALREADY_HANDLED`.
+    - Same session replay is idempotent (`IDEMPOTENT_HANDLER`).
+    - If the previous handler session is `EXITED` or `STALE`, another bound session may take over,
+      incrementing `handler_epoch` monotonically.
+    """
+    from .store import normalize_agent_status
+
+    pid = stable_id(project_id, 'project_id')
+    mid = stable_id(message_id, 'message_id')
+    mem = stable_id(member_id, 'member_id')
+    hsess = stable_id(handler_session, 'handler_session')
+    now = utc_now()
+    con = connect(home, readonly=False)
+    try:
+        def op(c):
+            _require_schema_v2(c)
+            # Verify caller session is explicitly bound to this Member
+            bound = c.execute(
+                "SELECT 1 FROM member_bindings WHERE project_id=? AND member_id=? AND agent_instance_id=? AND status='ACTIVE'",
+                (pid, mem, hsess),
+            ).fetchone()
+            require(bound is not None,
+                    f'UNAUTHORIZED_MEMBER_HANDLER: session {hsess!r} is not explicitly bound to member {mem!r}')
+            rcpt = c.execute(
+                'SELECT * FROM mailbox_recipients WHERE project_id=? AND message_id=? AND recipient_instance=?',
+                (pid, mid, mem),
+            ).fetchone()
+            require(rcpt is not None, f'unknown member mailbox recipient {mem!r} for message {mid!r}')
+            require(rcpt['recipient_kind'] == 'member',
+                    f'message {mid!r} recipient {mem!r} is not member-addressed')
+            if rcpt['delivery_status'] == 'ACKED':
+                return dict(status='ALREADY_ACKED', message_id=mid, member_id=mem,
+                            handler_session=rcpt['handler_session'], handler_epoch=rcpt['handler_epoch'],
+                            schema_version=SCHEMA_VERSION)
+            cur_handler = rcpt['handler_session']
+            cur_epoch = int(rcpt['handler_epoch'] or 0)
+            if cur_handler == hsess:
+                return dict(status='IDEMPOTENT_HANDLER', message_id=mid, member_id=mem,
+                            handler_session=hsess, handler_epoch=cur_epoch, schema_version=SCHEMA_VERSION)
+            if cur_handler is not None:
+                prev_ag = c.execute(
+                    'SELECT status, heartbeat_at, last_seen FROM agents WHERE project_id=? AND agent_instance_id=?',
+                    (pid, cur_handler),
+                ).fetchone()
+                prev_disp = 'EXITED'
+                if prev_ag is not None:
+                    prev_disp = normalize_agent_status(
+                        prev_ag['status'], heartbeat_at=prev_ag['heartbeat_at'], last_seen=prev_ag['last_seen'],
+                    )['display_status']
+                if prev_disp not in ('EXITED', 'STALE', 'COMPLETED'):
+                    return dict(
+                        status='ALREADY_HANDLED',
+                        message_id=mid,
+                        member_id=mem,
+                        active_handler_session=cur_handler,
+                        handler_epoch=cur_epoch,
+                        schema_version=SCHEMA_VERSION,
+                    )
+            next_epoch = cur_epoch + 1
+            upd = c.execute(
+                "UPDATE mailbox_recipients SET handler_session=?, handler_epoch=?, handling_status='HANDLING', handled_at=? "
+                "WHERE project_id=? AND message_id=? AND recipient_instance=? AND handler_epoch=?",
+                (hsess, next_epoch, now, pid, mid, mem, cur_epoch),
+            )
+            if upd.rowcount != 1:
+                return dict(status='HANDLER_RACE_LOST', message_id=mid, member_id=mem, schema_version=SCHEMA_VERSION)
+            return dict(
+                status='CLAIMED_HANDLER',
+                message_id=mid,
+                member_id=mem,
+                handler_session=hsess,
+                handler_epoch=next_epoch,
                 schema_version=SCHEMA_VERSION,
             )
         return write_tx(con, op)
