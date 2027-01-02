@@ -58,9 +58,18 @@ def _init_git(path: Path):
     subprocess.run(['git', '-C', str(path), 'config', 'user.email', 't@example.com'], check=True)
     subprocess.run(['git', '-C', str(path), 'config', 'user.name', 'Test'], check=True)
     (path / 'README.md').write_text('v1.6.1 closure\n', encoding='utf-8')
-    (path / 'bench.txt').write_text('p99=12ms\n', encoding='utf-8')
     subprocess.run(['git', '-C', str(path), 'add', '.'], check=True)
     subprocess.run(['git', '-C', str(path), 'commit', '-qm', 'init'], check=True)
+    sha = subprocess.check_output(['git', '-C', str(path), 'rev-parse', 'HEAD'], text=True).strip()
+    (path / 'bench.json').write_text(json.dumps({
+        'command': 'python3 bench.py --samples 10',
+        'exit_code': 0,
+        'samples': 10,
+        'commit_sha': sha,
+        'metrics': {'p99_ms': 12.0},
+    }), encoding='utf-8')
+    subprocess.run(['git', '-C', str(path), 'add', 'bench.json'], check=True)
+    subprocess.run(['git', '-C', str(path), 'commit', '-qm', 'add bench.json'], check=True)
 
 
 class TestV161ProductionClosure(unittest.TestCase):
@@ -374,7 +383,7 @@ class TestV161ProductionClosure(unittest.TestCase):
             sub_ok = dispatch_tool(self.coord, 'proj-161', 'ses-de-1', 'decision-expert', 'coord_policy_decision_submit', {
                 'decision_id': 'DEC-PERF', 'revision': 1, 'scope_level': 'goal', 'scope_ref': 'G1',
                 'operation': 'selection_between_verified_candidates', 'selected': 'Candidate A (p99=12ms)',
-                'dispatch_receipt_id': rid, 'evidence_refs': [f'review:{rid}', 'file:bench.txt'],
+                'dispatch_receipt_id': rid, 'evidence_refs': [f'review:{rid}', 'file:bench.json'],
                 'worktree_id': self.wt_id,
             })
             self.assertEqual(sub_ok['status'], 'ACTIVATED')

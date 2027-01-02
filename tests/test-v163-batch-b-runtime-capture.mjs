@@ -111,7 +111,7 @@ try {
     sessionID: 'ses-chief-b', agent: 'chief', turnID: 't1',
     callID: 'call-de-1', tool: 'subagent', input: callInput,
     status: 'completed',
-    result: {metadata: {sessionID: 'ses-de-child-1'}, content: deOutput},
+    result: {metadata: {sessionID: 'ses-de-child-1', sessionStatus: 'completed'}, content: deOutput},
   };
   host.toolHooks['execute.after'](afterEv);
 

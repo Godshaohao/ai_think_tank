@@ -9,11 +9,15 @@ import hashlib
 import json
 import re
 from pathlib import Path
+import os
+import stat
 
 from tt_build.project import require
+from tt_build.state import local, private
 from .store import (
     SCHEMA_VERSION,
     _require_schema_v2,
+    assert_no_symlink_components,
     connect,
     sha256_bytes,
     stable_id,
@@ -271,6 +275,47 @@ def parse_decision_proposal_block(raw_text):
     return dict(ok=True, proposal=canonical, payload_digest=payload_digest, raw_digest=raw_digest)
 
 
+def _verify_trusted_raw_evidence_file(raw_evidence_path, expected_raw_digest, *, worktree_root=None):
+    """Verify raw_evidence_path is a private 0600 file inside 0700 TT_STATE_HOME (or runtime-v2 dir) matching raw_digest."""
+    ep = Path(raw_evidence_path)
+    require(ep.is_absolute() and not ep.is_symlink(),
+            'PROPOSAL_EVIDENCE_UNTRUSTED: raw_evidence_path must be canonical non-symlink absolute path')
+    require(ep.is_file(), f'PROPOSAL_EVIDENCE_UNTRUSTED: raw_evidence_path does not exist: {ep}')
+    st = os.lstat(ep)
+    require(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and (st.st_mode & 0o077) == 0,
+            'PROPOSAL_EVIDENCE_UNTRUSTED: raw_evidence_path must be owned regular file with 0600 permissions')
+    parent_st = os.lstat(ep.parent)
+    require(stat.S_ISDIR(parent_st.st_mode) and parent_st.st_uid == os.getuid() and (parent_st.st_mode & 0o077) == 0,
+            'PROPOSAL_EVIDENCE_UNTRUSTED: raw_evidence_path parent dir must be private 0700 owned')
+    # Must reside inside local private TT_STATE_HOME or a runtime-v2 directory under bound worktree!
+    in_trusted_root = False
+    sh_env = os.environ.get('TT_STATE_HOME', '').strip()
+    if sh_env:
+        sh = Path(sh_env)
+        if sh.is_absolute() and sh.is_dir() and not sh.is_symlink():
+            try:
+                private(sh)
+                local(sh)
+                assert_no_symlink_components(sh, ep)
+                in_trusted_root = True
+            except ValueError:
+                pass
+    if not in_trusted_root and worktree_root:
+        rt_dir = Path(worktree_root) / '.thinktank' / 'runtime-v2'
+        if rt_dir.is_dir() and not rt_dir.is_symlink():
+            try:
+                private(rt_dir)
+                assert_no_symlink_components(rt_dir, ep)
+                in_trusted_root = True
+            except ValueError:
+                pass
+    require(in_trusted_root,
+            'PROPOSAL_EVIDENCE_UNTRUSTED: raw_evidence_path must reside inside private 0700 TT_STATE_HOME or .thinktank/runtime-v2')
+    actual_digest = sha256_bytes(ep.read_bytes())
+    require(actual_digest == expected_raw_digest,
+            'PROPOSAL_EVIDENCE_DIGEST_MISMATCH: raw_evidence_path bytes do not match captured raw_digest')
+
+
 def capture_decision_proposal(
     home,
     project_id,
@@ -291,6 +336,7 @@ def capture_decision_proposal(
     completion_status='COMPLETED',
     raw_evidence_path=None,
     captured_by='runtime_hook',
+    require_trusted_evidence=False,
     now_iso=None,
 ):
     """Capture an immutable DE Decision Proposal with trusted host/SQLite provenance."""
@@ -333,17 +379,27 @@ def capture_decision_proposal(
         eff_scope_level = 'project'
         eff_scope_ref = pid
 
-    if raw_evidence_path is not None:
-        ep = Path(raw_evidence_path)
-        require(ep.is_absolute() and not ep.is_symlink(), 'raw_evidence_path must be canonical non-symlink absolute path')
+    if require_trusted_evidence:
+        require(raw_evidence_path is not None,
+                'PROPOSAL_EVIDENCE_UNTRUSTED: trusted runtime capture requires --raw-evidence-path in private 0700 runtime dir')
 
     con = connect(home, readonly=False)
     try:
         _require_schema_v2(con)
 
         def op(c):
-            require(c.execute('SELECT 1 FROM projects WHERE project_id=?', (pid,)).fetchone(),
-                    f'unknown project_id: {pid}')
+            prow = c.execute('SELECT canonical_root FROM projects WHERE project_id=?', (pid,)).fetchone()
+            require(prow is not None, f'unknown project_id: {pid}')
+            wt_root = prow['canonical_root']
+            if worktree_id:
+                wrow = c.execute(
+                    'SELECT canonical_root FROM worktrees WHERE project_id=? AND worktree_id=?',
+                    (pid, str(worktree_id)),
+                ).fetchone()
+                if wrow is not None:
+                    wt_root = wrow['canonical_root']
+            if raw_evidence_path is not None:
+                _verify_trusted_raw_evidence_file(raw_evidence_path, raw_digest, worktree_root=wt_root)
             ag = c.execute(
                 'SELECT role, role_status, role_revision, activation_epoch, status '
                 'FROM agents WHERE project_id=? AND agent_instance_id=?',
@@ -357,6 +413,22 @@ def capture_decision_proposal(
                 return dict(status='REJECTED', code='DECIDER_ROLE_NOT_VERIFIED',
                             detail=f'decider session {dsess} has role={ag["role"]} status={ag["role_status"]}',
                             schema_version=SCHEMA_VERSION)
+            # P0-1: Cross-check dispatch_attempts identity binding when dispatch_id is already synced!
+            if dispatch_id:
+                d_row = c.execute(
+                    'SELECT parent_session_id, child_session_id, agent, state '
+                    'FROM dispatch_attempts WHERE project_id=? AND dispatch_id=? AND attempt_no=? LIMIT 1',
+                    (pid, str(dispatch_id), att_no),
+                ).fetchone()
+                if d_row is not None:
+                    if (
+                        (d_row['parent_session_id'] and d_row['parent_session_id'] != psess)
+                        or (d_row['child_session_id'] and d_row['child_session_id'] != dsess)
+                        or (d_row['agent'] and d_row['agent'] != 'decision-expert')
+                    ):
+                        return dict(status='REJECTED', code='PROPOSAL_DISPATCH_MISMATCH',
+                                    detail=f'dispatch {dispatch_id}#{att_no} identity does not match parent/decider',
+                                    schema_version=SCHEMA_VERSION)
             dec_rev = int(ag['role_revision'] or 0)
             dec_epoch = int(ag['activation_epoch'] or 1)
 

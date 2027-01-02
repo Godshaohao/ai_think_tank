@@ -255,6 +255,8 @@ export async function setupRuntime(ctx,{
  });
  const pendingCoordDispatches=new Map();
  const sessionCoordClaims=new Map();
+ const pendingDeProposals=new Map();
+ const sessionParents=new Map();
  let cachedIntents=null,cachedIntentsAt=0,lastEventIngestAt=0;
  const fetchActiveIntents=({fresh=false}={})=>{
   const ts=now();
@@ -527,6 +529,45 @@ export async function setupRuntime(ctx,{
   await Promise.allSettled([...recoveryWork]);
   try{ingestEventsIfNeeded({force:true});}catch{}
  };
+ const finalizeDeProposalCapture=(item)=>{
+  const capRes=typeof coord?.captureProposal==='function'?coord.captureProposal({
+   rawOutput:item.rawText,
+   parentSessionId:item.parentSessionId,
+   deciderSession:item.childId,
+   dispatchId:item.dispatchId,
+   attemptNo:item.attemptNo,
+   callId:item.callKey,
+   goalId:item.goalId,
+   taskId:item.taskId,
+   worktreeId:effWorktreeId,
+   candidateRef:item.candidateRef,
+   completionStatus:'COMPLETED',
+   rawEvidencePath:item.rawEvidencePath,
+   capturedBy:'runtime_hook',
+  }):{status:'DISABLED'};
+  const capturedProp=capRes?.proposal??null;
+  const capOk=['CAPTURED','IDEMPOTENT_REPLAY'].includes(capRes?.status);
+  emit({
+   kind:'decision_proposal_captured',
+   projectId:coord?.projectId??null,
+   worktreeId:effWorktreeId??null,
+   hostInstanceId:hostId,
+   parentSession:item.parentSessionId,
+   childSession:item.childId,
+   dispatchId:item.dispatchId,
+   attemptNo:item.attemptNo,
+   proposalId:capturedProp?.proposal_id??null,
+   decisionId:capturedProp?.decision_id??item.decisionId??null,
+   payloadDigest:capturedProp?.payload_digest??null,
+   rawDigest:item.rawDigest,
+   rawEvidencePath:item.rawEvidencePath,
+   status:capRes?.status??'DEGRADED',
+   reasonCode:capRes?.code??capturedProp?.reason_code??null,
+   deferredUntilSessionSucceeded:Boolean(item.deferred),
+   nextAction:capOk?'request_controlled_activation_by_proposal_id':'inspect_proposal_rejection',
+  });
+  return {capRes,capturedProp,capOk};
+ };
  const syncDispatchLifecycle=(session,nextState,reason)=>{
   if(!dispatches||typeof session!=='string'||!session)return;
   try{
@@ -649,11 +690,15 @@ export async function setupRuntime(ctx,{
       throw Error(`ThinkTank ${detail.code} ${JSON.stringify(detail)}: ${detail.reason}`);
      }
     }else{
+     const parentSess=e.parentID??sessionParents.get(e.sessionID)??ownership?.status?.()?.sessions?.[e.sessionID]?.parent_session_id??null;
+     const boundTaskId=sessionScopeFor(e.sessionID).taskId??null;
      const wtConflict=assessSharedWorktreeConflict(e.tool,e.input,workspaceRoot,{
       session:e.sessionID,
       worktreeId:effWorktreeId,
       activeIntents:intentsRes.intents,
       requireExplicitClaim:Boolean(requireExplicitClaim&&effOwnershipMode==='enforce'),
+      parentSession:parentSess,
+      boundTaskId,
      });
      if(wtConflict?.blocked){
       emit({kind:'worktree_conflict',session:e.sessionID??null,tool:e.tool,ownershipMode:effOwnershipMode,...wtConflict});
@@ -677,7 +722,10 @@ export async function setupRuntime(ctx,{
   if(ownership){
    let verdict;
    try {
-    verdict=ownership.checkOwner(e.sessionID,{role:e.agent,parentSession:e.parentID,tool:e.tool,args:e.input,workspace:workspaceRoot,chiefMode});
+    const idRec=e.sessionID?identityResolver.get(e.sessionID):null;
+    const resolvedRole=e.agent??(idRec?.status==='VERIFIED'?idRec.role:null);
+    const resolvedParent=e.parentID??(e.sessionID?sessionParents.get(e.sessionID):null)??null;
+    verdict=ownership.checkOwner(e.sessionID,{role:resolvedRole,parentSession:resolvedParent,tool:e.tool,args:e.input,workspace:workspaceRoot,chiefMode});
    } catch {
     verdict={blocked:true,code:'STATE_UNAVAILABLE'};
    }
@@ -718,7 +766,9 @@ export async function setupRuntime(ctx,{
     mode:'audit_only',
    });
   }
-  // v1.6.3 P0-E (ADMIT-01..03): Deterministic Builder admission gate BEFORE any claim/dispatch/ownership mutation!
+  // v1.6.3 P0-E + P0-3 (ADMIT-01..03): Deterministic Builder admission gate BEFORE any claim/dispatch/ownership mutation!
+  // Decoupled from untrusted model `review_level`: checks SQLite pending proposals, open reviews,
+  // blocking objections, specific decision/scope/policy match, and fails closed when coord context is degraded.
   if(coord?.enabled&&chiefMode!=='monitor'&&['subagent','task'].includes(e.tool)){
    const targetAgent=String(e.input?.agent??e.input?.subagent_type??e.input?.role??'').trim().toLowerCase();
    if(targetAgent==='builder'){
@@ -726,30 +776,61 @@ export async function setupRuntime(ctx,{
     const admGoal=typeof e.input?.goal_id==='string'&&e.input.goal_id?e.input.goal_id:scope.goalId;
     const admTask=typeof e.input?.task_id==='string'&&e.input.task_id?e.input.task_id:scope.taskId;
     const reviewLevel=String(e.input?.review_level??e.input?.deliberation_level??'').trim().toUpperCase();
+    const requiredDecisionId=typeof e.input?.decision_id==='string'&&e.input.decision_id.trim()?e.input.decision_id.trim():null;
     const cpAdm=typeof coord.queryContextPack==='function'
-     ?coord.queryContextPack({recipient:e.sessionID??'chief',goalId:admGoal,taskId:admTask,scopeRef:admGoal??coord.projectId})
+     ?coord.queryContextPack({recipient:e.sessionID??'chief',goalId:admGoal,taskId:admTask,scopeRef:admGoal??null})
      :null;
     const admPack=cpAdm?.pack??null;
-    const activePol=admPack?.active_policy??null;
-    const approvedDecs=Array.isArray(admPack?.approved_decisions)?admPack.approved_decisions:[];
-    const hasHumanApproval=approvedDecs.some(d=>d.status==='APPROVED'&&(d.trust_status==='VERIFIED_HUMAN'||d.proof_kind==='VERIFIED_HUMAN'));
-    const hasVerifiedDecision=approvedDecs.some(d=>d.status==='APPROVED'&&['VERIFIED_HUMAN','POLICY_AUTHORIZED'].includes(d.trust_status??d.proof_kind));
-    const blockingCount=Number(admPack?.blocking_count??0);
     let admitCode='ADMITTED';
     let admitBlocked=false;
     let nextAction='proceed_with_builder';
-    if(activePol?.autonomy==='consultative'&&!hasHumanApproval){
-     admitCode='CONSULTATIVE_IMPLEMENTATION_UNAPPROVED';
+    const activePol=admPack?.active_policy??null;
+    const approvedDecs=Array.isArray(admPack?.approved_decisions)?admPack.approved_decisions:[];
+    const blockingCount=Number(admPack?.blocking_count??0);
+    const pendingProposalsCount=Number(admPack?.pending_proposals_count??0);
+    const openReviewsCount=Number(admPack?.open_reviews_count??0);
+    if(!cpAdm||cpAdm.degraded||!admPack){
+     admitCode='COORD_POLICY_CONTEXT_UNAVAILABLE';
      admitBlocked=true;
-     nextAction='obtain_verified_human_approval_before_builder';
-    }else if((reviewLevel==='L2'||reviewLevel==='L3')&&blockingCount>0){
-     admitCode='BLOCKING_OBJECTION_UNRESOLVED';
-     admitBlocked=true;
-     nextAction='resolve_open_blocking_objections_before_builder';
-    }else if((reviewLevel==='L2'||reviewLevel==='L3')&&!hasVerifiedDecision){
-     admitCode='DECISION_REQUIRED_BEFORE_BUILD';
-     admitBlocked=true;
-     nextAction='run_de_deliberation_and_activate_decision_ref_first';
+     nextAction='restore_coord_context_pack_before_builder';
+    }else{
+     const matchesTaskScope=d=>{
+      if(d.status!=='APPROVED')return false;
+      if(requiredDecisionId&&d.decision_id!==requiredDecisionId)return false;
+      if(admGoal&&d.scope_level!=='project'&&d.scope_ref!==admGoal)return false;
+      return true;
+     };
+     const hasHumanApproval=approvedDecs.some(d=>matchesTaskScope(d)&&(d.trust_status==='VERIFIED_HUMAN'||d.proof_kind==='VERIFIED_HUMAN'));
+     const hasVerifiedDecision=approvedDecs.some(d=>{
+      if(!matchesTaskScope(d))return false;
+      const tk=d.trust_status??d.proof_kind;
+      if(tk==='VERIFIED_HUMAN')return true;
+      if(tk==='POLICY_AUTHORIZED'){
+       return Boolean(activePol&&d.policy_id===activePol.policy_id&&(!activePol.policy_digest||!d.policy_digest||d.policy_digest===activePol.policy_digest));
+      }
+      return false;
+     });
+     if(activePol?.autonomy==='consultative'&&!hasHumanApproval){
+      admitCode='CONSULTATIVE_IMPLEMENTATION_UNAPPROVED';
+      admitBlocked=true;
+      nextAction='obtain_verified_human_approval_before_builder';
+     }else if(blockingCount>0){
+      admitCode='BLOCKING_OBJECTION_UNRESOLVED';
+      admitBlocked=true;
+      nextAction='resolve_open_blocking_objections_before_builder';
+     }else if(pendingProposalsCount>0){
+      admitCode='PROPOSAL_ACTIVATION_PENDING';
+      admitBlocked=true;
+      nextAction='activate_captured_proposal_before_builder';
+     }else if(openReviewsCount>0&&!hasVerifiedDecision){
+      admitCode='REVIEW_IN_PROGRESS_BEFORE_BUILD';
+      admitBlocked=true;
+      nextAction='complete_open_review_and_activate_decision_before_builder';
+     }else if((reviewLevel==='L2'||reviewLevel==='L3'||Boolean(requiredDecisionId))&&!hasVerifiedDecision){
+      admitCode='DECISION_REQUIRED_BEFORE_BUILD';
+      admitBlocked=true;
+      nextAction='run_de_deliberation_and_activate_decision_ref_first';
+     }
     }
     emit({
      kind:'builder_admission',
@@ -759,17 +840,20 @@ export async function setupRuntime(ctx,{
      session:e.sessionID??null,
      goalId:admGoal??null,
      taskId:admTask??null,
+     requiredDecisionId,
      targetAgent:'builder',
      autonomy:activePol?.autonomy??'none',
      reviewLevel:reviewLevel||'L0/L1',
      status:admitBlocked?'REJECTED':'ADMITTED',
      code:admitCode,
      blockingCount,
+     pendingProposalsCount,
+     openReviewsCount,
      approvedDecisions:approvedDecs.length,
      nextAction,
     });
     if(admitBlocked&&mode==='enforce'){
-     throw Error(`ThinkTank ${admitCode} ${JSON.stringify({code:admitCode,autonomy:activePol?.autonomy??'none',reviewLevel:reviewLevel||'L0/L1',goalId:admGoal,nextAction})}: Builder dispatch denied without leaving orphan claims.`);
+     throw Error(`ThinkTank ${admitCode} ${JSON.stringify({code:admitCode,autonomy:activePol?.autonomy??'none',reviewLevel:reviewLevel||'L0/L1',goalId:admGoal,requiredDecisionId,nextAction})}: Builder dispatch denied without leaving orphan claims.`);
     }
    }
   }
@@ -778,10 +862,15 @@ export async function setupRuntime(ctx,{
    const cAgent=e.input?.agent??e.input?.subagent_type??e.input?.role??null;
    const cPaths=Array.isArray(e.input?.write_paths)?e.input.write_paths.filter(x=>typeof x==='string'&&x.trim()):[];
    const cCallKey=e.callID??e.callId??e.toolCallID??e.toolCallId??e.id??cTaskId;
+   if(String(cAgent||'').trim().toLowerCase()==='builder'&&(!cTaskId||!cPaths.length)){
+    emit({kind:'coord_task_claim',action:'preclaim_skipped_no_task_metadata',parentSession:e.sessionID??null,
+     taskId:cTaskId,worktreeId:effWorktreeId,writePaths:cPaths,status:'SKIPPED',
+     note:'Host omitted task_id/write_paths; use isolated linked git worktrees for parallel multi-Chief writes.'});
+   }
    if(cTaskId&&cAgent&&cAgent!=='monitor'){
     const cGoal=typeof e.input?.goal_id==='string'&&e.input.goal_id?e.input.goal_id:sessionScopeFor(e.sessionID).goalId;
     coord.registerCoordTask({taskId:cTaskId,goalId:cGoal,worktreeId:effWorktreeId,writePaths:cPaths});
-    // ADMIT-04: Pre-claim write scope BEFORE child subagent starts writing so first-write-before-claim cannot slip through!
+    // ADMIT-04 / P0-4: Pre-claim write scope BEFORE child subagent starts writing (transferred atomically on execute.after without passing through READY!)
     let preClaimed=null;
     if(String(cAgent).trim().toLowerCase()==='builder'&&cPaths.length>0&&e.sessionID){
      preClaimed=coord.claimCoordTask({
@@ -909,19 +998,25 @@ export async function setupRuntime(ctx,{
     pendingCoordDispatches.delete(pKey);
     const childId=e.result?.metadata?.sessionID??e.result?.metadata?.sessionId??e.result?.sessionID??null;
     if(e.status==='completed'&&childId){
-     if(pend.preClaimedEpoch&&e.sessionID&&childId!==e.sessionID&&typeof coord.transitionCoordTask==='function'){
-      coord.transitionCoordTask({
-       taskId:pend.taskId,nextState:'READY',ownerEpoch:pend.preClaimedEpoch,ownerSession:e.sessionID,
+     if(e.sessionID)sessionParents.set(childId,e.sessionID);
+     let clRes;
+     if(pend.preClaimedEpoch&&e.sessionID&&childId!==e.sessionID&&typeof coord.transferCoordTaskOwner==='function'){
+      // P0-4: Single-transaction atomic owner transfer (NEVER releases back to READY!)
+      clRes=coord.transferCoordTaskOwner({
+       taskId:pend.taskId,fromSession:e.sessionID,ownerEpoch:pend.preClaimedEpoch,
+       ownerAgent:pend.agent,ownerSession:childId,writePaths:pend.writePaths,
+      });
+     }else{
+      clRes=coord.claimCoordTask({
+       taskId:pend.taskId,ownerAgent:pend.agent,ownerSession:childId,
+       worktreeId:pend.worktreeId,writePaths:pend.writePaths,
       });
      }
-     const clRes=coord.claimCoordTask({
-      taskId:pend.taskId,ownerAgent:pend.agent,ownerSession:childId,
-      worktreeId:pend.worktreeId,writePaths:pend.writePaths,
-     });
-     if(clRes?.status==='CLAIMED'){
+     if(['CLAIMED','TRANSFERRED','IDEMPOTENT_REPLAY'].includes(clRes?.status)){
       sessionCoordClaims.set(childId,{taskId:pend.taskId,goalId:pend.goalId??null,ownerEpoch:clRes.owner_epoch,ownerSession:childId});
      }
-     emit({kind:'coord_task_claim',action:'claim',taskId:pend.taskId,childSession:childId,
+     emit({kind:'coord_task_claim',action:'claim',transferMode:pend.preClaimedEpoch?'atomic_transfer':'direct_claim',
+      taskId:pend.taskId,childSession:childId,
       status:clRes?.status??'DEGRADED',ownerEpoch:clRes?.owner_epoch??null,
       worktreeId:pend.worktreeId,writePaths:pend.writePaths});
     }
@@ -960,16 +1055,17 @@ export async function setupRuntime(ctx,{
        if(!['RUNNING','COMPLETED'].includes(record.state)){
         dispatches.transition(entry.dispatchId,'DISPATCHED',{childSessionId:childId});
        }
-       const deRawForDone=String(targetAgent).trim().toLowerCase()==='decision-expert'?extractRawToolResultText(e.result):null;
-       if(completedSessions.has(childId)){
-        dispatches.transition(entry.dispatchId,'COMPLETED',{childSessionId:childId,reason:'child_already_succeeded'});
-        try{syncDispatchLedgerIfNeeded({force:true,dispatchId:entry.dispatchId,reason:'child_already_succeeded'});}catch{}
+       // P0-2: NEVER infer child session completion solely from `!failedSessions.has(childId)`!
+       // Require explicit host completion evidence (`session.execution.succeeded` or terminal metadata).
+       const hostSessionCompleted=completedSessions.has(childId)
+        ||e.result?.metadata?.sessionStatus==='completed'
+        ||e.result?.metadata?.terminal===true;
+       if(hostSessionCompleted&&!failedSessions.has(childId)){
+        dispatches.transition(entry.dispatchId,'COMPLETED',{childSessionId:childId,reason:completedSessions.has(childId)?'child_already_succeeded':'host_terminal_metadata'});
+        try{syncDispatchLedgerIfNeeded({force:true,dispatchId:entry.dispatchId,reason:'host_session_completed'});}catch{}
        }else if(failedSessions.has(childId)&&!recovery?.available){
         dispatches.transition(entry.dispatchId,'DISPATCH_FAILED',{childSessionId:childId,reason:'child_already_failed'});
         try{syncDispatchLedgerIfNeeded({force:true,dispatchId:entry.dispatchId,reason:'child_already_failed'});}catch{}
-       }else if(deRawForDone&&!failedSessions.has(childId)){
-        dispatches.transition(entry.dispatchId,'COMPLETED',{childSessionId:childId,reason:'de_subagent_completed_with_result'});
-        try{syncDispatchLedgerIfNeeded({force:true,dispatchId:entry.dispatchId,reason:'de_subagent_completed_with_result'});}catch{}
        }
       }else dispatches.transition(entry.dispatchId,'DISPATCH_UNKNOWN',{reason:'missing_confirmed_child'});
      }catch{
@@ -979,7 +1075,9 @@ export async function setupRuntime(ctx,{
     }
    }
   }
-  // v1.6.3 P0-B: Capture immutable Decision Expert DECISION_PROPOSAL BEFORE generic output clipping!
+  // v1.6.3 P0-B + P0-2: Capture immutable Decision Expert DECISION_PROPOSAL BEFORE generic output clipping!
+  // Separates tool return from real child session completion: if session.execution.succeeded has not yet
+  // arrived, preserves raw evidence and defers SQLite capture until session.execution.succeeded confirms completion.
   if(coord?.enabled&&chiefMode!=='monitor'&&['subagent','task'].includes(e.tool)){
    const targetAgent=String(e.input?.agent??e.input?.subagent_type??e.input?.role??'').trim().toLowerCase();
    if(targetAgent==='decision-expert'){
@@ -987,6 +1085,13 @@ export async function setupRuntime(ctx,{
     const childId=e.result?.metadata?.sessionID??e.result?.metadata?.sessionId??e.result?.sessionID??null;
     const callKey=e.callID??e.callId??e.toolCallID??e.toolCallId??e.id??null;
     const rawText=extractRawToolResultText(e.result);
+    const hostSessionCompleted=Boolean(
+     childId&&!failedSessions.has(childId)&&(
+      completedSessions.has(childId)
+      ||e.result?.metadata?.sessionStatus==='completed'
+      ||e.result?.metadata?.terminal===true
+     )
+    );
     if(!dispatches){
      emit({
       kind:'dispatch_sync_result',
@@ -1040,50 +1145,48 @@ export async function setupRuntime(ctx,{
        }catch{rawEvidencePath=null;}
       }
       const scope=sessionScopeFor(parentSessionId);
-      const goalId=typeof e.input?.goal_id==='string'&&e.input.goal_id?e.input.goal_id:scope.goalId;
+      let goalId=scope.goalId||(typeof e.input?.goal_id==='string'&&e.input.goal_id?e.input.goal_id:null);
+      if(!goalId&&coord?.enabled&&typeof coord.queryContextPack==='function'){
+       try{
+        const cpSnap=coord.queryContextPack({recipient:parentSessionId??'chief',taskId:scope.taskId,scopeRef:coord.projectId});
+        const polGoals=cpSnap?.pack?.active_policy?.allowed_goals;
+        if(Array.isArray(polGoals)&&polGoals.length===1&&typeof polGoals[0]==='string'&&polGoals[0]){
+         goalId=polGoals[0];
+        }
+       }catch{}
+      }
       const taskId=capturedDispatchEntry?.taskId??(typeof e.input?.task_id==='string'&&e.input.task_id?e.input.task_id:scope.taskId);
       const candidateRef=typeof e.input?.candidate_ref==='string'&&e.input.candidate_ref?e.input.candidate_ref:null;
-      const capRes=typeof coord.captureProposal==='function'?coord.captureProposal({
-       rawOutput:rawText,
-       parentSessionId,
-       deciderSession:childId,
+      const item={
+       rawText,rawEvidencePath,parentSessionId,childId,
        dispatchId:capturedDispatchEntry?.dispatchId??null,
        attemptNo:capturedDispatchEntry?.attempt??1,
-       callId:callKey??null,
-       goalId,
-       taskId,
-       worktreeId:effWorktreeId,
-       candidateRef,
-       completionStatus:'COMPLETED',
-       rawEvidencePath,
-       capturedBy:'runtime_hook',
-      }):{status:'DISABLED'};
-      const capturedProp=capRes?.proposal??null;
-      const capOk=['CAPTURED','IDEMPOTENT_REPLAY'].includes(capRes?.status);
-      emit({
-       kind:'decision_proposal_captured',
-       projectId:coord.projectId,
-       worktreeId:effWorktreeId??null,
-       hostInstanceId:hostId,
-       parentSession:parentSessionId,
-       childSession:childId,
-       dispatchId:capturedDispatchEntry?.dispatchId??null,
-       attemptNo:capturedDispatchEntry?.attempt??1,
-       proposalId:capturedProp?.proposal_id??null,
-       decisionId:capturedProp?.decision_id??pre.proposal.decision_id,
-       payloadDigest:capturedProp?.payload_digest??null,
-       rawDigest:pre.rawDigest,
-       rawEvidencePath,
-       status:capRes?.status??'DEGRADED',
-       reasonCode:capRes?.code??capturedProp?.reason_code??null,
-       nextAction:capOk?'request_controlled_activation_by_proposal_id':'inspect_proposal_rejection',
-      });
-      if(capOk&&capturedProp?.proposal_id&&e.result){
-       const footer=`\n[ThinkTank Proposal Captured | proposal_id=${capturedProp.proposal_id} | decision_id=${capturedProp.decision_id}@r${capturedProp.requested_revision} | status=${capRes.status} | dispatch_id=${capturedProp.dispatch_id??'none'} | submit=tt coord decision-ref submit --project ${coord.projectId} --proposal-id ${capturedProp.proposal_id}]`;
-       if(typeof e.result.content==='string'){
-        e.result={...e.result,content:e.result.content+footer};
-       }else if(Array.isArray(e.result.content)){
-        e.result={...e.result,content:[...e.result.content,{type:'text',text:footer}]};
+       callKey:callKey??null,goalId,taskId,candidateRef,
+       rawDigest:pre.rawDigest,decisionId:pre.proposal.decision_id,
+       deferred:!hostSessionCompleted,
+      };
+      if(!hostSessionCompleted){
+       pendingDeProposals.set(childId,item);
+       emit({
+        kind:'dispatch_sync_result',
+        projectId:coord.projectId,
+        worktreeId:effWorktreeId??null,
+        hostInstanceId:hostId,
+        dispatchId:item.dispatchId,
+        childSession:childId,
+        status:'AWAITING_SESSION_COMPLETION',
+        reason:'tool_returned_before_session_succeeded',
+        nextAction:'await_session_execution_succeeded_before_proposal_capture',
+       });
+      }else{
+       const {capRes,capturedProp,capOk}=finalizeDeProposalCapture(item);
+       if(capOk&&capturedProp?.proposal_id&&e.result){
+        const footer=`\n[ThinkTank Proposal Captured | proposal_id=${capturedProp.proposal_id} | decision_id=${capturedProp.decision_id}@r${capturedProp.requested_revision} | status=${capRes.status} | dispatch_id=${capturedProp.dispatch_id??'none'} | submit=tt coord decision-ref submit --project ${coord.projectId} --proposal-id ${capturedProp.proposal_id} --submitter-session ${parentSessionId}]`;
+        if(typeof e.result.content==='string'){
+         e.result={...e.result,content:e.result.content+footer};
+        }else if(Array.isArray(e.result.content)){
+         e.result={...e.result,content:[...e.result.content,{type:'text',text:footer}]};
+        }
        }
       }
      }
@@ -1430,6 +1533,7 @@ export async function setupRuntime(ctx,{
     emit({kind:'host_event',type:e.type,session,id:e.id});
     if(e.type==='session.created'){
      const parentID=d.parentID??d.info?.parentID??null;
+     if(parentID)sessionParents.set(session,parentID);
      const role=d.agent??d.info?.agent;
      const regMode=(!parentID&&chiefMode==='monitor')?'monitor':'execution';
      syncAuthoritativeIdentity(session,{
@@ -1442,8 +1546,11 @@ export async function setupRuntime(ctx,{
         rec.parent_session_id===parentID&&rec.agent===role
         &&['DISPATCHING','DISPATCH_UNKNOWN'].includes(rec.state)
         &&!rec.child_session_id):[];
-       // A parent/role match alone is not a receipt. Require a verified host operation ID.
-       const bound=candidates.find(rec=>d.dispatchID===rec.dispatch_id);
+       // Strict dispatch enforce mode requires an explicit host dispatchID receipt;
+       // in observe dispatch mode (e.g. OpenCode 2.5.0 synchronous subagent where session.created lacks dispatchID),
+       // bind cleanly only when there is a single unambiguous in-flight DISPATCHING attempt for (parentID, role).
+       const bound=candidates.find(rec=>d.dispatchID===rec.dispatch_id)
+        ??(effDispatchMode==='observe'&&candidates.length===1&&candidates[0].state==='DISPATCHING'?candidates[0]:null);
        if(bound){
         ownership.bindOwner(bound.task_id,{parentSession:parentID,session,role,dispatchId:bound.dispatch_id});
         dispatches.transition(bound.dispatch_id,'RUNNING',{childSessionId:session});
@@ -1458,6 +1565,14 @@ export async function setupRuntime(ctx,{
      terminalEvents.set(session,e.id);
      requestAttempts.set(session,0);
      failedSessions.add(session);completedSessions.delete(session);
+     if(pendingDeProposals.has(session)){
+      const dropped=pendingDeProposals.get(session);
+      pendingDeProposals.delete(session);
+      emit({kind:'decision_proposal_captured',projectId:coord?.projectId??null,worktreeId:effWorktreeId??null,
+       hostInstanceId:hostId,parentSession:dropped.parentSessionId,childSession:session,
+       dispatchId:dropped.dispatchId,status:'REJECTED',reasonCode:'DE_FAILED_BEFORE_COMPLETION',
+       nextAction:'inspect_de_failure_do_not_activate'});
+     }
      sendHeartbeat(session,'BLOCKED',{force:true});
      ingestEventsIfNeeded({force:true});
      // Backfill dispatch ledger when session fails and no automatic recovery is active
@@ -1486,6 +1601,11 @@ export async function setupRuntime(ctx,{
      sendHeartbeat(session,'IDLE');
      ingestEventsIfNeeded();
      syncDispatchLifecycle(session,'COMPLETED',e.type);
+     if(pendingDeProposals.has(session)){
+      const pendProp=pendingDeProposals.get(session);
+      pendingDeProposals.delete(session);
+      try{finalizeDeProposalCapture(pendProp);}catch{}
+     }
      enqueueRecovery('reconcile',{session});
     }
     if(e.type==='session.step.ended'){
@@ -1583,6 +1703,7 @@ export async function setupRuntime(ctx,{
  }
  startupReconcile=enqueueRecovery('reconcile',{});
  emit({kind:'loaded',mode,taskMode:strict?taskMode:'disabled',strictOrchestration:strict,
+  launchId:process.env.TT_LAUNCH_ID||null,
   ownershipMode:effOwnershipMode,dispatchGuardMode:effDispatchMode,recoveryMode:effRecoveryMode,
   reviewMode:effReviewMode,chiefMode,codeMode:cmPolicy.mode,hostInstanceId:hostId,worktreeId:effWorktreeId,runtimeDir:dir,
   environmentContext:envSnapshot,

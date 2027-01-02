@@ -45,11 +45,27 @@ function pathsOverlap(a, b) {
   return a === b || a.startsWith(b + '/') || b.startsWith(a + '/');
 }
 
-export function assessSharedWorktreeConflict(tool, args, workspace, {session = null, worktreeId = null, activeIntents = [], requireExplicitClaim = false} = {}) {
+export function assessSharedWorktreeConflict(tool, args, workspace, {
+  session = null,
+  worktreeId = null,
+  activeIntents = [],
+  requireExplicitClaim = false,
+  parentSession = null,
+  boundTaskId = null,
+} = {}) {
   if (!worktreeId || !Array.isArray(activeIntents)) return null;
   const activeOnWt = activeIntents.filter(it => it && it.status === 'ACTIVE' && it.worktree_id === worktreeId);
-  const mine = activeOnWt.filter(it => session && it.owner_session === session);
-  const others = activeOnWt.filter(it => it.owner_session !== session);
+  // P0-4: Allow a spawned child Builder to inherit its own parent Chief's pre-claim reservation
+  // for the same task/worktree before execute.after atomic transfer completes (prevents parent locking child!).
+  const isOwnIntent = it => {
+    if (session && it.owner_session === session) return true;
+    if (parentSession && it.owner_session === parentSession && it.owner_agent === 'builder') {
+      if (!boundTaskId || !it.task_id || it.task_id === boundTaskId) return true;
+    }
+    return false;
+  };
+  const mine = activeOnWt.filter(isOwnIntent);
+  const others = activeOnWt.filter(it => !isOwnIntent(it));
 
   if (WRITE_TOOLS.has(tool)) {
     if (!activeOnWt.length && !requireExplicitClaim) return null;

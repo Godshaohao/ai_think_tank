@@ -38,6 +38,8 @@ def run_config_cli(cmd, argv):
         mode_grp.add_argument('--plan', action='store_true', default=True)
         mode_grp.add_argument('--launch', action='store_true', default=False)
         parser.add_argument('--layout', choices=('single', 'dual', 'team'), default=None)
+        parser.add_argument('--apply-layout', action='store_true', default=False)
+        parser.add_argument('--pane-id', default=None)
         parser.add_argument('--worktree-cwd', action='append', default=None)
         parser.add_argument('--handshake-timeout', type=float, default=15.0)
         parser.add_argument('--no-wait', action='store_true', default=False)
@@ -69,6 +71,8 @@ def run_config_cli(cmd, argv):
                     chief_mode=args.chief_mode,
                     cli_path=args.cli_path,
                     layout=args.layout,
+                    apply_layout=bool(args.apply_layout),
+                    root_pane_id=args.pane_id,
                     worktree_cwds=args.worktree_cwd,
                     handshake_timeout=args.handshake_timeout,
                     wait_for_exit=not bool(args.no_wait),

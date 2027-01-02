@@ -102,6 +102,7 @@ from .tasks import (
     list_decision_refs,
     project_decision_ref,
     register_coord_task,
+    transfer_coord_task_owner,
     transition_coord_task,
     update_task_scope,
 )
@@ -212,10 +213,11 @@ def parse_coord_args(argv):
 
     # R3 opt-in atomic coordination task / DAG / write_intent
     ct = actions.add_parser('coord-task', allow_abbrev=False)
-    ct.add_argument('sub', choices=['register', 'claim', 'transition', 'dag', 'intent', 'scope-update', 'conflicts'])
+    ct.add_argument('sub', choices=['register', 'claim', 'transfer-owner', 'transition', 'dag', 'intent', 'scope-update', 'conflicts'])
     ct.add_argument('--project', required=True)
     ct.add_argument('--task', default=None)
     ct.add_argument('--goal', default=None)
+    ct.add_argument('--from-session', default=None)
     ct.add_argument('--plan-version', type=int, default=1)
     ct.add_argument('--depends-on', action='append', default=[])
     ct.add_argument('--write-path', action='append', default=[])
@@ -237,6 +239,7 @@ def parse_coord_args(argv):
     dr.add_argument('--project', required=True)
     dr.add_argument('--proposal-id', default=None)
     dr.add_argument('--submitter-session', default=None)
+    dr.add_argument('--operator-override', action='store_true', default=False)
     dr.add_argument('--idempotency-key', default=None)
     dr.add_argument('--decision-id', default=None)
     dr.add_argument('--scope-level', choices=['goal', 'project', 'task'], default=None)
@@ -567,6 +570,15 @@ def run_coord_cli(argv):
                     lease_seconds=args.lease_seconds,
                     claim_receipt_id=args.claim_receipt_id,
                 )
+            elif args.sub == 'transfer-owner':
+                if not args.task or not args.from_session or not args.owner_agent or not args.owner_session or args.owner_epoch is None:
+                    raise ValueError('coord-task transfer-owner requires --task, --from-session, --owner-epoch, --owner-agent, --owner-session')
+                result = transfer_coord_task_owner(
+                    home, args.project, args.task,
+                    from_session=args.from_session, expected_epoch=args.owner_epoch,
+                    to_agent=args.owner_agent, to_session=args.owner_session,
+                    write_paths=args.write_path if args.write_path else None,
+                )
             elif args.sub == 'intent':
                 if not args.task or not args.worktree_id or not args.owner_agent or not args.owner_session:
                     raise ValueError('coord-task intent requires --task, --worktree-id, --owner-agent, --owner-session')
@@ -620,6 +632,7 @@ def run_coord_cli(argv):
                     expected_revision=args.expected_revision,
                     idempotency_key=args.idempotency_key,
                     submitter_session=args.submitter_session,
+                    operator_override=bool(args.operator_override),
                     policy_id=args.policy_id,
                     authorization=args.authorization,
                     workspace=args.workspace,
@@ -886,6 +899,7 @@ def run_coord_cli(argv):
                     completion_status=args.completion_status,
                     raw_evidence_path=args.raw_evidence_path,
                     captured_by=args.captured_by,
+                    require_trusted_evidence=True,
                 )
             elif args.sub == 'show':
                 if not args.proposal_id:

@@ -262,11 +262,62 @@ _SCRIPT_EXTENSIONS = frozenset({
     '.py', '.sh', '.bash', '.csh', '.tcsh', '.zsh', '.js', '.mjs', '.cjs',
     '.ts', '.rs', '.c', '.cc', '.cpp', '.h', '.hpp', '.go', '.java', '.tcl', '.pl',
 })
-_MEASURED_METRIC_RE = re.compile(
-    r'(?:(?:\b(?:p50|p95|p99|mean|median|avg|min|max|latency|throughput|qps|ops|speedup|duration|elapsed|samples|iterations|rss|memory|bench|benchmark)\b[^\n]{0,40}\d)|'
-    r'(?:\d+(?:\.\d+)?\s*(?:ns|us|µs|μs|ms|sec|secs|s|ops/s|req/s|qps|mb/s|gb/s|kb|mb|gb|bytes|%)\b))',
-    re.IGNORECASE,
-)
+_INDEPENDENT_REVIEWER_ROLES = frozenset({
+    'challenger', 'system-architect', 'verifier', 'math-algorithm', 'data-knowledge', 'philosopher',
+})
+
+
+def _is_structured_measured_benchmark_json(resolved: Path, ws_path: Path, *, expected_candidate_ref=None):
+    """P1-1: Verify structured JSON benchmark evidence (rejects free-text prose heuristics).
+
+    Requires:
+      - `.json` file (never prose `.txt`/`.md` or scripts)
+      - non-empty string `command`, `exit_code == 0`, integer `samples >= 1`
+      - non-empty dict `metrics` containing at least one numeric (non-bool) measurement
+      - valid `commit_sha` (verified in workspace git repo) and/or matching `candidate_ref`
+    """
+    if resolved.suffix.lower() != '.json':
+        return False
+    try:
+        doc = json.loads(resolved.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(doc, dict):
+        return False
+    cmd = doc.get('command')
+    if not isinstance(cmd, str) or not cmd.strip():
+        return False
+    if doc.get('exit_code') != 0 or isinstance(doc.get('exit_code'), bool):
+        return False
+    samples = doc.get('samples')
+    if isinstance(samples, bool) or not isinstance(samples, int) or samples < 1:
+        return False
+    metrics = doc.get('metrics')
+    if not isinstance(metrics, dict) or not metrics:
+        return False
+    has_numeric = any(isinstance(v, (int, float)) and not isinstance(v, bool) for v in metrics.values())
+    if not has_numeric:
+        return False
+    csha = doc.get('commit_sha')
+    cref = doc.get('candidate_ref')
+    if not (isinstance(csha, str) and csha.strip()) and not (isinstance(cref, str) and cref.strip()):
+        return False
+    if isinstance(csha, str) and csha.strip():
+        if not _HEX_SHA_RE.match(csha.strip()):
+            return False
+        chk = subprocess.run(
+            ['git', '-C', str(ws_path), 'cat-file', '-e', f'{csha.strip()}^{{commit}}'],
+            capture_output=True, text=True, timeout=5,
+        )
+        if chk.returncode != 0:
+            return False
+    if expected_candidate_ref:
+        cands = {str(x).strip() for x in (csha, cref) if isinstance(x, str) and x.strip()}
+        if cands and expected_candidate_ref not in cands:
+            raise ValueError(
+                f'EVIDENCE_CANDIDATE_MISMATCH: benchmark file {resolved.name!r} candidate={sorted(cands)} != {expected_candidate_ref!r}'
+            )
+    return True
 
 
 def _verify_evidence_refs_exist(c, pid, evidence_refs, *, workspace_root,
@@ -323,15 +374,35 @@ def _verify_evidence_refs_exist(c, pid, evidence_refs, *, workspace_root,
                     raise ValueError(
                         f"EVIDENCE_SCOPE_MISMATCH: review {rid!r} goal={rv_goal!r} != {goal_id!r}"
                     )
-            # Substantive check for conservative risk_appetite (EVID-01/EVID-02):
-            # Must be COMPLETED and NOT a self-only unreviewed stub!
+            # Substantive check for conservative risk_appetite (EVID-01/EVID-02/P1-1):
+            # Must be COMPLETED and include at least one registered VERIFIED independent specialist session
+            # distinct from decider_session and any task author_session in this goal!
             participants = json.loads(row['participants_json'] or '[]')
             children = json.loads(row['child_sessions_json'] or '[]')
             all_reviewers = {str(x).strip() for x in (participants + children + ([row['claimed_by']] if row['claimed_by'] else [])) if str(x).strip()}
-            is_independent = True
-            if decider_session and all_reviewers and all_reviewers == {decider_session}:
-                is_independent = False
-            if row['status'] == 'COMPLETED' and is_independent:
+            author_sessions = set()
+            if goal_id:
+                for arow in c.execute(
+                    'SELECT DISTINCT COALESCE(author_session, owner_session) AS asess FROM coord_tasks '
+                    'WHERE project_id=? AND goal_id=? AND COALESCE(author_session, owner_session) IS NOT NULL',
+                    (pid, goal_id),
+                ).fetchall():
+                    if arow['asess']:
+                        author_sessions.add(str(arow['asess']).strip())
+            has_verified_independent = False
+            for rev_sid in all_reviewers:
+                if decider_session and rev_sid == decider_session:
+                    continue
+                if rev_sid in author_sessions:
+                    continue
+                rag = c.execute(
+                    'SELECT role, role_status FROM agents WHERE project_id=? AND agent_instance_id=?',
+                    (pid, rev_sid),
+                ).fetchone()
+                if rag is not None and rag['role_status'] == 'VERIFIED' and rag['role'] in _INDEPENDENT_REVIEWER_ROLES:
+                    has_verified_independent = True
+                    break
+            if row['status'] == 'COMPLETED' and has_verified_independent:
                 verified_kinds.append('review_completed_independent')
             else:
                 verified_kinds.append('review')
@@ -395,8 +466,9 @@ def _verify_evidence_refs_exist(c, pid, evidence_refs, *, workspace_root,
             st = resolved.stat()
             require(st.st_size > 0, f"UNVERIFIED_EVIDENCE_REF: file evidence {rel!r} is empty (0 bytes)")
             ext = resolved.suffix.lower()
-            sample = resolved.read_bytes()[:16384].decode('utf-8', errors='replace')
-            if ext not in _SCRIPT_EXTENSIONS and _MEASURED_METRIC_RE.search(sample):
+            if ext not in _SCRIPT_EXTENSIONS and _is_structured_measured_benchmark_json(
+                resolved, ws_path, expected_candidate_ref=candidate_ref
+            ):
                 verified_kinds.append('file_measured')
             else:
                 verified_kinds.append('file')
@@ -1226,6 +1298,7 @@ def activate_captured_proposal(
     expected_revision=None,
     idempotency_key=None,
     submitter_session=None,
+    operator_override=False,
     policy_id=None,
     authorization=None,
     workspace=None,
@@ -1263,7 +1336,12 @@ def activate_captured_proposal(
     require(prop['decider_session'] != prop['parent_session_id'],
             'PROPOSAL_SELF_DECIDER_FORBIDDEN: decider_session cannot equal parent_session_id')
 
-    # Verify submitter_session if provided (must match parent_session_id or be a VERIFIED non-monitor Chief!)
+    # P0-1: Mandatory submitter_session binding unless explicit operator_override is supplied!
+    if not operator_override:
+        require(submitter_session is not None and str(submitter_session).strip(),
+                'SUBMITTER_SESSION_REQUIRED: controlled proposal activation requires verified Chief submitter_session matching parent_session_id')
+
+    # Verify submitter_session against SQLite agents (must be registered VERIFIED non-monitor chief matching parent_session_id!)
     con_ro = connect(home, readonly=True)
     try:
         _require_schema_v2(con_ro)
@@ -1279,9 +1357,10 @@ def activate_captured_proposal(
                 'SELECT role, role_status, COALESCE(read_only, 0) AS ro FROM agents WHERE project_id=? AND agent_instance_id=?',
                 (pid, sub_sid),
             ).fetchone()
-            if sub_ag is not None:
-                require(sub_ag['role'] == 'chief' and sub_ag['role_status'] == 'VERIFIED' and int(sub_ag['ro']) == 0,
-                        f'UNAUTHORIZED_SUBMITTER: submitter {sub_sid!r} must be a VERIFIED non-monitor chief')
+            require(
+                sub_ag is not None and sub_ag['role'] == 'chief' and sub_ag['role_status'] == 'VERIFIED' and int(sub_ag['ro']) == 0,
+                f'UNAUTHORIZED_SUBMITTER: submitter {sub_sid!r} must be a registered VERIFIED non-monitor chief',
+            )
 
         # Resolve dispatch receipt: prefer captured dispatch_id; fallback ONLY to completed review ref bound to decider_session
         dispatch_receipt_id = prop.get('dispatch_id')

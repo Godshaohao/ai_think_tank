@@ -38,12 +38,23 @@ def _git_init(repo: Path):
     (repo / 'README.md').write_text('Just prose, no measurements.\n', encoding='utf-8')
     (repo / 'empty.txt').write_text('', encoding='utf-8')
     (repo / 'bench_probe.py').write_text('print("script only, 10ms budget")\n', encoding='utf-8')
-    (repo / 'bench_measured.json').write_text(
-        json.dumps({'candidate': 'cand-b', 'p99_us': 0.92, 'samples': 500, 'budget_us': 10.0}),
-        encoding='utf-8',
-    )
+    (repo / 'prose_bench.txt').write_text('p99 latency 0.92us budget 10ms\n', encoding='utf-8')
     subprocess.run(['git', '-C', str(repo), 'add', '.'], check=True)
     subprocess.run(['git', '-C', str(repo), 'commit', '-qm', 'init'], check=True)
+    head_sha = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
+    (repo / 'bench_measured.json').write_text(
+        json.dumps({
+            'command': 'python3 bench_probe.py --samples 500',
+            'exit_code': 0,
+            'samples': 500,
+            'commit_sha': head_sha,
+            'candidate_ref': 'cand-b',
+            'metrics': {'p99_us': 0.92, 'budget_us': 10.0},
+        }),
+        encoding='utf-8',
+    )
+    subprocess.run(['git', '-C', str(repo), 'add', 'bench_measured.json'], check=True)
+    subprocess.run(['git', '-C', str(repo), 'commit', '-qm', 'add structured bench'], check=True)
 
 
 def _proposal_md(decision_id, rev, selected, evidence_refs):
@@ -165,7 +176,7 @@ class TestV163BatchDEEvidenceHumanMonitor(unittest.TestCase):
             parent_session_id='ses-chief-1', decider_session='ses-de-1', dispatch_id='disp-e1', goal_id='G1', worktree_id=self.wt,
         )['proposal']['proposal_id']
         with self.assertRaisesRegex(ValueError, 'empty'):
-            activate_captured_proposal(self.home, 'proj-de', p_empty, authorization=self.auth, workspace=str(self.repo))
+            activate_captured_proposal(self.home, 'proj-de', p_empty, submitter_session='ses-chief-1', authorization=self.auth, workspace=str(self.repo))
 
         # EVID-02b: Bare .py script (bench_probe.py) under performance -> REJECTED!
         self._seed_dispatch('disp-e2')
@@ -174,7 +185,7 @@ class TestV163BatchDEEvidenceHumanMonitor(unittest.TestCase):
             parent_session_id='ses-chief-1', decider_session='ses-de-1', dispatch_id='disp-e2', goal_id='G1', worktree_id=self.wt,
         )['proposal']['proposal_id']
         with self.assertRaisesRegex(ValueError, 'POLICY_BEHAVIORAL_EVIDENCE_MISSING'):
-            activate_captured_proposal(self.home, 'proj-de', p_py, authorization=self.auth, workspace=str(self.repo))
+            activate_captured_proposal(self.home, 'proj-de', p_py, submitter_session='ses-chief-1', authorization=self.auth, workspace=str(self.repo))
 
         # EVID-02c: Review exists but is DUE (not COMPLETED) under conservative -> REJECTED!
         self._seed_dispatch('disp-e3')
@@ -183,7 +194,7 @@ class TestV163BatchDEEvidenceHumanMonitor(unittest.TestCase):
             parent_session_id='ses-chief-1', decider_session='ses-de-1', dispatch_id='disp-e3', goal_id='G1', worktree_id=self.wt,
         )['proposal']['proposal_id']
         with self.assertRaisesRegex(ValueError, 'POLICY_BEHAVIORAL_EVIDENCE_MISSING'):
-            activate_captured_proposal(self.home, 'proj-de', p_due, authorization=self.auth, workspace=str(self.repo))
+            activate_captured_proposal(self.home, 'proj-de', p_due, submitter_session='ses-chief-1', authorization=self.auth, workspace=str(self.repo))
 
         # EVID-02d: Same-author self-review (DE reviewing itself) under conservative -> REJECTED!
         self._seed_dispatch('disp-e4')
@@ -192,7 +203,7 @@ class TestV163BatchDEEvidenceHumanMonitor(unittest.TestCase):
             parent_session_id='ses-chief-1', decider_session='ses-de-1', dispatch_id='disp-e4', goal_id='G1', worktree_id=self.wt,
         )['proposal']['proposal_id']
         with self.assertRaisesRegex(ValueError, 'POLICY_BEHAVIORAL_EVIDENCE_MISSING'):
-            activate_captured_proposal(self.home, 'proj-de', p_self, authorization=self.auth, workspace=str(self.repo))
+            activate_captured_proposal(self.home, 'proj-de', p_self, submitter_session='ses-chief-1', authorization=self.auth, workspace=str(self.repo))
 
         # EVID-02e: Review from another Goal (G10) -> EVIDENCE_SCOPE_MISMATCH!
         self._seed_dispatch('disp-e5')
@@ -201,7 +212,7 @@ class TestV163BatchDEEvidenceHumanMonitor(unittest.TestCase):
             parent_session_id='ses-chief-1', decider_session='ses-de-1', dispatch_id='disp-e5', goal_id='G1', worktree_id=self.wt,
         )['proposal']['proposal_id']
         with self.assertRaisesRegex(ValueError, 'EVIDENCE_SCOPE_MISMATCH'):
-            activate_captured_proposal(self.home, 'proj-de', p_g10, authorization=self.auth, workspace=str(self.repo))
+            activate_captured_proposal(self.home, 'proj-de', p_g10, submitter_session='ses-chief-1', authorization=self.auth, workspace=str(self.repo))
 
         # EVID-03: Valid measured benchmark + independent Challenger review STILL blocked by OPEN BLOCKING objection!
         raise_objection(
@@ -215,13 +226,13 @@ class TestV163BatchDEEvidenceHumanMonitor(unittest.TestCase):
             parent_session_id='ses-chief-1', decider_session='ses-de-1', dispatch_id='disp-e6', goal_id='G1', worktree_id=self.wt,
         )['proposal']['proposal_id']
         with self.assertRaisesRegex(ValueError, 'BLOCKING_OBJECTION_UNRESOLVED'):
-            activate_captured_proposal(self.home, 'proj-de', p_ok, authorization=self.auth, workspace=str(self.repo))
+            activate_captured_proposal(self.home, 'proj-de', p_ok, submitter_session='ses-chief-1', authorization=self.auth, workspace=str(self.repo))
 
         # EVID-01: Resolve blocking objection -> substantive evidence passes cleanly!
         respond_objection(self.home, 'proj-de', 'obj-ac2', disposition='ACCEPTED',
                           responder_role='decision-expert', responder_session='ses-de-1',
                           reason='Switched to AC2-safe candidate B', evidence_refs=['file:bench_measured.json'])
-        act = activate_captured_proposal(self.home, 'proj-de', p_ok, authorization=self.auth, workspace=str(self.repo))
+        act = activate_captured_proposal(self.home, 'proj-de', p_ok, submitter_session='ses-chief-1', authorization=self.auth, workspace=str(self.repo))
         self.assertEqual(act['status'], 'ACTIVATED')
         self.assertIn('file_measured', act['verified_evidence_kinds'])
         self.assertIn('review_completed_independent', act['verified_evidence_kinds'])
@@ -247,7 +258,7 @@ class TestV163BatchDEEvidenceHumanMonitor(unittest.TestCase):
             parent_session_id='ses-chief-1', decider_session='ses-de-1', dispatch_id='disp-e7', goal_id='G1', worktree_id=self.wt,
         )['proposal']['proposal_id']
         with self.assertRaisesRegex(ValueError, 'HUMAN_DECISION_PROTECTED'):
-            activate_captured_proposal(self.home, 'proj-de', p_r3, authorization=self.auth, workspace=str(self.repo))
+            activate_captured_proposal(self.home, 'proj-de', p_r3, submitter_session='ses-chief-1', authorization=self.auth, workspace=str(self.repo))
 
     def test_obs01_zero_llm_monitor_lifecycle_and_attention_states(self):
         self._seed_dispatch('disp-ok', state='COMPLETED')

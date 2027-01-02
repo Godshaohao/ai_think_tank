@@ -127,7 +127,7 @@ def _compute_pack_body(c, pid, *, task_id=None, goal_id=None, scope_ref=None,
     eff_scope_for_pol = scope_ref or eff_goal_for_pol
     for p_row in c.execute(
         "SELECT policy_id, policy_revision, policy_digest, autonomy, risk_appetite, arch_priority, "
-        "scope_preferences_json, status, valid_until "
+        "scope_preferences_json, authority_json, status, valid_until "
         "FROM decision_policies WHERE project_id=? ORDER BY activated_at DESC, policy_revision DESC",
         (pid,),
     ).fetchall():
@@ -139,6 +139,15 @@ def _compute_pack_body(c, pid, *, task_id=None, goal_id=None, scope_ref=None,
                     sprefs = json.loads(p_row['scope_preferences_json'] or '[]')
                 except ValueError:
                     sprefs = []
+                try:
+                    auth_obj = json.loads(p_row['authority_json'] or '{}')
+                except ValueError:
+                    auth_obj = {}
+                allowed_goals = [
+                    str(g).strip()
+                    for g in ((auth_obj.get('allowed_scope') or {}).get('goal_ids') or [])
+                    if isinstance(g, str) and g.strip()
+                ]
                 for sp in sprefs:
                     if isinstance(sp, dict) and sp.get('scope') in (
                         eff_scope_for_pol,
@@ -150,6 +159,8 @@ def _compute_pack_body(c, pid, *, task_id=None, goal_id=None, scope_ref=None,
                 active_policy_summary = {
                     'policy_id': p_row['policy_id'],
                     'policy_revision': int(p_row['policy_revision']),
+                    'policy_digest': p_row['policy_digest'],
+                    'allowed_goals': allowed_goals,
                     'autonomy': p_row['autonomy'],
                     'risk_appetite': p_row['risk_appetite'],
                     'arch_priority': p_row['arch_priority'],
@@ -291,10 +302,44 @@ def _compute_pack_body(c, pid, *, task_id=None, goal_id=None, scope_ref=None,
     }
     omitted_categories = [k for k, meta in pagination.items() if meta['has_more']]
 
+    # P0-3: Surface SQLite-authoritative pending proposal & open review counts so Builder admission
+    # does not rely solely on model-supplied review_level arguments!
+    eff_goal_for_gate = goal_id or (coord_task['goal_id'] if coord_task else None)
+    pending_proposals_count = 0
+    has_prop_tbl = c.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='decision_proposals'"
+    ).fetchone()
+    if has_prop_tbl:
+        if eff_goal_for_gate:
+            pending_proposals_count = c.execute(
+                "SELECT COUNT(*) FROM decision_proposals WHERE project_id=? AND status='CAPTURED' "
+                "AND (goal_id=? OR scope_ref=? OR scope_level='project')",
+                (pid, eff_goal_for_gate, eff_goal_for_gate),
+            ).fetchone()[0]
+        else:
+            pending_proposals_count = c.execute(
+                "SELECT COUNT(*) FROM decision_proposals WHERE project_id=? AND status='CAPTURED'",
+                (pid,),
+            ).fetchone()[0]
+
+    if eff_goal_for_gate:
+        open_reviews_count = c.execute(
+            "SELECT COUNT(*) FROM review_requests WHERE project_id=? "
+            "AND status IN ('DUE', 'CREATED', 'CLAIMED', 'DISPATCHED', 'RUNNING') "
+            "AND (scope_key=? OR scope_key=? OR scope_key=?)",
+            (pid, f'goal:{eff_goal_for_gate}', eff_goal_for_gate, f'project:{pid}'),
+        ).fetchone()[0]
+    else:
+        open_reviews_count = c.execute(
+            "SELECT COUNT(*) FROM review_requests WHERE project_id=? "
+            "AND status IN ('DUE', 'CREATED', 'CLAIMED', 'DISPATCHED', 'RUNNING')",
+            (pid,),
+        ).fetchone()[0]
+
     pack = {
         'schema_version': SCHEMA_VERSION,
         'project_id': pid,
-        'goal_id': goal_id or (coord_task['goal_id'] if coord_task else None),
+        'goal_id': eff_goal_for_gate,
         'task_id': task_id,
         'scope_ref': scope_ref,
         'authority': 'context_snapshot_only',
@@ -302,6 +347,8 @@ def _compute_pack_body(c, pid, *, task_id=None, goal_id=None, scope_ref=None,
         'degraded_sources': degraded_sources,
         'coord_task': coord_task,
         'blocking_count': blocking_count,
+        'pending_proposals_count': pending_proposals_count,
+        'open_reviews_count': open_reviews_count,
         'quarantined_decisions_count': quarantined_decisions,
         'inactive_policy_decisions_count': inactive_policy_decisions,
         'active_policy': active_policy_summary,

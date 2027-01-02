@@ -16,12 +16,13 @@ import signal
 import stat
 import subprocess
 import time
+import uuid
 
 from tt_build.project import require
 from tt_build.state import local
 from tt_coord.policy import active_decision_policy
 from tt_coord.store import connect, doctor as coord_doctor, init_db, register_project
-from tt_terminal.wezterm_adapter import VALID_WORKBENCH_LAYOUTS, plan_workbench_layout
+from tt_terminal.wezterm_adapter import VALID_WORKBENCH_LAYOUTS, execute_workbench_layout, plan_workbench_layout
 from .config import (
     VALID_CHIEF_MODES,
     check_local_parent_dir,
@@ -297,10 +298,11 @@ def _find_events_files(runtime_dir: Path):
     return out
 
 
-def _poll_runtime_handshake(runtime_dir: Path, initial_offsets: dict[str, int], *, proc, timeout_s: float):
+def _poll_runtime_handshake(runtime_dir: Path, initial_offsets: dict[str, int], *, proc, timeout_s: float, expected_launch_id: str | None = None):
     """Wait for REAL ThinkTank Runtime V2 `loaded` + `coordEnabled: true` handshake event (LAUNCH-03).
 
-    NEVER treats bare process existence as READY; fails closed on early exit, FATAL error, or timeout.
+    Binds handshake strictly to `expected_launch_id` (TT_LAUNCH_ID) so concurrently starting Chiefs
+    never misread each other's `loaded` event. NEVER treats bare process existence as READY.
     """
     deadline = time.monotonic() + max(0.5, float(timeout_s))
     loaded_ev = None
@@ -326,6 +328,9 @@ def _poll_runtime_handshake(runtime_dir: Path, initial_offsets: dict[str, int], 
                     except ValueError:
                         continue
                     if obj.get('kind') == 'loaded':
+                        ev_lid = obj.get('launchId')
+                        if expected_launch_id and ev_lid != expected_launch_id:
+                            continue
                         loaded_ev = obj
                     if obj.get('kind') == 'identity_resolved' and obj.get('status') == 'VERIFIED':
                         verified_identity = True
@@ -340,6 +345,7 @@ def _poll_runtime_handshake(runtime_dir: Path, initial_offsets: dict[str, int], 
                     code='HANDSHAKE_COORD_DISABLED',
                     loaded=True,
                     coord_enabled=False,
+                    launch_id=expected_launch_id,
                     identity_state='UNAVAILABLE',
                     loaded_event=loaded_ev,
                     reason='Runtime loaded without coordEnabled=true; refusing fake READY.',
@@ -349,6 +355,7 @@ def _poll_runtime_handshake(runtime_dir: Path, initial_offsets: dict[str, int], 
                 code='HANDSHAKE_OK',
                 loaded=True,
                 coord_enabled=True,
+                launch_id=expected_launch_id,
                 identity_state='VERIFIED' if verified_identity else 'WAIT_IDENTITY',
                 loaded_event=loaded_ev,
             )
@@ -381,6 +388,8 @@ def launch_session(
     chief_mode='execution',
     cli_path=None,
     layout=None,
+    apply_layout=False,
+    root_pane_id=None,
     worktree_cwds=None,
     handshake_timeout=15.0,
     wait_for_exit=True,
@@ -388,6 +397,7 @@ def launch_session(
     env=None,
     _override_fstype=None,
     _wezterm_cli=None,
+    _layout_runner=None,
 ):
     """Opt-in unified launcher (`tt start --launch`, v1.6.3 P1 LAUNCH-01..07).
 
@@ -477,6 +487,7 @@ def launch_session(
             env_exports=plan['env_exports'],
             opencode_bin=plan['host']['path'] or '/tools/dk/tools/opencode/2.5.0/opencode.bin',
             worktree_cwds=worktree_cwds,
+            root_pane_id=root_pane_id if root_pane_id is not None else os.environ.get('WEZTERM_PANE'),
             cli_path=_wezterm_cli,
         )
         if str(layout_plan.get('status', '')).startswith('BLOCKED_'):
@@ -493,10 +504,12 @@ def launch_session(
             reason=f'OpenCode host binary not found or not executable: {host_bin!r}',
         )
 
-    # Prepare child environment: preserve user EDA environment, overlay TT_* / THINKTANK_* vars safely
+    # Prepare child environment: preserve user EDA environment, overlay TT_* / THINKTANK_* + unique TT_LAUNCH_ID!
+    launch_id = f'launch-{uuid.uuid4().hex[:12]}'
     child_env = dict(os.environ if env is None else env)
     child_env.update({k: str(v) for k, v in plan['env_exports'].items()})
     child_env.setdefault('THINKTANK_TT_BIN', tt_bin)
+    child_env['TT_LAUNCH_ID'] = launch_id
     argv = [str(host_bin), *[str(a) for a in extra_args]]
 
     runtime_dir = Path(dir_layout['runtime'])
@@ -512,7 +525,9 @@ def launch_session(
         text=True,
     )
 
-    hs = _poll_runtime_handshake(runtime_dir, initial_offsets, proc=proc, timeout_s=handshake_timeout)
+    hs = _poll_runtime_handshake(
+        runtime_dir, initial_offsets, proc=proc, timeout_s=handshake_timeout, expected_launch_id=launch_id,
+    )
     if not hs['ok']:
         # Clean up ONLY our own child PID — NEVER kill unrelated user sessions!
         if proc.poll() is None:
@@ -529,12 +544,17 @@ def launch_session(
             code=hs['code'],
             launched=False,
             plan_only=False,
+            launch_id=launch_id,
             child_pid=proc.pid,
             handshake=hs,
             active_policy=active_pol,
             layout_plan=layout_plan,
             reason=hs.get('reason'),
         )
+
+    layout_exec = None
+    if layout_plan is not None and apply_layout:
+        layout_exec = execute_workbench_layout(layout_plan, runner=_layout_runner)
 
     exit_code = None
     if wait_for_exit:
@@ -553,6 +573,7 @@ def launch_session(
         status='EXITED' if wait_for_exit else 'LAUNCHED',
         launched=True,
         plan_only=False,
+        launch_id=launch_id,
         execution_surface='ordinary_conversation_chief',
         formal_goal_v2=False,
         workspace=plan['workspace'],
@@ -571,5 +592,6 @@ def launch_session(
         } if active_pol else None,
         policy_notice=None if active_pol else 'NO_ACTIVE_POLICY: human confirmation required until operator activates a policy.',
         layout_plan=layout_plan,
+        layout_execution=layout_exec,
         argv=argv,
     )

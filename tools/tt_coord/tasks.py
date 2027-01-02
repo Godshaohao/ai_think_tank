@@ -253,6 +253,98 @@ def claim_coord_task(home, project_id, task_id, *, owner_agent, owner_session,
         con.close()
 
 
+def transfer_coord_task_owner(
+    home,
+    project_id,
+    task_id,
+    *,
+    from_session,
+    expected_epoch,
+    to_agent,
+    to_session,
+    write_paths=None,
+):
+    """P0-4: Single-transaction atomic ownership transfer from pre-claiming Chief to spawned Builder.
+
+    NEVER transitions through READY, eliminating the TOCTOU hijack window between release and re-claim.
+    Atomically updates both `coord_tasks` and active `write_intents` with CAS on `(from_session, expected_epoch)`.
+    """
+    pid = stable_id(project_id, 'project_id')
+    tid = stable_id(task_id, 'task_id')
+    src_sess = stable_id(from_session, 'from_session')
+    dst_agent = stable_id(to_agent, 'to_agent')
+    dst_sess = stable_id(to_session, 'to_session')
+    exp_ep = int(expected_epoch)
+    now = utc_now()
+
+    con = connect(home, readonly=False)
+    try:
+        def op(c):
+            _require_schema_v2(c)
+            row = c.execute(
+                'SELECT * FROM coord_tasks WHERE project_id=? AND task_id=?', (pid, tid)
+            ).fetchone()
+            if row is None:
+                return dict(status='UNKNOWN_TASK', project_id=pid, task_id=tid, schema_version=SCHEMA_VERSION)
+            if row['owner_session'] == dst_sess and row['owner_agent'] == dst_agent and row['state'] in ACTIVE_WRITER_STATES:
+                return dict(
+                    status='IDEMPOTENT_REPLAY', project_id=pid, task_id=tid,
+                    owner_agent=row['owner_agent'], owner_session=row['owner_session'],
+                    owner_epoch=row['owner_epoch'], worktree_id=row['worktree_id'],
+                    schema_version=SCHEMA_VERSION,
+                )
+            if row['state'] not in ACTIVE_WRITER_STATES or row['owner_session'] != src_sess or int(row['owner_epoch']) != exp_ep:
+                return dict(
+                    status='EPOCH_OR_OWNER_MISMATCH', project_id=pid, task_id=tid,
+                    state=row['state'], owner_session=row['owner_session'],
+                    owner_epoch=row['owner_epoch'], expected_from_session=src_sess,
+                    expected_epoch=exp_ep, schema_version=SCHEMA_VERSION,
+                )
+
+            new_epoch = exp_ep + 1
+            eff_paths = [_norm_rel_path(p) for p in write_paths] if write_paths is not None else json.loads(row['write_paths_json'])
+            dst_ag = c.execute(
+                'SELECT member_id FROM agents WHERE project_id=? AND agent_instance_id=?',
+                (pid, dst_sess),
+            ).fetchone()
+            dst_mem = dst_ag['member_id'] if dst_ag else None
+            upd = c.execute(
+                'UPDATE coord_tasks SET owner_agent=?, owner_session=?, owner_epoch=?, '
+                'write_paths_json=?, author_session=?, author_member_id=COALESCE(?, author_member_id), updated_at=? '
+                'WHERE project_id=? AND task_id=? AND owner_session=? AND owner_epoch=?',
+                (dst_agent, dst_sess, new_epoch, json.dumps(eff_paths), dst_sess, dst_mem, now,
+                 pid, tid, src_sess, exp_ep),
+            )
+            if upd.rowcount != 1:
+                return dict(status='TRANSFER_RACE_LOST', project_id=pid, task_id=tid, schema_version=SCHEMA_VERSION)
+
+            eff_wt = row['worktree_id']
+            intent_paths = eff_paths if eff_paths else ['*']
+            if eff_wt:
+                c.execute(
+                    "UPDATE write_intents SET status='RELEASED', updated_at=? "
+                    "WHERE project_id=? AND task_id=? AND status='ACTIVE'",
+                    (now, pid, tid),
+                )
+                c.execute(
+                    'INSERT INTO write_intents(project_id, intent_id, task_id, worktree_id, '
+                    'owner_agent, owner_session, paths_json, status, created_at, updated_at) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    (pid, f'wi-{tid}-{new_epoch}', tid, eff_wt, dst_agent, dst_sess,
+                     json.dumps(intent_paths), 'ACTIVE', now, now),
+                )
+            return dict(
+                status='TRANSFERRED', project_id=pid, task_id=tid, state=row['state'],
+                from_session=src_sess, owner_agent=dst_agent, owner_session=dst_sess,
+                owner_epoch=new_epoch, worktree_id=eff_wt, write_paths=eff_paths,
+                schema_version=SCHEMA_VERSION,
+            )
+
+        return write_tx(con, op)
+    finally:
+        con.close()
+
+
 def _verify_completion_evidence(con, pid, task_row, verification_ref, *,
                                 expected_candidate_ref=None, expected_ac_version=None,
                                 authorization=None, workspace=None):

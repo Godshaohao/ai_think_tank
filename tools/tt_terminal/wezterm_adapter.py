@@ -258,3 +258,79 @@ def plan_workbench_layout(
         steps=steps,
         note='Explicit pane-id safe argv layout plan; UI workbench only (does not alter task scheduling or authority).',
     )
+
+
+def execute_workbench_layout(layout_plan, *, runner=None, timeout_s=10.0):
+    """Thin WezTerm Layout Executor (v1.6.3 P1/P2): runs split-pane argv steps and records created pane IDs.
+
+    Strict boundaries:
+      - Zero modifications to WezTerm Rust core; uses safe argv lists only (NEVER `send-text`).
+      - Gracefully returns fallback plan when `wezterm` CLI is unavailable.
+      - Never claims success if any split-pane invocation returns non-zero.
+    """
+    if not isinstance(layout_plan, dict):
+        return dict(status='INVALID_PLAN', executed=False, created_panes=[])
+    st = layout_plan.get('status')
+    if st == 'FALLBACK_TERMINAL_PLAN':
+        return dict(
+            status='FALLBACK_TERMINAL_PLAN',
+            executed=False,
+            layout=layout_plan.get('layout'),
+            created_panes=[],
+            fallback_commands=layout_plan.get('fallback_commands', []),
+            zero_llm_monitor=True,
+            no_send_text_injection=True,
+            note=layout_plan.get('note'),
+        )
+    if st != 'LAYOUT_PLAN_READY':
+        return dict(
+            status=st or 'BLOCKED',
+            executed=False,
+            layout=layout_plan.get('layout'),
+            created_panes=[],
+            note=layout_plan.get('note'),
+        )
+
+    exec_fn = runner or subprocess.run
+    created_panes = []
+    errors = []
+    for step in layout_plan.get('steps', []):
+        argv = step.get('argv') or []
+        if step.get('mode') == 'primary_pane' or (len(argv) >= 2 and argv[1] != 'cli'):
+            # Primary Chief pane is launched directly by `launch_session` subprocess.Popen
+            continue
+        if any(str(tok) == 'send-text' for tok in argv):
+            errors.append({'role': step.get('role'), 'error': 'SEND_TEXT_FORBIDDEN'})
+            continue
+        try:
+            proc = exec_fn(argv, capture_output=True, text=True, timeout=float(timeout_s), check=False)
+            raw_out = (proc.stdout or '').strip()
+            pane_id = raw_out.splitlines()[0].strip() if raw_out else None
+            if proc.returncode != 0:
+                errors.append({
+                    'role': step.get('role'),
+                    'returncode': proc.returncode,
+                    'stderr': (proc.stderr or '').strip()[:200],
+                })
+            else:
+                created_panes.append({
+                    'role': step.get('role'),
+                    'pane_id': pane_id,
+                    'cwd': step.get('cwd'),
+                    'read_only': bool(step.get('read_only', False)),
+                    'zero_llm': bool(step.get('zero_llm', False)),
+                })
+        except (OSError, subprocess.SubprocessError) as exc:
+            errors.append({'role': step.get('role'), 'error': str(exc)[:200]})
+
+    return dict(
+        status='EXECUTED' if not errors else 'PARTIAL_OR_FAILED',
+        executed=not errors,
+        layout=layout_plan.get('layout'),
+        project_id=layout_plan.get('project_id'),
+        created_panes=created_panes,
+        errors=errors,
+        ui_workbench_only=True,
+        zero_llm_monitor=True,
+        no_send_text_injection=True,
+    )

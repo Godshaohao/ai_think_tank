@@ -50,9 +50,18 @@ def _init_git(path: Path):
     subprocess.run(['git', '-C', str(path), 'config', 'user.email', 't@example.com'], check=True)
     subprocess.run(['git', '-C', str(path), 'config', 'user.name', 'Test'], check=True)
     (path / 'README.md').write_text('batch def\n', encoding='utf-8')
-    (path / 'bench_g1.json').write_text('{"p99_ms": 4.2, "samples": 200}\n', encoding='utf-8')
     subprocess.run(['git', '-C', str(path), 'add', '.'], check=True)
     subprocess.run(['git', '-C', str(path), 'commit', '-qm', 'init'], check=True)
+    head_sha = subprocess.check_output(['git', '-C', str(path), 'rev-parse', 'HEAD'], text=True).strip()
+    (path / 'bench_g1.json').write_text(json.dumps({
+        'command': 'cargo bench --bench g1',
+        'exit_code': 0,
+        'samples': 200,
+        'commit_sha': head_sha,
+        'metrics': {'p99_ms': 4.2},
+    }) + '\n', encoding='utf-8')
+    subprocess.run(['git', '-C', str(path), 'add', 'bench_g1.json'], check=True)
+    subprocess.run(['git', '-C', str(path), 'commit', '-qm', 'add bench'], check=True)
 
 
 class TestV16BatchDEFCollabMemoryMonitor(unittest.TestCase):

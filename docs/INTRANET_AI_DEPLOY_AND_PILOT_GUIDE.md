@@ -168,14 +168,14 @@ mkdir -p "$TT_STATE_HOME" && chmod 700 "$TT_STATE_HOME" # 严防 0755 导致插�
   env -u PYTHONHOME python3 -B "$TT_BIN" setup --local-root /var/tmp --workspace "$PWD" --project-id my-proj --apply
   # 仅生成启动计划（默认 plan_only=True，向后兼容）：
   env -u PYTHONHOME python3 -B "$TT_BIN" start --local-root /var/tmp --workspace "$PWD" --project-id my-proj --mode execution
-  # 显式拉起 OpenCode 并等待真实 loaded + coordEnabled 握手（可选 --layout single|dual|team）：
-  env -u PYTHONHOME python3 -B "$TT_BIN" start --local-root /var/tmp --workspace "$PWD" --project-id my-proj --mode execution --launch --layout single
+  # 显式拉起 OpenCode 并等待本次进程唯一 TT_LAUNCH_ID 真实 loaded + coordEnabled 握手（可选 --layout single|dual|team 与 --apply-layout --pane-id <id>）：
+  env -u PYTHONHOME python3 -B "$TT_BIN" start --local-root /var/tmp --workspace "$PWD" --project-id my-proj --mode execution --launch --layout single --apply-layout
   # 另开只读零 LLM 监控窗格：
   env -u PYTHONHOME TT_COORD_HOME=/var/tmp/tt-coord python3 -B "$TT_BIN" panel --project my-proj --watch --interval 2
   ```
-- **受控提案激活（由 Chief/Runtime 仅凭不可变 `proposal_id` 触发，严禁手写 minutes.json 或传裸身份参数）**：
+- **受控提案激活（由父 Chief 仅凭不可变 `proposal_id` 与 `--submitter-session` 触发；严禁手写 minutes.json 或传裸身份参数；操作者离线代提须显式加 `--operator-override`）**：
   ```bash
-  env -u PYTHONHOME python3 -B "$TT_BIN" coord decision-ref submit --project my-proj --proposal-id PROP-XXXXXXXXXXXX
+  env -u PYTHONHOME python3 -B "$TT_BIN" coord decision-ref submit --project my-proj --proposal-id PROP-XXXXXXXXXXXX --submitter-session <chief_session_id>
   ```
 - **`exp5` 分阶实机必验（`H1–H7`，每臂独立 `/var/tmp/tt-exp5-*` 与 `0700` 目录，证据写入 `docs/evidence/v1_6_3_exp5_acceptance.json`）**：
   - `H1`：无 MCP 只读 DE 返回单个 `DECISION_PROPOSAL` 并干净退出（0 次搜索 `cli.py`/`policy.py`/`tools/tt`）；

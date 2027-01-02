@@ -68,6 +68,7 @@ def offline_suites(with_graphviz=False, with_opencode_e2e=False):
     yield 'v163-batch-c-proposal-activation', [*PYTHON, '-m', 'unittest', 'tests/test_v163_batch_c_proposal_activation.py']
     yield 'v163-batch-de-evidence-human-monitor', [*PYTHON, '-m', 'unittest', 'tests/test_v163_batch_de_evidence_human_monitor.py']
     yield 'v163-batch-fg-launcher-wezterm', [*PYTHON, '-m', 'unittest', 'tests/test_v163_batch_fg_launcher_wezterm.py']
+    yield 'v163-rc2-hardening', [*PYTHON, '-m', 'unittest', 'tests/test_v163_rc2_hardening.py']
     yield 'runtime-guard-python', [*PYTHON, 'tests/test_runtime_guard.py']
     for name in ('test_controller', 'test_v2_adapter', 'test_review_records'):
         yield name, [*PYTHON, '-m', 'unittest', 'discover', '-s', 'tests', '-p', f'{name}.py']

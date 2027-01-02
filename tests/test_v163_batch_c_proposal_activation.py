@@ -39,12 +39,22 @@ def _git_init(repo: Path):
     subprocess.run(['git', '-C', str(repo), 'config', 'user.email', 't@example.com'], check=True)
     subprocess.run(['git', '-C', str(repo), 'config', 'user.name', 'Test'], check=True)
     (repo / 'README.md').write_text('demo\n', encoding='utf-8')
-    (repo / 'bench_result.json').write_text(
-        json.dumps({'candidate': 'candidate-b', 'p99_us': 0.85, 'budget_us': 10.0, 'samples': 1000}),
-        encoding='utf-8',
-    )
     subprocess.run(['git', '-C', str(repo), 'add', '.'], check=True)
     subprocess.run(['git', '-C', str(repo), 'commit', '-qm', 'init'], check=True)
+    head_sha = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
+    (repo / 'bench_result.json').write_text(
+        json.dumps({
+            'command': 'python3 bench.py --candidate candidate-b',
+            'exit_code': 0,
+            'samples': 1000,
+            'commit_sha': head_sha,
+            'candidate_ref': 'candidate-b',
+            'metrics': {'p99_us': 0.85, 'budget_us': 10.0},
+        }),
+        encoding='utf-8',
+    )
+    subprocess.run(['git', '-C', str(repo), 'add', 'bench_result.json'], check=True)
+    subprocess.run(['git', '-C', str(repo), 'commit', '-qm', 'add structured bench'], check=True)
 
 
 def _make_policy_fixture(pdir: Path, repo: Path, *, project_id: str, worktree_id: str,
@@ -223,7 +233,7 @@ class TestV163BatchCProposalActivation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'DISPATCH_NOT_COMPLETED'):
             activate_captured_proposal(
                 self.home, 'proj-c', cap_inc['proposal']['proposal_id'],
-                authorization=self.auth, workspace=str(self.repo),
+                submitter_session='ses-chief-1', authorization=self.auth, workspace=str(self.repo),
             )
 
         # Abnormal BLOCKED DE status rejected even with COMPLETED dispatch
@@ -237,7 +247,7 @@ class TestV163BatchCProposalActivation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'DE_ABNORMAL_TERMINATION'):
             activate_captured_proposal(
                 self.home, 'proj-c', cap_abn['proposal']['proposal_id'],
-                authorization=self.auth, workspace=str(self.repo),
+                submitter_session='ses-chief-1', authorization=self.auth, workspace=str(self.repo),
             )
         agent_heartbeat(self.home, 'proj-c', 'ses-de-1', status='EXITED', worktree_id=self.wt)
 
@@ -246,7 +256,7 @@ class TestV163BatchCProposalActivation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'POLICY_UNAVAILABLE'):
             activate_captured_proposal(
                 self.home, 'proj-c', cap_abn['proposal']['proposal_id'],
-                authorization=self.auth, workspace=str(self.repo),
+                submitter_session='ses-chief-1', authorization=self.auth, workspace=str(self.repo),
             )
 
         # Consultative policy -> rejected (AUTONOMY_INSUFFICIENT)
@@ -258,7 +268,7 @@ class TestV163BatchCProposalActivation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'AUTONOMY_INSUFFICIENT'):
             activate_captured_proposal(
                 self.home, 'proj-c', cap_abn['proposal']['proposal_id'],
-                policy_id='pol-cons', authorization=auth_cons, workspace=str(self.repo),
+                submitter_session='ses-chief-1', policy_id='pol-cons', authorization=auth_cons, workspace=str(self.repo),
             )
 
     def test_act04_act05_immutable_winner_preserved_on_conflict_and_crash_recovery(self):
@@ -284,7 +294,7 @@ class TestV163BatchCProposalActivation(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'SIMULATED_CRASH_BEFORE_COMMIT'):
             activate_captured_proposal(
                 self.home, 'proj-c', cap_win['proposal']['proposal_id'],
-                authorization=self.auth, workspace=str(self.repo),
+                submitter_session='ses-chief-1', authorization=self.auth, workspace=str(self.repo),
                 _fault_hook=crash_before_commit,
             )
         con = connect(self.home, readonly=True)
@@ -294,7 +304,7 @@ class TestV163BatchCProposalActivation(unittest.TestCase):
         # Retry after crash succeeds cleanly (without re-dispatching DE!)
         win_res = activate_captured_proposal(
             self.home, 'proj-c', cap_win['proposal']['proposal_id'],
-            authorization=self.auth, workspace=str(self.repo),
+            submitter_session='ses-chief-1', authorization=self.auth, workspace=str(self.repo),
         )
         self.assertEqual(win_res['status'], 'ACTIVATED')
         win_file = Path(win_res['authority_path'])
@@ -304,7 +314,7 @@ class TestV163BatchCProposalActivation(unittest.TestCase):
         # and MUST NOT overwrite or delete the winner's immutable file!
         lose_res = activate_captured_proposal(
             self.home, 'proj-c', cap_lose['proposal']['proposal_id'],
-            authorization=self.auth, workspace=str(self.repo),
+            submitter_session='ses-chief-1', authorization=self.auth, workspace=str(self.repo),
         )
         self.assertEqual(lose_res['status'], 'DECISION_CONFLICT')
         self.assertTrue(win_file.is_file(), 'Conflicting submission must NEVER delete winner file!')
@@ -320,7 +330,7 @@ class TestV163BatchCProposalActivation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'CAS_REVISION_CONFLICT'):
             activate_captured_proposal(
                 self.home, 'proj-c', cap_r2['proposal']['proposal_id'],
-                expected_revision=0, authorization=self.auth, workspace=str(self.repo),
+                submitter_session='ses-chief-1', expected_revision=0, authorization=self.auth, workspace=str(self.repo),
             )
         self.assertTrue(win_file.is_file())
 
@@ -334,11 +344,11 @@ class TestV163BatchCProposalActivation(unittest.TestCase):
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             f1 = pool.submit(
                 activate_captured_proposal, self.home, 'proj-c', cap_r2['proposal']['proposal_id'],
-                expected_revision=1, authorization=self.auth, workspace=str(self.repo),
+                submitter_session='ses-chief-1', expected_revision=1, authorization=self.auth, workspace=str(self.repo),
             )
             f2 = pool.submit(
                 activate_captured_proposal, self.home, 'proj-c', cap_r2b['proposal']['proposal_id'],
-                expected_revision=1, authorization=self.auth, workspace=str(self.repo),
+                submitter_session='ses-chief-1', expected_revision=1, authorization=self.auth, workspace=str(self.repo),
             )
             r_a, r_b = f1.result(), f2.result()
         statuses = sorted([r_a['status'], r_b['status']])

@@ -39,7 +39,7 @@ if {emit_loaded!r} and state_home:
     ev_dir = Path(state_home) / 'runtime-v2'
     ev_dir.mkdir(parents=True, exist_ok=True)
     with (ev_dir / 'events.jsonl').open('a', encoding='utf-8') as fh:
-        fh.write(json.dumps({{'kind': 'loaded', 'coordEnabled': {coord_enabled!r}, 'edaPreserved': os.environ.get('LM_LICENSE_FILE')}}) + '\\n')
+        fh.write(json.dumps({{'kind': 'loaded', 'launchId': os.environ.get('TT_LAUNCH_ID'), 'coordEnabled': {coord_enabled!r}, 'edaPreserved': os.environ.get('LM_LICENSE_FILE')}}) + '\\n')
         if {emit_verified!r}:
             fh.write(json.dumps({{'kind': 'identity_resolved', 'role': 'chief', 'status': 'VERIFIED'}}) + '\\n')
 time.sleep({sleep_s!r})

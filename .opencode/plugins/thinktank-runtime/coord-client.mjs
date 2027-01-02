@@ -260,6 +260,21 @@ export function createCoordClient({
       return invoke(args, {mutate: true});
     },
 
+    transferCoordTaskOwner({taskId, fromSession, ownerEpoch, ownerAgent, ownerSession, writePaths = null} = {}) {
+      if (!enabled || !taskId || !fromSession || !ownerAgent || !ownerSession || ownerEpoch == null) {
+        return {status: 'DISABLED'};
+      }
+      const args = [
+        'coord-task', 'transfer-owner', '--project', projectId, '--task', String(taskId),
+        '--from-session', String(fromSession), '--owner-epoch', String(ownerEpoch),
+        '--owner-agent', String(ownerAgent), '--owner-session', String(ownerSession),
+      ];
+      if (Array.isArray(writePaths)) {
+        for (const wp of writePaths) args.push('--write-path', String(wp));
+      }
+      return invoke(args, {mutate: true});
+    },
+
     transitionCoordTask({taskId, nextState, ownerEpoch, ownerSession, verificationRef = null, candidateRef = null, authorization = null} = {}) {
       if (!enabled || !taskId || !nextState || ownerEpoch == null || !ownerSession) return {status: 'DISABLED'};
       const args = [

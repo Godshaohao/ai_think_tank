@@ -406,7 +406,8 @@ export function renderEnvironmentContextPrompt({
   } else if (normRole === 'chief') {
     if (route.decision_submit_route === 'REQUEST_TRUSTED_ACTIVATION' && envSnap?.tt_bin) {
       const projArg = envSnap.project_id ?? '<project>';
-      decisionRule = `When Decision Expert completes and Runtime attaches an immutable proposal_id, request controlled activation via \`env -u PYTHONHOME python3 -B ${envSnap.tt_bin} coord decision-ref submit --project ${projArg} --proposal-id <PROP_ID>\` (verify status=ACTIVATED). NEVER rewrite DE's selected option/evidence, NEVER pass forged decider args, and NEVER hand-write minutes.json as POLICY_AUTHORIZED.`;
+      const subFlag = route.session_id ? ` --submitter-session ${route.session_id}` : ' --submitter-session <SESSION_ID>';
+      decisionRule = `When Decision Expert completes and Runtime attaches an immutable proposal_id, request controlled activation via \`env -u PYTHONHOME python3 -B ${envSnap.tt_bin} coord decision-ref submit --project ${projArg} --proposal-id <PROP_ID>${subFlag}\` (verify status=ACTIVATED). NEVER rewrite DE's selected option/evidence, NEVER pass forged decider args, and NEVER hand-write minutes.json as POLICY_AUTHORIZED.`;
     } else {
       decisionRule = `Formal decision activation route is ${route.decision_submit_route} (${route.reason_code}); keep unactivated technical proposals as DRAFT/BLOCKED and never fabricate POLICY_AUTHORIZED.`;
     }
