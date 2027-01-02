@@ -109,6 +109,45 @@ def _exact_read_snapshot_extras(home, pid, *, limit=10):
             (pid,),
         ).fetchone()[0]
 
+        # v1.6.3 P0-F: Deterministic read-only Decision Proposal & Dispatch lifecycle projection (zero LLM)
+        proposals_by_status = {}
+        recent_proposals = []
+        has_prop_tbl = con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='decision_proposals'"
+        ).fetchone()
+        if has_prop_tbl:
+            for st_row in con.execute(
+                'SELECT status, COUNT(*) AS cnt FROM decision_proposals WHERE project_id=? GROUP BY status',
+                (pid,),
+            ).fetchall():
+                proposals_by_status[st_row['status']] = st_row['cnt']
+            for pr in con.execute(
+                'SELECT proposal_id, decision_id, requested_revision, scope_level, scope_ref, '
+                'selected, decider_session, dispatch_id, attempt_no, completion_status, status, '
+                'reason_code, captured_at, activated_decision_rev '
+                'FROM decision_proposals WHERE project_id=? ORDER BY captured_at DESC LIMIT ?',
+                (pid, limit),
+            ).fetchall():
+                d = dict(pr)
+                if d['status'] == 'CAPTURED':
+                    d['next_action'] = (
+                        'enable_dispatch_sync_or_review_receipt'
+                        if not d.get('dispatch_id')
+                        else f"tt coord decision-ref submit --project {pid} --proposal-id {d['proposal_id']}"
+                    )
+                elif d['status'] == 'ACTIVATED':
+                    d['next_action'] = 'ready_for_builder_or_verification'
+                else:
+                    d['next_action'] = 'inspect_proposal_rejection_or_re_deliberate'
+                recent_proposals.append(d)
+
+        dispatch_counts = {}
+        for dr in con.execute(
+            'SELECT state, COUNT(*) AS cnt FROM dispatch_attempts WHERE project_id=? GROUP BY state',
+            (pid,),
+        ).fetchall():
+            dispatch_counts[dr['state']] = dr['cnt']
+
         return dict(
             open_objections_total=open_obj_total,
             blocking_objections_total=blocking_obj_total,
@@ -118,6 +157,10 @@ def _exact_read_snapshot_extras(home, pid, *, limit=10):
             blackboard_posts=bb_rows,
             unread_mailbox_total=unread_mailbox,
             pending_recovery_total=pending_recovery,
+            proposals_by_status=proposals_by_status,
+            proposals_total=sum(proposals_by_status.values()),
+            recent_proposals=recent_proposals,
+            dispatch_counts=dispatch_counts,
         )
     finally:
         con.close()
@@ -198,11 +241,14 @@ def build_panel_snapshot(home, project_id, *, view=None, limit=10, cursor=0,
         or stor['status'] in ('SOFT_LIMIT', 'CRITICAL')
         or evs.get('reset_required', False)
     )
+    failed_dispatches = int(extras['dispatch_counts'].get('DISPATCH_FAILED', 0)) + int(extras['dispatch_counts'].get('DISPATCH_UNKNOWN', 0))
+    pending_proposals = int(extras['proposals_by_status'].get('CAPTURED', 0))
     needs_attention = (
         extras['blocking_objections_total'] > 0
         or own_conflicts['conflict_count'] > 0
         or extras['pending_recovery_total'] > 0
         or (ag['coverage'].get('conflict_count') or 0) > 0
+        or failed_dispatches > 0
     )
     overall = 'DEGRADED' if is_degraded else ('ATTENTION_REQUIRED' if needs_attention else 'OK')
 
@@ -260,6 +306,13 @@ def build_panel_snapshot(home, project_id, *, view=None, limit=10, cursor=0,
             'open_material_objections': extras['blocking_objections_total'],
             'lifecycle': rev_lifecycle,
             'requests': revs['reviews'],
+            'decision_proposals': {
+                'total': extras['proposals_total'],
+                'by_status': extras['proposals_by_status'],
+                'pending_activation': pending_proposals,
+                'recent': extras['recent_proposals'],
+            },
+            'dispatch_summary': extras['dispatch_counts'],
             'open_objections': extras['open_objections_page'],
             'truncated': extras['open_objections_total'] > len(extras['open_objections_page']),
             'blackboard': blackboard_sub,

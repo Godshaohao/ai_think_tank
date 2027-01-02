@@ -718,6 +718,61 @@ export async function setupRuntime(ctx,{
     mode:'audit_only',
    });
   }
+  // v1.6.3 P0-E (ADMIT-01..03): Deterministic Builder admission gate BEFORE any claim/dispatch/ownership mutation!
+  if(coord?.enabled&&chiefMode!=='monitor'&&['subagent','task'].includes(e.tool)){
+   const targetAgent=String(e.input?.agent??e.input?.subagent_type??e.input?.role??'').trim().toLowerCase();
+   if(targetAgent==='builder'){
+    const scope=sessionScopeFor(e.sessionID);
+    const admGoal=typeof e.input?.goal_id==='string'&&e.input.goal_id?e.input.goal_id:scope.goalId;
+    const admTask=typeof e.input?.task_id==='string'&&e.input.task_id?e.input.task_id:scope.taskId;
+    const reviewLevel=String(e.input?.review_level??e.input?.deliberation_level??'').trim().toUpperCase();
+    const cpAdm=typeof coord.queryContextPack==='function'
+     ?coord.queryContextPack({recipient:e.sessionID??'chief',goalId:admGoal,taskId:admTask,scopeRef:admGoal??coord.projectId})
+     :null;
+    const admPack=cpAdm?.pack??null;
+    const activePol=admPack?.active_policy??null;
+    const approvedDecs=Array.isArray(admPack?.approved_decisions)?admPack.approved_decisions:[];
+    const hasHumanApproval=approvedDecs.some(d=>d.status==='APPROVED'&&(d.trust_status==='VERIFIED_HUMAN'||d.proof_kind==='VERIFIED_HUMAN'));
+    const hasVerifiedDecision=approvedDecs.some(d=>d.status==='APPROVED'&&['VERIFIED_HUMAN','POLICY_AUTHORIZED'].includes(d.trust_status??d.proof_kind));
+    const blockingCount=Number(admPack?.blocking_count??0);
+    let admitCode='ADMITTED';
+    let admitBlocked=false;
+    let nextAction='proceed_with_builder';
+    if(activePol?.autonomy==='consultative'&&!hasHumanApproval){
+     admitCode='CONSULTATIVE_IMPLEMENTATION_UNAPPROVED';
+     admitBlocked=true;
+     nextAction='obtain_verified_human_approval_before_builder';
+    }else if((reviewLevel==='L2'||reviewLevel==='L3')&&blockingCount>0){
+     admitCode='BLOCKING_OBJECTION_UNRESOLVED';
+     admitBlocked=true;
+     nextAction='resolve_open_blocking_objections_before_builder';
+    }else if((reviewLevel==='L2'||reviewLevel==='L3')&&!hasVerifiedDecision){
+     admitCode='DECISION_REQUIRED_BEFORE_BUILD';
+     admitBlocked=true;
+     nextAction='run_de_deliberation_and_activate_decision_ref_first';
+    }
+    emit({
+     kind:'builder_admission',
+     projectId:coord.projectId,
+     worktreeId:effWorktreeId??null,
+     hostInstanceId:hostId,
+     session:e.sessionID??null,
+     goalId:admGoal??null,
+     taskId:admTask??null,
+     targetAgent:'builder',
+     autonomy:activePol?.autonomy??'none',
+     reviewLevel:reviewLevel||'L0/L1',
+     status:admitBlocked?'REJECTED':'ADMITTED',
+     code:admitCode,
+     blockingCount,
+     approvedDecisions:approvedDecs.length,
+     nextAction,
+    });
+    if(admitBlocked&&mode==='enforce'){
+     throw Error(`ThinkTank ${admitCode} ${JSON.stringify({code:admitCode,autonomy:activePol?.autonomy??'none',reviewLevel:reviewLevel||'L0/L1',goalId:admGoal,nextAction})}: Builder dispatch denied without leaving orphan claims.`);
+    }
+   }
+  }
   if(autoCoordClaim&&coord?.enabled&&chiefMode!=='monitor'&&['subagent','task'].includes(e.tool)){
    const cTaskId=typeof e.input?.task_id==='string'&&e.input.task_id.trim()?e.input.task_id.trim():null;
    const cAgent=e.input?.agent??e.input?.subagent_type??e.input?.role??null;
@@ -726,7 +781,24 @@ export async function setupRuntime(ctx,{
    if(cTaskId&&cAgent&&cAgent!=='monitor'){
     const cGoal=typeof e.input?.goal_id==='string'&&e.input.goal_id?e.input.goal_id:sessionScopeFor(e.sessionID).goalId;
     coord.registerCoordTask({taskId:cTaskId,goalId:cGoal,worktreeId:effWorktreeId,writePaths:cPaths});
-    pendingCoordDispatches.set(`${e.sessionID??''}:${cCallKey??''}`,{taskId:cTaskId,goalId:cGoal,agent:cAgent,writePaths:cPaths,worktreeId:effWorktreeId});
+    // ADMIT-04: Pre-claim write scope BEFORE child subagent starts writing so first-write-before-claim cannot slip through!
+    let preClaimed=null;
+    if(String(cAgent).trim().toLowerCase()==='builder'&&cPaths.length>0&&e.sessionID){
+     preClaimed=coord.claimCoordTask({
+      taskId:cTaskId,ownerAgent:'builder',ownerSession:e.sessionID,
+      worktreeId:effWorktreeId,writePaths:cPaths,
+     });
+     emit({kind:'coord_task_claim',action:'pre_claim_before_dispatch',taskId:cTaskId,parentSession:e.sessionID,
+      status:preClaimed?.status??'DEGRADED',ownerEpoch:preClaimed?.owner_epoch??null,
+      worktreeId:effWorktreeId,writePaths:cPaths});
+     if(mode==='enforce'&&effOwnershipMode==='enforce'&&preClaimed?.status==='SHARED_WORKTREE_CONFLICT'){
+      throw Error(`ThinkTank SHARED_WORKTREE_CONFLICT ${JSON.stringify(preClaimed)}: overlapping write_paths already claimed in worktree ${effWorktreeId}.`);
+     }
+    }
+    pendingCoordDispatches.set(`${e.sessionID??''}:${cCallKey??''}`,{
+     taskId:cTaskId,goalId:cGoal,agent:cAgent,writePaths:cPaths,worktreeId:effWorktreeId,
+     preClaimedEpoch:preClaimed?.owner_epoch??null,
+    });
    }
   }
   if(dispatches&&['subagent','task'].includes(e.tool)){
