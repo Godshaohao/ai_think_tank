@@ -264,7 +264,7 @@ class TestCoordR4MailboxMcp(unittest.TestCase):
         out = json.loads(p.stdout)
         self.assertEqual(out['status'], 'MIGRATED')
         self.assertEqual(out['from_version'], 2)
-        self.assertEqual(out['schema_version'], 5)
+        self.assertEqual(out['schema_version'], 6)
         self.assertTrue(Path(out['backup_path']).is_file())
 
 

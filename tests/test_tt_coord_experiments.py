@@ -138,7 +138,7 @@ class TestForkExperimentsP5(unittest.TestCase):
         out = self.cli('migrate', env=dict(self.env, TT_COORD_HOME=str(v3_dir)))
         self.assertEqual(out['status'], 'MIGRATED')
         self.assertEqual(out['from_version'], 3)
-        self.assertEqual(out['schema_version'], 5)
+        self.assertEqual(out['schema_version'], 6)
 
 
 if __name__ == '__main__':

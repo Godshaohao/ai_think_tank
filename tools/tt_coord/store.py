@@ -20,7 +20,7 @@ import uuid
 from tt_build.project import digest, ident, require
 from tt_build.state import local, private
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 SCHEMA_PATH = Path(__file__).resolve().parent / 'schema.sql'
 DB_FILENAME = 'coord.sqlite'
 DEFAULT_BUSY_TIMEOUT_MS = 5000
@@ -238,10 +238,15 @@ def normalize_agent_status(raw_status, *, heartbeat_at=None, last_seen=None,
     )
 
 
+VALID_ROLE_STATUSES = ('PENDING', 'VERIFIED', 'CONFLICT')
+
+
 def register_agent(home, project_id, agent_instance_id, role=None, *, alias=None,
                    host_instance_id=None, worktree_id=None, mode='execution',
-                   model=None, read_only=None, status='ACTIVE'):
-    """Register an agent instance (distinct from role) within a project for Mailbox/MCP/Monitor (B1)."""
+                   model=None, read_only=None, status='ACTIVE',
+                   role_revision=None, role_status=None, role_provenance=None,
+                   source_namespace='default', member_id=None):
+    """Register an agent instance (distinct from role and optional member) within a project (B1 / v1.6)."""
     pid = stable_id(project_id, 'project_id')
     aid = stable_id(agent_instance_id, 'agent_instance_id')
     # Missing/empty role MUST default to UNKNOWN, never 'chief' (B1).
@@ -250,8 +255,16 @@ def register_agent(home, project_id, agent_instance_id, role=None, *, alias=None
     alias_s = stable_id(alias, 'alias') if alias else None
     host_s = stable_id(host_instance_id, 'host_instance_id') if host_instance_id else None
     wt_s = stable_id(worktree_id, 'worktree_id') if worktree_id else None
+    ns_s = stable_id(source_namespace, 'source_namespace') if source_namespace else 'default'
+    mem_s = stable_id(member_id, 'member_id') if member_id else None
     model_s = sanitize_untrusted_text(model, 128) if model else None
     ro_flag = 1 if (mode == 'monitor' or bool(read_only)) else 0
+
+    eff_role_status = str(role_status).upper() if role_status else ('PENDING' if role_s == 'UNKNOWN' else 'VERIFIED')
+    require(eff_role_status in VALID_ROLE_STATUSES, f'invalid role_status: {eff_role_status}')
+    eff_role_rev = int(role_revision) if role_revision is not None else (0 if role_s == 'UNKNOWN' else 1)
+    require(eff_role_rev >= 0, 'role_revision must be >= 0')
+    prov_json = json.dumps(role_provenance if isinstance(role_provenance, dict) else {}, ensure_ascii=False, sort_keys=True)
     now = utc_now()
     con = connect(home, readonly=False)
     try:
@@ -259,39 +272,176 @@ def register_agent(home, project_id, agent_instance_id, role=None, *, alias=None
             _require_schema_v2(c)
             require(c.execute('SELECT 1 FROM projects WHERE project_id=?', (pid,)).fetchone() is not None,
                     'unknown project_id')
+            if mem_s is not None:
+                m_row = c.execute(
+                    "SELECT member_id, status FROM members WHERE project_id=? AND member_id=?",
+                    (pid, mem_s),
+                ).fetchone()
+                require(m_row is not None and m_row['status'] == 'ACTIVE',
+                        f'UNAUTHORIZED_MEMBER_BINDING: unknown or inactive member_id={mem_s!r}')
             existing_ag = c.execute(
-                'SELECT host_instance_id, status, heartbeat_at, last_seen FROM agents WHERE project_id=? AND agent_instance_id=?',
+                'SELECT host_instance_id, status, heartbeat_at, last_seen, role, role_revision, '
+                'role_status, activation_epoch, source_namespace, member_id '
+                'FROM agents WHERE project_id=? AND agent_instance_id=?',
                 (pid, aid),
             ).fetchone()
-            if existing_ag is not None and host_s and existing_ag['host_instance_id'] and existing_ag['host_instance_id'] != host_s:
+            next_act_epoch = 1
+            if existing_ag is not None:
+                ex_ns = existing_ag['source_namespace'] or 'default'
+                require(ex_ns == ns_s,
+                        f"SOURCE_NAMESPACE_CONFLICT: session {aid!r} belongs to namespace {ex_ns!r}, incoming {ns_s!r}")
                 ex_norm = normalize_agent_status(
                     existing_ag['status'], heartbeat_at=existing_ag['heartbeat_at'],
                     last_seen=existing_ag['last_seen'],
                 )
-                if ex_norm['display_status'] not in ('EXITED', 'STALE', 'COMPLETED', 'UNKNOWN'):
+                if host_s and existing_ag['host_instance_id'] and existing_ag['host_instance_id'] != host_s:
+                    if ex_norm['display_status'] not in ('EXITED', 'STALE', 'COMPLETED', 'UNKNOWN'):
+                        raise ValueError(
+                            f"HOST_INSTANCE_CONFLICT: agent_instance_id={aid} is active on host "
+                            f"{existing_ag['host_instance_id']!r} (incoming host={host_s!r})"
+                        )
+                # Legitimate reconnect from EXITED/STALE/COMPLETED bumps activation_epoch monotonically.
+                cur_ep = int(existing_ag['activation_epoch'] or 1)
+                if ex_norm['display_status'] in ('EXITED', 'STALE', 'COMPLETED'):
+                    next_act_epoch = cur_ep + 1
+                else:
+                    next_act_epoch = cur_ep
+                # Monotonic role_revision: stale lower incoming revision never overwrites newer verified role!
+                cur_rev = int(existing_ag['role_revision'] or 0)
+                if role_s != 'UNKNOWN' and eff_role_rev < cur_rev:
                     raise ValueError(
-                        f"HOST_INSTANCE_CONFLICT: agent_instance_id={aid} is active on host "
-                        f"{existing_ag['host_instance_id']!r} (incoming host={host_s!r})"
+                        f"STALE_ROLE_REVISION: incoming role_revision={eff_role_rev} < current={cur_rev} for {aid}"
                     )
+                if role_s != 'UNKNOWN' and existing_ag['role'] != 'UNKNOWN' and role_s != existing_ag['role'] and eff_role_rev <= cur_rev:
+                    eff_role_rev_use = cur_rev + 1
+                else:
+                    eff_role_rev_use = max(cur_rev, eff_role_rev) if role_s != 'UNKNOWN' else cur_rev
+            else:
+                eff_role_rev_use = eff_role_rev
+
             c.execute(
-                'INSERT INTO agents(project_id, agent_instance_id, alias, role, mode, model, worktree_id, '
-                'host_instance_id, status, read_only, heartbeat_at, last_seen, source_id, source) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?) '
+                'INSERT INTO agents(project_id, agent_instance_id, alias, role, role_revision, role_status, '
+                'role_provenance_json, mode, model, worktree_id, host_instance_id, activation_epoch, '
+                'member_id, source_namespace, status, read_only, heartbeat_at, last_seen, source_id, source) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?) '
                 'ON CONFLICT(project_id, agent_instance_id) DO UPDATE SET '
                 'alias=COALESCE(excluded.alias, agents.alias), '
                 "role=CASE WHEN excluded.role='UNKNOWN' AND agents.role!='UNKNOWN' THEN agents.role ELSE excluded.role END, "
+                "role_revision=CASE WHEN excluded.role='UNKNOWN' AND agents.role!='UNKNOWN' THEN agents.role_revision ELSE MAX(agents.role_revision, excluded.role_revision) END, "
+                "role_status=CASE WHEN excluded.role='UNKNOWN' AND agents.role!='UNKNOWN' THEN agents.role_status ELSE excluded.role_status END, "
+                "role_provenance_json=CASE WHEN excluded.role='UNKNOWN' AND agents.role!='UNKNOWN' THEN agents.role_provenance_json ELSE excluded.role_provenance_json END, "
                 'mode=excluded.mode, model=COALESCE(excluded.model, agents.model), '
                 'worktree_id=COALESCE(excluded.worktree_id, agents.worktree_id), '
                 'host_instance_id=COALESCE(excluded.host_instance_id, agents.host_instance_id), '
+                'activation_epoch=excluded.activation_epoch, '
+                'member_id=COALESCE(excluded.member_id, agents.member_id), '
                 'status=excluded.status, read_only=excluded.read_only, '
                 'heartbeat_at=excluded.heartbeat_at, last_seen=excluded.last_seen',
-                (pid, aid, alias_s, role_s, mode, model_s, wt_s, host_s, status, ro_flag, now, now, 'operator_registered'),
+                (pid, aid, alias_s, role_s, eff_role_rev_use, eff_role_status, prov_json,
+                 mode, model_s, wt_s, host_s, next_act_epoch, mem_s, ns_s, status, ro_flag, now, now, 'operator_registered'),
             )
+            if mem_s is not None:
+                c.execute(
+                    'INSERT INTO member_bindings(project_id, member_id, agent_instance_id, bound_role, status, bound_by, bound_at) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?) '
+                    'ON CONFLICT(project_id, member_id, agent_instance_id) DO UPDATE SET '
+                    'bound_role=excluded.bound_role, status=excluded.status, bound_at=excluded.bound_at',
+                    (pid, mem_s, aid, role_s, 'ACTIVE', 'operator', now),
+                )
             row = dict(c.execute(
                 'SELECT * FROM agents WHERE project_id=? AND agent_instance_id=?', (pid, aid)
             ).fetchone())
             return dict(status='REGISTERED', agent=row, schema_version=SCHEMA_VERSION)
         return write_tx(con, op)
+    finally:
+        con.close()
+
+
+def create_member(home, project_id, display_alias, *, member_id=None, created_by='operator'):
+    """Create an explicit, system-assigned stable Member seat (duplicate display aliases get distinct member_ids, ID-08)."""
+    pid = stable_id(project_id, 'project_id')
+    alias_s = sanitize_untrusted_text(display_alias, 64)
+    require(bool(alias_s), 'display_alias must be non-empty')
+    mid = stable_id(member_id, 'member_id') if member_id else f"mem-{uuid.uuid4().hex[:12]}"
+    now = utc_now()
+    con = connect(home, readonly=False)
+    try:
+        def op(c):
+            _require_schema_v2(c)
+            require(c.execute('SELECT 1 FROM projects WHERE project_id=?', (pid,)).fetchone() is not None,
+                    'unknown project_id')
+            ex = c.execute('SELECT * FROM members WHERE project_id=? AND member_id=?', (pid, mid)).fetchone()
+            if ex is not None:
+                return dict(status='ALREADY_EXISTS', member=dict(ex), schema_version=SCHEMA_VERSION)
+            c.execute(
+                'INSERT INTO members(project_id, member_id, display_alias, status, created_by, created_at, updated_at) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                (pid, mid, alias_s, 'ACTIVE', sanitize_untrusted_text(created_by, 64), now, now),
+            )
+            row = dict(c.execute('SELECT * FROM members WHERE project_id=? AND member_id=?', (pid, mid)).fetchone())
+            return dict(status='CREATED', member=row, schema_version=SCHEMA_VERSION)
+        return write_tx(con, op)
+    finally:
+        con.close()
+
+
+def bind_member_session(home, project_id, member_id, agent_instance_id, *, bound_role=None, bound_by='operator'):
+    """Explicitly bind an existing session (`agent_instance_id`) to an active Member seat without merging roles/permissions (ID-08)."""
+    pid = stable_id(project_id, 'project_id')
+    mid = stable_id(member_id, 'member_id')
+    aid = stable_id(agent_instance_id, 'agent_instance_id')
+    role_s = stable_id(bound_role, 'bound_role') if bound_role else None
+    now = utc_now()
+    con = connect(home, readonly=False)
+    try:
+        def op(c):
+            _require_schema_v2(c)
+            m = c.execute("SELECT * FROM members WHERE project_id=? AND member_id=? AND status='ACTIVE'", (pid, mid)).fetchone()
+            require(m is not None, f'UNAUTHORIZED_MEMBER_BINDING: unknown or inactive member_id={mid!r}')
+            ag = c.execute('SELECT * FROM agents WHERE project_id=? AND agent_instance_id=?', (pid, aid)).fetchone()
+            require(ag is not None, f'unknown agent_instance_id={aid!r}')
+            if ag['member_id'] and ag['member_id'] != mid:
+                raise ValueError(f"MEMBER_REBIND_CONFLICT: session {aid!r} is already bound to member {ag['member_id']!r}")
+            eff_role = role_s or ag['role'] or 'UNKNOWN'
+            c.execute(
+                'UPDATE agents SET member_id=? WHERE project_id=? AND agent_instance_id=?',
+                (mid, pid, aid),
+            )
+            c.execute(
+                'INSERT INTO member_bindings(project_id, member_id, agent_instance_id, bound_role, status, bound_by, bound_at) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?) '
+                'ON CONFLICT(project_id, member_id, agent_instance_id) DO UPDATE SET '
+                'bound_role=excluded.bound_role, status=excluded.status, bound_at=excluded.bound_at',
+                (pid, mid, aid, eff_role, 'ACTIVE', sanitize_untrusted_text(bound_by, 64), now),
+            )
+            binding = dict(c.execute(
+                'SELECT * FROM member_bindings WHERE project_id=? AND member_id=? AND agent_instance_id=?',
+                (pid, mid, aid),
+            ).fetchone())
+            return dict(status='BOUND', binding=binding, schema_version=SCHEMA_VERSION)
+        return write_tx(con, op)
+    finally:
+        con.close()
+
+
+def list_members(home, project_id):
+    pid = stable_id(project_id, 'project_id')
+    con = connect(home, readonly=True)
+    try:
+        _require_schema_v2(con)
+        mems = [dict(r) for r in con.execute(
+            'SELECT * FROM members WHERE project_id=? ORDER BY created_at, member_id', (pid,)
+        ).fetchall()]
+        for m in mems:
+            m['sessions'] = [dict(b) for b in con.execute(
+                'SELECT b.agent_instance_id, b.bound_role, b.status AS binding_status, b.bound_at, '
+                'a.role, a.role_revision, a.role_status, a.status AS session_status, a.worktree_id '
+                'FROM member_bindings b LEFT JOIN agents a '
+                'ON a.project_id=b.project_id AND a.agent_instance_id=b.agent_instance_id '
+                'WHERE b.project_id=? AND b.member_id=? ORDER BY b.bound_at',
+                (pid, m['member_id']),
+            ).fetchall()]
+        return dict(status='OK', project_id=pid, members=mems, schema_version=SCHEMA_VERSION)
     finally:
         con.close()
 
@@ -784,10 +934,13 @@ def agent_list(home, project_id, *, limit=DEFAULT_PAGE_LIMIT,
         ).fetchall()]
         enriched = []
         reg_chiefs = 0
+        verified_chiefs = 0
         active_chiefs = 0
         monitors = 0
         stale_cnt = 0
         unknown_cnt = 0
+        conflict_cnt = 0
+        member_ids = set()
         for r in all_agents:
             norm = normalize_agent_status(
                 r.get('status'), heartbeat_at=r.get('heartbeat_at'),
@@ -797,10 +950,16 @@ def agent_list(home, project_id, *, limit=DEFAULT_PAGE_LIMIT,
             r.update(norm)
             r['read_only'] = bool(r.get('read_only'))
             r['managed'] = (r.get('source') == 'operator_registered')
+            if r.get('member_id'):
+                member_ids.add(r['member_id'])
+            if r.get('role_status') == 'CONFLICT':
+                conflict_cnt += 1
             if r.get('mode') == 'monitor' or r['read_only']:
                 monitors += 1
             elif r.get('role') == 'chief':
                 reg_chiefs += 1
+                if r.get('role_status', 'VERIFIED') == 'VERIFIED':
+                    verified_chiefs += 1
                 if norm['display_status'] in ('RUNNING', 'WAITING_TOOL', 'WAITING_USER', 'WAIT_HUMAN', 'IDLE'):
                     active_chiefs += 1
             if norm['display_status'] == 'STALE':
@@ -829,10 +988,13 @@ def agent_list(home, project_id, *, limit=DEFAULT_PAGE_LIMIT,
             coverage=dict(
                 scope='single_host_sqlite_wal',
                 registered_chiefs=reg_chiefs,
+                registered_verified_chiefs=verified_chiefs,
                 observed_active_chiefs=active_chiefs,
                 monitor_observers=monitors,
                 stale_count=stale_cnt,
                 unknown_count=unknown_cnt,
+                conflict_count=conflict_cnt,
+                unique_members=len(member_ids),
             ),
             projection=True, claim_enabled=False, schema_version=SCHEMA_VERSION,
         )

@@ -131,12 +131,16 @@ export function createCoordClient({
       return resolveGitWorktreeIdLocal(canon);
     },
 
-    registerSession(sessionId, role = 'UNKNOWN', {mode = 'execution', worktreeId = null, model = null, status = 'IDLE'} = {}) {
+    registerSession(sessionId, role = 'UNKNOWN', {
+      mode = 'execution', worktreeId = null, model = null, status = 'IDLE',
+      roleRevision = null, roleStatus = null, roleProvenance = null, sourceNamespace = null, memberId = null,
+    } = {}) {
       if (!enabled || !sessionId) return {status: 'DISABLED'};
       const effRole = (typeof role === 'string' && role.trim()) ? role.trim() : 'UNKNOWN';
       const prev = registeredSessions.get(sessionId);
-      // Allow re-registration if previous attempt failed (not cached) or role/worktree/model upgraded!
-      if (prev && prev.role === effRole && prev.mode === mode && prev.worktreeId === worktreeId && prev.model === model) {
+      // Allow re-registration if previous attempt failed (not cached) or role/revision/worktree/model upgraded!
+      if (prev && prev.role === effRole && prev.mode === mode && prev.worktreeId === worktreeId
+          && prev.model === model && prev.roleRevision === roleRevision && prev.roleStatus === roleStatus) {
         return {status: 'ALREADY_REGISTERED', sessionId};
       }
       const args = [
@@ -149,9 +153,16 @@ export function createCoordClient({
       if (hostInstanceId) args.push('--host-instance-id', String(hostInstanceId));
       if (worktreeId) args.push('--worktree-id', String(worktreeId));
       if (model) args.push('--model', String(model));
+      if (Number.isInteger(roleRevision)) args.push('--role-revision', String(roleRevision));
+      if (roleStatus) args.push('--role-status', String(roleStatus));
+      if (roleProvenance && typeof roleProvenance === 'object') {
+        args.push('--role-provenance', JSON.stringify(roleProvenance));
+      }
+      if (sourceNamespace) args.push('--source-namespace', String(sourceNamespace));
+      if (memberId) args.push('--member-id', String(memberId));
       const res = invoke(args, {mutate: false});
       if (res.status === 'REGISTERED' && !res.failed) {
-        registeredSessions.set(sessionId, {role: effRole, mode, worktreeId, model});
+        registeredSessions.set(sessionId, {role: effRole, mode, worktreeId, model, roleRevision, roleStatus});
       }
       return res;
     },

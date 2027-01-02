@@ -204,13 +204,20 @@ def claim_coord_task(home, project_id, task_id, *, owner_agent, owner_session,
 
             new_epoch = row['owner_epoch'] + 1
             new_attempt = row['attempt_no'] + 1
+            owner_ag = c.execute(
+                'SELECT member_id FROM agents WHERE project_id=? AND agent_instance_id=?',
+                (pid, sess),
+            ).fetchone()
+            author_mem = owner_ag['member_id'] if owner_ag else None
             updated = c.execute(
                 "UPDATE coord_tasks SET state='CLAIMED', owner_agent=?, owner_session=?, "
                 'owner_epoch=?, attempt_no=?, worktree_id=?, write_paths_json=?, '
-                'lease_expires_at=?, claim_receipt_id=?, updated_at=? '
+                'lease_expires_at=?, claim_receipt_id=?, '
+                'author_session=COALESCE(author_session, ?), '
+                'author_member_id=COALESCE(author_member_id, ?), updated_at=? '
                 "WHERE project_id=? AND task_id=? AND state='READY' AND owner_epoch=?",
                 (agent, sess, new_epoch, new_attempt, eff_wt, json.dumps(eff_paths),
-                 lease_exp, receipt_id, now, pid, tid, row['owner_epoch']),
+                 lease_exp, receipt_id, sess, author_mem, now, pid, tid, row['owner_epoch']),
             )
             if updated.rowcount != 1:
                 return dict(status='CLAIM_RACE_LOST', project_id=pid, task_id=tid)
@@ -342,14 +349,34 @@ def _verify_completion_evidence(con, pid, task_row, verification_ref, *,
             authorization=authorization,
             workspace=eff_ws,
         )
-        # If the verifier_session is registered in `agents`, ensure it is NOT masquerading from a non-verifier role.
+        # ID-09: Independent Verifier verification —
+        #   1) Verifier session cannot equal task owner_session or original author_session.
+        #   2) Registered verifier MUST have verified role='verifier' (never CONFLICT or builder/chief).
+        #   3) If both author/owner and verifier are explicitly bound to a Member, they MUST NOT share member_id!
+        author_sess = task_row['author_session'] or owner_sess
+        require(verified['verifier_session'] != author_sess,
+                f"VERIFIER_INDEPENDENCE_VIOLATION: verifier_session {verified['verifier_session']!r} matches task author_session")
         ag_row = con.execute(
-            'SELECT role FROM agents WHERE project_id=? AND agent_instance_id=?',
+            'SELECT role, role_status, member_id FROM agents WHERE project_id=? AND agent_instance_id=?',
             (pid, verified['verifier_session']),
         ).fetchone()
         if ag_row is not None:
             require(ag_row['role'] == 'verifier',
                     f"UNVERIFIED_COMPLETION_EVIDENCE: registered session {verified['verifier_session']!r} has role={ag_row['role']!r} != 'verifier'")
+            require((ag_row['role_status'] or 'VERIFIED') != 'CONFLICT',
+                    f"VERIFIER_INDEPENDENCE_VIOLATION: verifier session {verified['verifier_session']!r} is in role CONFLICT")
+            author_mem = task_row['author_member_id']
+            if not author_mem and author_sess:
+                o_ag = con.execute(
+                    'SELECT member_id FROM agents WHERE project_id=? AND agent_instance_id=?',
+                    (pid, author_sess),
+                ).fetchone()
+                author_mem = o_ag['member_id'] if o_ag else None
+            if author_mem and ag_row['member_id'] and ag_row['member_id'] == author_mem:
+                raise ValueError(
+                    f"VERIFIER_INDEPENDENCE_VIOLATION: verifier {verified['verifier_session']!r} shares bound "
+                    f"member_id={author_mem!r} with task author {author_sess!r}"
+                )
         _assert_no_receipt_reuse(verified['digest'], verified['candidate_ref'])
         return dict(
             kind=verified['kind'],

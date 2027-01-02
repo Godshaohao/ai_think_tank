@@ -64,10 +64,13 @@ from .store import (
     VALID_SOURCE_KINDS,
     agent_heartbeat,
     agent_list,
+    bind_member_session,
     coord_home,
+    create_member,
     doctor,
     events_query,
     init_db,
+    list_members,
     project_status,
     register_agent,
     register_project,
@@ -156,8 +159,22 @@ def parse_coord_args(argv):
     ag.add_argument('--mode', choices=['execution', 'monitor', 'coordination'], default='execution')
     ag.add_argument('--model', default=None)
     ag.add_argument('--status', default=None)
+    ag.add_argument('--role-revision', type=int, default=None)
+    ag.add_argument('--role-status', choices=['PENDING', 'VERIFIED', 'CONFLICT'], default=None)
+    ag.add_argument('--role-provenance', default=None)
+    ag.add_argument('--source-namespace', default='default')
+    ag.add_argument('--member-id', default=None)
     ag.add_argument('--stale-after-seconds', type=int, default=90)
     ag.add_argument('--limit', type=int, default=20)
+
+    mb = actions.add_parser('member', allow_abbrev=False)
+    mb.add_argument('sub', choices=['create', 'bind', 'list'])
+    mb.add_argument('--project', required=True)
+    mb.add_argument('--alias', default=None)
+    mb.add_argument('--member-id', default=None)
+    mb.add_argument('--instance-id', default=None)
+    mb.add_argument('--role', default=None)
+    mb.add_argument('--bound-by', default='operator')
 
     tk = actions.add_parser('task', allow_abbrev=False)
     tk.add_argument('sub', choices=['list', 'show', 'ready'])
@@ -412,11 +429,17 @@ def run_coord_cli(argv):
             if args.sub == 'register':
                 if not args.instance_id:
                     raise ValueError('agent register requires --instance-id')
+                prov_obj = json.loads(args.role_provenance) if args.role_provenance else None
                 result = register_agent(
                     home, args.project, args.instance_id, args.role,
                     alias=args.alias, host_instance_id=args.host_instance_id,
                     worktree_id=args.worktree_id, mode=args.mode, model=args.model,
                     status=args.status or 'ACTIVE',
+                    role_revision=args.role_revision,
+                    role_status=args.role_status,
+                    role_provenance=prov_obj,
+                    source_namespace=args.source_namespace or 'default',
+                    member_id=args.member_id,
                 )
             elif args.sub == 'heartbeat':
                 if not args.instance_id:
@@ -429,6 +452,18 @@ def run_coord_cli(argv):
             else:
                 result = agent_list(home, args.project, limit=args.limit,
                                     stale_after_seconds=args.stale_after_seconds)
+        elif args.action == 'member':
+            if args.sub == 'create':
+                if not args.alias:
+                    raise ValueError('member create requires --alias')
+                result = create_member(home, args.project, args.alias, member_id=args.member_id, created_by=args.bound_by)
+            elif args.sub == 'bind':
+                if not args.member_id or not args.instance_id:
+                    raise ValueError('member bind requires --member-id and --instance-id')
+                result = bind_member_session(home, args.project, args.member_id, args.instance_id,
+                                             bound_role=args.role, bound_by=args.bound_by)
+            else:
+                result = list_members(home, args.project)
         elif args.action == 'task':
             if args.sub == 'show':
                 if not args.task:

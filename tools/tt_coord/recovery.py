@@ -329,7 +329,13 @@ def execute_approved_recovery(home, project_id, recovery_id, *, execution_receip
     require(doc.get('old_session_id') == row['session_id'],
             'UNVERIFIED_RECOVERY_EXECUTION: old_session_id mismatch')
     require(doc.get('bridge_verified') is True, 'RECOVERY_BRIDGE_NOT_VERIFIED')
-    require(doc.get('old_writer_stopped') is True, 'OLD_WRITER_STILL_ACTIVE: cannot execute recovery while old writer is active')
+    if doc.get('old_writer_stopped') is not True:
+        target_wt = doc.get('target_worktree_id') or row['worktree_id']
+        if target_wt == row['worktree_id'] or not doc.get('isolated_worktree_verified'):
+            raise ValueError(
+                'OLD_WRITER_STILL_ACTIVE / ISOLATED_WORKTREE_REQUIRED: cannot re-grant write access on the '
+                'same worktree while old writer/shell stop is unverified; isolate recovery in a new worktree or stop old writer first'
+            )
     require(doc.get('fencing_enforced') is True, 'FENCING_NOT_ENFORCED: ownership fencing proof required')
     host_receipt_id = doc.get('host_receipt_id')
     require(isinstance(host_receipt_id, str) and host_receipt_id.strip(),

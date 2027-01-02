@@ -1,7 +1,7 @@
--- Canonical SQLite schema for AI Think Tank Coordination Runtime (R2.1–R6 + P5 + v1.4 Monitor/Blackboard: Schema v5).
+-- Canonical SQLite schema for AI Think Tank Coordination Runtime (R2.1–R6 + P5 + v1.4/v1.5/v1.6: Schema v6).
 -- Shared contract for current Python stdlib implementation and future Rust (rusqlite/sqlx-sqlite) port.
 -- Local filesystem ONLY (WAL mode). Do NOT place on NFS or network filesystems.
--- PRAGMA user_version = 5
+-- PRAGMA user_version = 6
 
 PRAGMA foreign_keys = ON;
 
@@ -53,10 +53,16 @@ CREATE TABLE IF NOT EXISTS agents (
     agent_instance_id TEXT NOT NULL,
     alias TEXT,
     role TEXT NOT NULL,
+    role_revision INTEGER NOT NULL DEFAULT 0,
+    role_status TEXT NOT NULL DEFAULT 'PENDING',
+    role_provenance_json TEXT NOT NULL DEFAULT '{}',
     mode TEXT NOT NULL DEFAULT 'execution',
     model TEXT,
     worktree_id TEXT,
     host_instance_id TEXT,
+    activation_epoch INTEGER NOT NULL DEFAULT 1,
+    member_id TEXT,
+    source_namespace TEXT NOT NULL DEFAULT 'default',
     status TEXT NOT NULL DEFAULT 'UNKNOWN',
     read_only INTEGER NOT NULL DEFAULT 0,
     heartbeat_at TEXT,
@@ -242,6 +248,8 @@ CREATE TABLE IF NOT EXISTS coord_tasks (
     verification_kind TEXT,
     verification_digest TEXT,
     verified_by TEXT,
+    author_session TEXT,
+    author_member_id TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (project_id, task_id),
@@ -271,6 +279,13 @@ CREATE TABLE IF NOT EXISTS decision_refs (
     revision INTEGER NOT NULL,
     status TEXT NOT NULL,
     trust_status TEXT NOT NULL DEFAULT 'VERIFIED_HUMAN',
+    proof_kind TEXT NOT NULL DEFAULT 'VERIFIED_HUMAN',
+    policy_id TEXT,
+    policy_revision INTEGER,
+    policy_digest TEXT,
+    decider_session TEXT,
+    decider_role TEXT,
+    decider_role_revision INTEGER,
     approval_ref TEXT,
     approver TEXT,
     principal TEXT,
@@ -373,6 +388,9 @@ CREATE TABLE IF NOT EXISTS mailbox_recipients (
     acked_at TEXT,
     handled_at TEXT,
     response_message_id TEXT,
+    recipient_kind TEXT NOT NULL DEFAULT 'session',
+    handler_session TEXT,
+    handler_epoch INTEGER NOT NULL DEFAULT 0,
     ack_note TEXT,
     created_at TEXT NOT NULL,
     PRIMARY KEY (project_id, message_id, recipient_instance),
@@ -530,3 +548,56 @@ CREATE INDEX IF NOT EXISTS idx_mailbox_msg_vis ON mailbox_messages(project_id, v
 CREATE INDEX IF NOT EXISTS idx_mailbox_msg_topic ON mailbox_messages(project_id, topic, seq);
 CREATE INDEX IF NOT EXISTS idx_recovery_req_proj ON recovery_requests(project_id, status, updated_at);
 CREATE INDEX IF NOT EXISTS idx_decision_outbox_proj ON decision_outbox(project_id, status);
+
+-- v1.6 Schema v6: Optional explicit Members, Member-Session Bindings & Operator-Authorized Decision Policies
+CREATE TABLE IF NOT EXISTS members (
+    project_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    display_alias TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'ACTIVE',
+    created_by TEXT NOT NULL DEFAULT 'operator',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, member_id),
+    FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE RESTRICT
+);
+
+CREATE TABLE IF NOT EXISTS member_bindings (
+    project_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    agent_instance_id TEXT NOT NULL,
+    bound_role TEXT NOT NULL DEFAULT 'UNKNOWN',
+    status TEXT NOT NULL DEFAULT 'ACTIVE',
+    bound_by TEXT NOT NULL DEFAULT 'operator',
+    bound_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, member_id, agent_instance_id),
+    FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE RESTRICT,
+    FOREIGN KEY (project_id, member_id) REFERENCES members(project_id, member_id) ON DELETE RESTRICT
+);
+
+CREATE TABLE IF NOT EXISTS decision_policies (
+    project_id TEXT NOT NULL,
+    policy_id TEXT NOT NULL,
+    policy_revision INTEGER NOT NULL,
+    autonomy TEXT NOT NULL,
+    risk_appetite TEXT NOT NULL,
+    arch_priority TEXT NOT NULL,
+    scope_preferences_json TEXT NOT NULL DEFAULT '[]',
+    authority_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'ACTIVE',
+    policy_digest TEXT NOT NULL,
+    authority_path TEXT NOT NULL,
+    approved_by TEXT NOT NULL,
+    principal TEXT NOT NULL,
+    valid_until TEXT,
+    activated_at TEXT NOT NULL,
+    revoked_at TEXT,
+    revoke_reason TEXT,
+    PRIMARY KEY (project_id, policy_id, policy_revision),
+    FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE RESTRICT
+);
+
+CREATE INDEX IF NOT EXISTS idx_agents_member ON agents(project_id, member_id);
+CREATE INDEX IF NOT EXISTS idx_members_proj ON members(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_member_bindings_session ON member_bindings(project_id, agent_instance_id);
+CREATE INDEX IF NOT EXISTS idx_decision_policies_proj ON decision_policies(project_id, status, policy_id, policy_revision);
