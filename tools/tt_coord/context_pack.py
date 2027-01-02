@@ -119,22 +119,44 @@ def _compute_pack_body(c, pid, *, task_id=None, goal_id=None, scope_ref=None,
         except ValueError:
             return False
 
+    from .policy import compute_behavioral_requirements
+
     live_policy_keys = set()
     active_policy_summary = None
+    eff_goal_for_pol = goal_id or (coord_task['goal_id'] if coord_task else None)
+    eff_scope_for_pol = scope_ref or eff_goal_for_pol
     for p_row in c.execute(
-        "SELECT policy_id, policy_revision, policy_digest, autonomy, risk_appetite, arch_priority, status, valid_until "
+        "SELECT policy_id, policy_revision, policy_digest, autonomy, risk_appetite, arch_priority, "
+        "scope_preferences_json, status, valid_until "
         "FROM decision_policies WHERE project_id=? ORDER BY activated_at DESC, policy_revision DESC",
         (pid,),
     ).fetchall():
         if _policy_is_live(p_row):
             live_policy_keys.add((p_row['policy_id'], int(p_row['policy_revision']), p_row['policy_digest']))
             if active_policy_summary is None:
+                eff_prio = p_row['arch_priority']
+                try:
+                    sprefs = json.loads(p_row['scope_preferences_json'] or '[]')
+                except ValueError:
+                    sprefs = []
+                for sp in sprefs:
+                    if isinstance(sp, dict) and sp.get('scope') in (
+                        eff_scope_for_pol,
+                        f'goal:{eff_goal_for_pol}' if eff_goal_for_pol else None,
+                        f'task:{task_id}' if task_id else None,
+                    ):
+                        eff_prio = sp.get('priority') or eff_prio
+                        break
                 active_policy_summary = {
                     'policy_id': p_row['policy_id'],
                     'policy_revision': int(p_row['policy_revision']),
                     'autonomy': p_row['autonomy'],
                     'risk_appetite': p_row['risk_appetite'],
                     'arch_priority': p_row['arch_priority'],
+                    'effective_priority': eff_prio,
+                    'behavioral_requirements': compute_behavioral_requirements(
+                        p_row['autonomy'], p_row['risk_appetite'], eff_prio,
+                    ),
                     'status': 'ACTIVE',
                 }
 

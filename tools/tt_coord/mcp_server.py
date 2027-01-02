@@ -9,7 +9,17 @@ Security boundary:
 import json
 import sys
 
-from .mailbox import ack_message, inbox, list_objections, raise_objection, respond_objection, send_message
+from .mailbox import (
+    ack_message,
+    claim_member_message_handler,
+    inbox,
+    list_objections,
+    raise_objection,
+    respond_objection,
+    respond_task_request,
+    send_message,
+)
+from .policy import active_decision_policy, evaluate_decision_route, submit_policy_decision
 from .review_scheduler import review_list, review_tick
 from .store import events_query, task_list, task_show
 from .tasks import check_write_conflicts, dag_status, list_decision_refs
@@ -25,13 +35,14 @@ READONLY_MCP_TOOLS = frozenset({
     'coord_task_show',
     'coord_events_query',
     'coord_decisions',
+    'coord_policy_status',
     'coord_review_list',
     'coord_dag_status',
     'coord_context_pack',
 })
 
 
-def _tool_defs(mode='execution'):
+def _tool_defs(mode='execution', actor_role=None):
     all_tools = [
         {
             'name': 'coord_panel_snapshot',
@@ -91,13 +102,42 @@ def _tool_defs(mode='execution'):
         },
         {
             'name': 'coord_ack',
-            'description': 'Acknowledge receipt of a mailbox message for the bound agent instance.',
+            'description': 'Acknowledge receipt of a mailbox message for the bound agent instance (supports member handler_epoch fencing).',
             'inputSchema': {
                 'type': 'object',
                 'required': ['message_id'],
                 'properties': {
                     'message_id': {'type': 'string'},
+                    'recipient': {'type': 'string'},
+                    'handler_epoch': {'type': 'integer', 'minimum': 0},
                     'note': {'type': 'string'},
+                },
+            },
+        },
+        {
+            'name': 'coord_mail_claim_handler',
+            'description': 'Atomically claim exclusive handler_epoch ownership on a member-addressed mailbox message.',
+            'inputSchema': {
+                'type': 'object',
+                'required': ['message_id', 'member_id'],
+                'properties': {
+                    'message_id': {'type': 'string'},
+                    'member_id': {'type': 'string'},
+                },
+            },
+        },
+        {
+            'name': 'coord_mail_respond',
+            'description': 'Record explicit handling decision (ACCEPTED/DECLINED/NEGOTIATING/HANDLING/HANDLED/FAILED) with handler_epoch fencing.',
+            'inputSchema': {
+                'type': 'object',
+                'required': ['message_id', 'decision'],
+                'properties': {
+                    'message_id': {'type': 'string'},
+                    'recipient': {'type': 'string'},
+                    'decision': {'type': 'string', 'enum': ['ACCEPTED', 'DECLINED', 'NEGOTIATING', 'HANDLING', 'HANDLED', 'FAILED']},
+                    'reason': {'type': 'string'},
+                    'handler_epoch': {'type': 'integer', 'minimum': 0},
                 },
             },
         },
@@ -218,6 +258,44 @@ def _tool_defs(mode='execution'):
             'inputSchema': {'type': 'object', 'properties': {}},
         },
         {
+            'name': 'coord_policy_status',
+            'description': 'Read-only status of the active operator Decision Policy (3 orthogonal axes + behavioral requirements).',
+            'inputSchema': {
+                'type': 'object',
+                'properties': {
+                    'policy_id': {'type': 'string'},
+                    'operation': {'type': 'string'},
+                    'scope_level': {'type': 'string', 'enum': ['project', 'goal', 'task']},
+                    'scope_ref': {'type': 'string'},
+                    'worktree_id': {'type': 'string'},
+                    'review_depth': {'type': 'string'},
+                },
+            },
+        },
+        {
+            'name': 'coord_policy_decision_submit',
+            'description': 'Controlled shell-free submission channel for verified Decision Expert formal decisions under active operator policy.',
+            'inputSchema': {
+                'type': 'object',
+                'required': ['decision_id', 'revision', 'scope_level', 'scope_ref', 'operation', 'selected', 'dispatch_receipt_id', 'evidence_refs'],
+                'properties': {
+                    'decision_id': {'type': 'string'},
+                    'revision': {'type': 'integer', 'minimum': 1},
+                    'scope_level': {'type': 'string', 'enum': ['project', 'goal', 'task']},
+                    'scope_ref': {'type': 'string'},
+                    'operation': {'type': 'string'},
+                    'selected': {'type': 'string'},
+                    'dispatch_receipt_id': {'type': 'string'},
+                    'evidence_refs': {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1},
+                    'worktree_id': {'type': 'string'},
+                    'candidate_ref': {'type': 'string'},
+                    'supersedes': {'type': 'string'},
+                    'expected_revision': {'type': 'integer', 'minimum': 0},
+                    'policy_id': {'type': 'string'},
+                },
+            },
+        },
+        {
             'name': 'coord_context_pack',
             'description': 'Build a bounded Context Pack snapshot for the bound project.',
             'inputSchema': {
@@ -232,6 +310,8 @@ def _tool_defs(mode='execution'):
     ]
     if mode == 'monitor':
         return [t for t in all_tools if t['name'] in READONLY_MCP_TOOLS]
+    if actor_role is not None and actor_role != 'decision-expert':
+        return [t for t in all_tools if t['name'] != 'coord_policy_decision_submit']
     return all_tools
 
 
@@ -266,7 +346,27 @@ def dispatch_tool(home, project_id, actor_instance, actor_role, name, args, *, m
                             subject=a['subject'], body=a['body'],
                             thread_id=a.get('thread_id'), message_id=a.get('message_id'))
     if name == 'coord_ack':
-        return ack_message(home, project_id, a['message_id'], actor_instance, note=a.get('note'))
+        rcpt = a.get('recipient') or actor_instance
+        return ack_message(
+            home, project_id, a['message_id'], rcpt,
+            note=a.get('note'),
+            handler_session=actor_instance if (a.get('recipient') or a.get('handler_epoch') is not None) else None,
+            handler_epoch=a.get('handler_epoch'),
+        )
+    if name == 'coord_mail_claim_handler':
+        return claim_member_message_handler(
+            home, project_id, a['message_id'],
+            member_id=a['member_id'], handler_session=actor_instance,
+        )
+    if name == 'coord_mail_respond':
+        rcpt = a.get('recipient') or actor_instance
+        return respond_task_request(
+            home, project_id, a['message_id'], rcpt,
+            decision=a['decision'], responder_role=actor_role,
+            reason=a.get('reason') or '',
+            handler_session=actor_instance if (a.get('recipient') or a.get('handler_epoch') is not None) else None,
+            handler_epoch=a.get('handler_epoch'),
+        )
     if name == 'coord_objection_raise':
         return raise_objection(home, project_id,
                                raised_by_role=actor_role, raised_by_session=actor_instance,
@@ -296,6 +396,41 @@ def dispatch_tool(home, project_id, actor_instance, actor_role, name, args, *, m
                             after_seq=int(a.get('after_seq', 0)), limit=int(a.get('limit', 20)))
     if name == 'coord_decisions':
         return list_decision_refs(home, project_id, scope_ref=a.get('scope_ref'))
+    if name == 'coord_policy_status':
+        if a.get('operation'):
+            return evaluate_decision_route(
+                home, project_id,
+                operation=a['operation'],
+                scope_level=a.get('scope_level') or 'goal',
+                scope_ref=a.get('scope_ref'),
+                worktree_id=a.get('worktree_id'),
+                caller_session=actor_instance,
+                review_depth=a.get('review_depth') or 'L2',
+                policy_id=a.get('policy_id'),
+            )
+        return active_decision_policy(home, project_id, policy_id=a.get('policy_id'))
+    if name == 'coord_policy_decision_submit':
+        if actor_role != 'decision-expert':
+            raise PermissionError(
+                f'UNAUTHORIZED_DECIDER_ROLE: coord_policy_decision_submit is restricted to decision-expert, got {actor_role!r}'
+            )
+        return submit_policy_decision(
+            home, project_id,
+            decider_session=actor_instance,
+            decision_id=a['decision_id'],
+            revision=int(a['revision']),
+            scope_level=a['scope_level'],
+            scope_ref=a['scope_ref'],
+            operation=a['operation'],
+            selected=a['selected'],
+            dispatch_receipt_id=a['dispatch_receipt_id'],
+            evidence_refs=a['evidence_refs'],
+            worktree_id=a.get('worktree_id'),
+            candidate_ref=a.get('candidate_ref'),
+            supersedes=a.get('supersedes'),
+            expected_revision=a.get('expected_revision'),
+            policy_id=a.get('policy_id'),
+        )
     if name == 'coord_review_list':
         return review_list(home, project_id, scope_key=a.get('scope_key'),
                            status=a.get('status'), limit=int(a.get('limit', 20)))
@@ -341,7 +476,7 @@ def serve_stdio(home, project_id, actor_instance, actor_role, *, mode='execution
             elif method == 'notifications/initialized':
                 continue
             elif method == 'tools/list':
-                resp = {'jsonrpc': '2.0', 'id': req_id, 'result': {'tools': _tool_defs(mode=mode)}}
+                resp = {'jsonrpc': '2.0', 'id': req_id, 'result': {'tools': _tool_defs(mode=mode, actor_role=actor_role)}}
             elif method == 'tools/call':
                 name = params.get('name')
                 arguments = params.get('arguments') or {}

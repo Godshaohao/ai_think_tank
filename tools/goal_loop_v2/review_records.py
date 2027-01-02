@@ -827,17 +827,47 @@ def verify_decision_policy_record(policy_file, *, expected_project, authorizatio
     )
 
 
+EVIDENCE_REF_PREFIXES = (
+    'receipt:',
+    'build:',
+    'review:',
+    'objection:',
+    'message:',
+    'mail:',
+    'task:',
+    'dispatch:',
+    'decision:',
+    'experiment:',
+    'file:',
+    'commit:',
+)
+
+
+def _valid_typed_evidence_ref(ref):
+    if not _text(ref):
+        return False
+    s = ref.strip()
+    for pfx in EVIDENCE_REF_PREFIXES:
+        if s.startswith(pfx) and len(s) > len(pfx) and s[len(pfx):].strip():
+            return True
+    return False
+
+
 def verify_policy_authorized_decision_record(decision_file, *, expected_project, policy_record,
-                                             authorization=None, workspace=None, now_iso=None):
-    """Verify a Decision Expert formal decision record under an active operator-authorized policy (v1.6 DE-01/02/04).
+                                             authorization=None, workspace=None, now_iso=None,
+                                             trusted_scope=None):
+    """Verify a Decision Expert formal decision record under an active operator-authorized policy (v1.6.1 Batch A/B).
 
     Produces `proof_kind='POLICY_AUTHORIZED'` (NEVER `'VERIFIED_HUMAN'`).
     Rejects:
       - files inside candidate workspace or non-private permissions
+      - authorization lacking required `decision`/`approve` permission or mismatched project/goal scope
       - non-decision-expert caller claims or forged proof_kind='VERIFIED_HUMAN'
       - operations in HARD_RESERVED_ACTIONS or outside policy.delegated_decisions
       - expired/revoked policy or mismatched policy_id/policy_revision/policy_digest
-      - cross-project or out-of-scope goal_id / worktree_id
+      - cross-goal mismatch (`goal_id != scope_ref`), project-wide escalation under goal-restricted policy,
+        missing `worktree_id` when policy restricts `worktree_ids`, or mismatch against trusted SQLite scope
+      - untyped/placeholder `evidence_refs` (must carry verifiable typed prefix)
     """
     _require(_text(decision_file), 'UNVERIFIED_POLICY_DECISION: decision file path required')
     _require(isinstance(policy_record, dict) and policy_record.get('status') == 'ACTIVE',
@@ -876,6 +906,7 @@ def verify_policy_authorized_decision_record(decision_file, *, expected_project,
     decider_session = doc.get('decider_session')
     decider_role = doc.get('decider_role')
     decider_role_rev = doc.get('decider_role_revision')
+    decider_act_epoch = doc.get('decider_activation_epoch')
     dispatch_receipt_id = doc.get('dispatch_receipt_id')
     evidence_refs = doc.get('evidence_refs') or []
 
@@ -889,9 +920,14 @@ def verify_policy_authorized_decision_record(decision_file, *, expected_project,
     _require(decider_role == 'decision-expert',
              f'UNAUTHORIZED_DECIDER_ROLE: delegated formal decision requires decision-expert, got {decider_role!r}')
     _require(_revision(decider_role_rev), 'UNVERIFIED_POLICY_DECISION: decider_role_revision must be >= 1')
+    if decider_act_epoch is not None:
+        _require(_revision(decider_act_epoch), 'UNVERIFIED_POLICY_DECISION: decider_activation_epoch must be >= 1')
     _require(_text(dispatch_receipt_id), 'UNVERIFIED_POLICY_DECISION: missing dispatch_receipt_id proof')
     _require(_strings(evidence_refs) and len(evidence_refs) >= 1,
              'UNVERIFIED_POLICY_DECISION: at least one evidence_ref is required')
+    for ev in evidence_refs:
+        _require(_valid_typed_evidence_ref(ev),
+                 f'UNVERIFIED_EVIDENCE_REF: evidence_ref {ev!r} lacks a valid verifiable prefix {EVIDENCE_REF_PREFIXES!r}')
 
     # Verify policy binding matches active policy
     _require(doc.get('policy_id') == policy_record['policy_id']
@@ -907,18 +943,73 @@ def verify_policy_authorized_decision_record(decision_file, *, expected_project,
     _require(operation not in reserved_ops, f'RESERVED_ACTION_DENIED: operation {operation!r} requires explicit human approval')
     _require(operation in delegated_ops, f'OPERATION_NOT_DELEGATED: operation {operation!r} is not in policy delegated_decisions')
 
-    # Exact scope intersection (never substring/prefix matching!)
+    # Strict scope derivation & consistency (v1.6.1 Batch A: never trust conflicting self-declared scope!)
+    scope_ref_s = scope_ref.strip()
+    tscope = trusted_scope if isinstance(trusted_scope, dict) else {}
     allowed_scope = authority.get('allowed_scope') or {}
     goal_allow = allowed_scope.get('goal_ids')
     wt_allow = allowed_scope.get('worktree_ids')
-    doc_goal = doc.get('goal_id') or (scope_ref if scope_level == 'goal' else None)
+    declared_goal = doc.get('goal_id').strip() if _text(doc.get('goal_id')) else None
+
+    if scope_level == 'goal':
+        if declared_goal is not None:
+            _require(declared_goal == scope_ref_s,
+                     f'SCOPE_MISMATCH: declared goal_id={declared_goal!r} conflicts with scope_ref={scope_ref_s!r}')
+        derived_goal = scope_ref_s
+    elif scope_level == 'project':
+        _require(scope_ref_s == expected_project,
+                 f'SCOPE_MISMATCH: project scope_ref={scope_ref_s!r} != expected_project={expected_project!r}')
+        _require(goal_allow is None,
+                 f'SCOPE_OUT_OF_POLICY: project-wide decision exceeds goal-restricted policy allowed_scope.goal_ids={goal_allow!r}')
+        derived_goal = None
+    else:  # scope_level == 'task'
+        trusted_task_goal = tscope.get('goal_id')
+        if trusted_task_goal is not None:
+            if declared_goal is not None:
+                _require(declared_goal == trusted_task_goal,
+                         f'SCOPE_MISMATCH: declared goal_id={declared_goal!r} conflicts with trusted task goal_id={trusted_task_goal!r}')
+            derived_goal = trusted_task_goal
+        else:
+            _require(goal_allow is None,
+                     'SCOPE_OUT_OF_POLICY: task-level decision under goal-restricted policy requires trusted task scope derivation')
+            derived_goal = declared_goal
+
+    # Cross-check against trusted dispatch/review/task goal when available
+    if tscope.get('goal_id') is not None:
+        _require(derived_goal == tscope['goal_id'],
+                 f"SCOPE_MISMATCH: decision goal={derived_goal!r} conflicts with trusted dispatch/task goal={tscope['goal_id']!r}")
     if goal_allow is not None:
-        _require(doc_goal is not None and doc_goal in set(goal_allow),
-                 f'SCOPE_OUT_OF_POLICY: goal_id={doc_goal!r} not in policy allowed_scope.goal_ids={goal_allow!r}')
-    doc_wt = doc.get('worktree_id')
-    if wt_allow is not None and doc_wt is not None:
-        _require(doc_wt in set(wt_allow),
-                 f'SCOPE_OUT_OF_POLICY: worktree_id={doc_wt!r} not in policy allowed_scope.worktree_ids={wt_allow!r}')
+        _require(derived_goal is not None and derived_goal in set(goal_allow),
+                 f'SCOPE_OUT_OF_POLICY: derived goal_id={derived_goal!r} not in policy allowed_scope.goal_ids={goal_allow!r}')
+
+    # Operator authorization file must explicitly grant decision/approve permission and match project/goal scope!
+    _assert_scope_authorized(
+        config,
+        expected_project=expected_project,
+        expected_goal=derived_goal,
+        required_actions=('decision', 'approve'),
+        code='UNVERIFIED_POLICY_DECISION',
+    )
+
+    # Worktree derivation & mandatory check when policy restricts worktree_ids
+    declared_wt = doc.get('worktree_id').strip() if _text(doc.get('worktree_id')) else None
+    trusted_wt = tscope.get('worktree_id')
+    if trusted_wt is not None and declared_wt is not None:
+        _require(declared_wt == trusted_wt,
+                 f'SCOPE_MISMATCH: declared worktree_id={declared_wt!r} conflicts with trusted worktree_id={trusted_wt!r}')
+    eff_wt = trusted_wt if trusted_wt is not None else declared_wt
+    if wt_allow is not None:
+        _require(_text(eff_wt),
+                 f'SCOPE_OUT_OF_POLICY: worktree_id is required when policy restricts worktree_ids={wt_allow!r}')
+        _require(eff_wt in set(wt_allow),
+                 f'SCOPE_OUT_OF_POLICY: worktree_id={eff_wt!r} not in policy allowed_scope.worktree_ids={wt_allow!r}')
+
+    # Candidate ref consistency when trusted scope carries a candidate_ref
+    declared_cand = doc.get('candidate_ref').strip() if _text(doc.get('candidate_ref')) else None
+    trusted_cand = tscope.get('candidate_ref')
+    if trusted_cand is not None and declared_cand is not None:
+        _require(declared_cand == trusted_cand,
+                 f'CANDIDATE_MISMATCH: declared candidate_ref={declared_cand!r} != trusted candidate_ref={trusted_cand!r}')
 
     return dict(
         verified=True,
@@ -928,15 +1019,18 @@ def verify_policy_authorized_decision_record(decision_file, *, expected_project,
         decision_id=did.strip(),
         revision=int(rev),
         scope_level=scope_level,
-        scope_ref=scope_ref.strip(),
-        goal_id=doc_goal,
+        scope_ref=scope_ref_s,
+        goal_id=derived_goal,
+        worktree_id=eff_wt,
+        candidate_ref=declared_cand or trusted_cand,
         operation=operation.strip(),
         decision_summary=selected.strip(),
-        evidence_refs=evidence_refs,
+        evidence_refs=[e.strip() for e in evidence_refs],
         supersedes=doc.get('supersedes'),
         decider_session=decider_session.strip(),
         decider_role='decision-expert',
         decider_role_revision=int(decider_role_rev),
+        decider_activation_epoch=int(decider_act_epoch) if decider_act_epoch is not None else None,
         dispatch_receipt_id=dispatch_receipt_id.strip(),
         policy_id=policy_record['policy_id'],
         policy_revision=int(policy_record['policy_revision']),

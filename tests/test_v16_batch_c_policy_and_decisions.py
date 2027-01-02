@@ -106,12 +106,36 @@ def _make_policy_fixture(base: Path, ws: Path, *, project_id: str, policy_id: st
     return str(auth), str(pfile), rdir
 
 
+def _seed_real_de_review(coord: Path, project_id: str, scope_key: str, decider_session: str,
+                         *, evidence_digest: str = 'ev-seed-1', candidate_ref: str | None = None) -> str:
+    from tt_coord.review_scheduler import review_tick
+    from tt_coord.store import connect, write_tx
+    rt = review_tick(
+        coord, project_id, scope_key, trigger_type='MANUAL',
+        evidence_digest=evidence_digest, candidate_ref=candidate_ref,
+        claimed_by=decider_session, config={'mode': 'observe'},
+    )
+    rid = rt['review_id']
+    con = connect(coord, readonly=False)
+    try:
+        def op(c):
+            c.execute(
+                "UPDATE review_requests SET status='DISPATCHED', claimed_by=?, child_sessions_json=? "
+                "WHERE project_id=? AND review_id=?",
+                (decider_session, json.dumps([decider_session]), project_id, rid),
+            )
+        write_tx(con, op)
+    finally:
+        con.close()
+    return rid
+
+
 def _write_de_decision(rdir: Path, *, project_id: str, decision_id: str, revision: int,
                        scope_level: str, scope_ref: str, operation: str, selected: str,
                        decider_session: str, policy_row: dict, proof_kind: str = 'POLICY_AUTHORIZED',
                        decider_role: str = 'decision-expert', decider_role_revision: int = 1,
                        dispatch_receipt_id: str = 'disp-de-001', goal_id: str | None = None,
-                       worktree_id: str | None = None, filename: str | None = None):
+                       worktree_id: str | None = None, evidence_refs=None, filename: str | None = None):
     fp = rdir / (filename or f'{decision_id}_r{revision}.json')
     payload = {
         'proof_kind': proof_kind,
@@ -129,7 +153,7 @@ def _write_de_decision(rdir: Path, *, project_id: str, decision_id: str, revisio
         'policy_id': policy_row['policy_id'],
         'policy_revision': int(policy_row['policy_revision']),
         'policy_digest': policy_row['policy_digest'],
-        'evidence_refs': ['ev:bench-1'],
+        'evidence_refs': list(evidence_refs) if evidence_refs is not None else [f'review:{dispatch_receipt_id}', 'file:README.md'],
     }
     if goal_id is not None:
         payload['goal_id'] = goal_id
@@ -271,12 +295,15 @@ class TestV16BatchCPolicyAndDecisions(unittest.TestCase):
             allowed_goals=['G1'], tag='de',
         )
         pol = activate_decision_policy(self.coord, 'proj-c', pfile, authorization=auth, workspace=str(self.repo))['policy']
+        real_rid = _seed_real_de_review(self.coord, 'proj-c', 'goal:G1', 'ses-de-1', evidence_digest='ev-de-g1')
+        real_rid_builder = _seed_real_de_review(self.coord, 'proj-c', 'goal:G1', 'ses-builder-1', evidence_digest='ev-bld-g1')
 
         # DE-01/DE-02: Forged VERIFIED_HUMAN proof_kind rejected
         forged_human = _write_de_decision(
             rdir, project_id='proj-c', decision_id='DEC-ALGO', revision=1,
             scope_level='goal', scope_ref='G1', operation='in_scope_technical_design',
             selected='Use arena allocator', decider_session='ses-de-1', policy_row=pol,
+            dispatch_receipt_id=real_rid,
             proof_kind='VERIFIED_HUMAN', filename='forged.json',
         )
         with self.assertRaisesRegex(ValueError, 'FORGED_PROVENANCE_REJECTED'):
@@ -287,6 +314,7 @@ class TestV16BatchCPolicyAndDecisions(unittest.TestCase):
             rdir, project_id='proj-c', decision_id='DEC-ALGO', revision=1,
             scope_level='goal', scope_ref='G1', operation='in_scope_technical_design',
             selected='Use arena allocator', decider_session='ses-builder-1', policy_row=pol,
+            dispatch_receipt_id=real_rid_builder,
             filename='fake_de.json',
         )
         with self.assertRaisesRegex(ValueError, 'UNVERIFIED_DECIDER_IDENTITY'):
@@ -302,6 +330,7 @@ class TestV16BatchCPolicyAndDecisions(unittest.TestCase):
             rdir, project_id='proj-c', decision_id='DEC-ALGO', revision=1,
             scope_level='goal', scope_ref='G1', operation='in_scope_technical_design',
             selected='Use sharded lock-free index', decider_session='ses-de-1', policy_row=pol,
+            dispatch_receipt_id=real_rid,
             filename='dec_r1.json',
         )
         with self.assertRaisesRegex(ValueError, 'BLOCKING_OBJECTION_UNRESOLVED'):
@@ -326,6 +355,7 @@ class TestV16BatchCPolicyAndDecisions(unittest.TestCase):
             rdir, project_id='proj-c', decision_id='DEC-ALGO', revision=2,
             scope_level='goal', scope_ref='G1', operation='in_scope_technical_design',
             selected='Racing candidate B', decider_session='ses-de-1', policy_row=pol,
+            dispatch_receipt_id=real_rid,
             filename='dec_r2_race.json',
         )
         with self.assertRaisesRegex(ValueError, 'CAS_REVISION_CONFLICT'):
@@ -345,6 +375,7 @@ class TestV16BatchCPolicyAndDecisions(unittest.TestCase):
             rdir, project_id='proj-c', decision_id='DEC-ALGO', revision=3,
             scope_level='goal', scope_ref='G1', operation='in_scope_technical_design',
             selected='DE attempting to overwrite human decision', decider_session='ses-de-1', policy_row=pol,
+            dispatch_receipt_id=real_rid,
             filename='dec_r3_over_human.json',
         )
         with self.assertRaisesRegex(ValueError, 'HUMAN_DECISION_PROTECTED'):
@@ -368,6 +399,7 @@ class TestV16BatchCPolicyAndDecisions(unittest.TestCase):
             rdir, project_id='proj-c', decision_id='DEC-NEW', revision=1,
             scope_level='goal', scope_ref='G1', operation='in_scope_technical_design',
             selected='Should fail after revoke', decider_session='ses-de-1', policy_row=pol,
+            dispatch_receipt_id=real_rid,
             filename='dec_after_rev.json',
         )
         with self.assertRaisesRegex(ValueError, 'POLICY_UNAVAILABLE'):

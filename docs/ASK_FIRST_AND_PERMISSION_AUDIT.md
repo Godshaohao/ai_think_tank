@@ -33,7 +33,7 @@
 | `AGENTS.md` L8, `.opencode/agents/product-expert.md` L3/L17/L68, `product-requirements/SKILL.md` L16/L146, `goal-contract/SKILL.md` L112–113 | C | 首次确定外部项目业务目标、写入范围与正式 P0 AC/Oracle 属于用户保留权，不可由模型自批 |
 | `.opencode/agents/builder.md` L21/L32, `.opencode/agents/chief.md` L32/L142/L161, `knowledge-architect.md` L28/L89 | C | 禁止无实施授权改外部代码、禁止 Chief 自批接管失败 Builder、禁止自标 Wiki published——均属核心防伪与权限边界 |
 | `.opencode/agents/verifier.md`, `scientific-verification/SKILL.md` | C | 禁止放宽已锁定验收 Oracle 与自证通过（配合 `ID-09` Verifier 独立性） |
-| 14 Agent frontmatter `permissions:`（其中 Chief 含 11 条只读 shell `allow` 白名单；其余 12 角色 `shell:* ask`/`deny`；Chief/Builder `edit:* ask`） | D | 宿主原生工具门禁层，不以全局 `shell:* allow` 或 `edit:* allow` 替代；Runtime `ownershipMode=enforce` + `code-mode` + `task-guard` 在真实工具边界与宿主门禁双层叠加 |
+| 14 Agent frontmatter `permissions:`（v1.6.1 Batch G 更新：Chief 含 22 条只读文件/Git/Coord 检查白名单；Builder 与 Verifier 含 14 条只读文件/Git 白名单；所有写/变更有副作用命令与 `edit:*` 仍保持 `ask`；Decision Expert 与 Challenger 保持 `edit: deny, shell: deny`，Decision Expert 通过受控无 Shell 的 MCP `coord_policy_decision_submit` 提交授权决定） | D | 宿主原生工具门禁层，显著减少常规只读查证与状态查询的重复弹窗，同时不以全局 `shell:* allow` 或 `edit:* allow` 替代写安全边界；受控隔离 worktree 下的无人值守编辑由操作者在 OpenCode 宿主侧按 worktree 作用域单独配置 |
 | `ui-ux-pro-max/references/quick-reference.md`, `web-design-guidelines/references/command.md`, `playwright/references/cli.md` | E | 描述 Web/移动端 UI 组件本身的交互准则（例如用户点击删除按钮时的前端确认框），并非要求 AI 询问用户 |
 
 ---

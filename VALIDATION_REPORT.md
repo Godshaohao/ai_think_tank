@@ -1,5 +1,20 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2027-01-02 v1.6.1 生产闭环修复（Batches A–G，基于 `22243b4`）
+
+- **分支与基线**：`codex/chief-collab-p0`（基线 `22243b4`；`main` @ `b3c6524` 与 Draft PR #1 @ `ff6419e` 未动；维持 **14 Agents / 37 Skills / 1 生产插件入口**，Schema 仍为 **v6**，无新增数据库或 Super Chief）。
+- **独立反例复现与全量闭环修复（Batches A–G）**：
+  - **Batch A（P0 真实决策作用域推导与防扩权）**：修复 `review_records.py::verify_policy_authorized_decision_record` 与 `policy.py::evaluate_decision_route`：强制 `scope_level='goal'` 下 `goal_id == scope_ref`、禁止目标受限策略下扩权到 `scope_level='project'`、强制 `worktree_ids` 受限时禁止省略 `worktree_id`、强制调用 `_assert_scope_authorized(..., required_actions=('decision','approve'))` 拒绝仅 `read` 权限授权文件，并在 `activate_policy_decision` 中由 SQLite 受信任务/派发记录推导作用域。
+  - **Batch B（P0 Decision Expert 完整验证链）**：`activate_policy_decision` 原子核验当前调用者 `caller_session == decider_session`、SQLite 实时 `VERIFIED` 非 `EXITED` 身份、精确 `decider_role_revision` 与 `decider_activation_epoch` 匹配（拦截虚构 `999`）、真实 SQLite `dispatch_receipt_id`（`review_requests`/`dispatch_attempts`/`coord_tasks`）与真实 `evidence_refs`（逐条查库或查工作区文件/提交）。
+  - **Batch C（P0 身份轮次隔离、冲突同步与重启恢复）**：`identity-resolver.mjs` 彻底分离历史 `lastVerifiedRole` 与当前轮次 `role`/`turnVerified`——未登记会话与新轮次缺 `agent` 时在 `requireVerified=true` 下拒角色敏感工具（不再继承上轮 `chief`）、已关闭轮次记录 `closedTurnKeys` 拒绝迟到旧事件回滚角色；`runtime.mjs` 取消 `!obs?.conflict` 过滤使 `CONFLICT` 实时同步到 SQLite、强制协调模式下开启 `requireVerified=true`、重启时从 SQLite 预热 `roleRevision`/`activationEpoch` 并透传 `sourceNamespace`；`store.py` 区分活跃同代 `STALE_ROLE_REVISION` 拦截与 `EXITED`/`STALE` 重启续接递增 `activation_epoch`。
+  - **Batch D（P0 Mailbox `handler_epoch` 全链闭环）**：`mailbox.py` 与 `cli.py`/`mcp_server.py` 将 `(handler_session, handler_epoch)` 原子 CAS 贯穿 `claim_member_message_handler`、`respond_task_request` 与 `ack_message`，旧会话（epoch 1）在被新会话（epoch 2）接管后无法再 ACK 或覆盖响应。
+  - **Batch E（P1 Decision Expert 受控无 Shell 提交接口）**：`policy.py::submit_policy_decision` + `mcp_server.py` 新增仅向 `decision-expert` 暴露的 `coord_policy_decision_submit`（与只读 `coord_policy_status`），无需开放 `shell`/`edit` 权限即可经完整 Batch A/B/F 校验落盘激活并通知 Chief。
+  - **Batch F（P1 三轴策略行为化与运行时注入）**：`policy.py::compute_behavioral_requirements` 将 `autonomy`（`consultative`/`delegated`/`autonomous`）、`risk_appetite`（`conservative`/`balanced`/`aggressive`）与 `effective_priority`（`performance`/`stability`/`simplicity`/`evolution`/`balanced`）转化为确定性行为规则与激活期证据门禁（如 `conservative` 需独立评审/验证证据，`performance` 候选择优需基准/构建/实验证据），并经 `context_pack.py` 与 `runtime.mjs` 实时注入 `session.context`。
+  - **Batch G（P1 降低宿主只读权限重复确认）**：在不放开任何 `edit:* ask` 或有副作用 `shell:* ask` 的前提下，为 `chief.md`、`builder.md`、`verifier.md` 与 `validate_package.py` 补齐严格只读的文件/Git/Coord 检查白名单，并更新 `docs/ASK_FIRST_AND_PERMISSION_AUDIT.md` 与 `docs/INTRANET_AI_DEPLOY_AND_PILOT_GUIDE.md` 的 Stage 2 实机剧本。
+- **验证分级（严格诚实）**：
+  - `OFFLINE_PASS` / `INTEGRATION_PASS`：新增 `tests/test_v161_production_closure.py` 与 `tests/test-v161-identity-closure.mjs`，全量 `python3 -B tools/run_all_tests.py --with-graphviz` **71/71** 套件 PASS（0 FAIL），`SHA256SUMS.txt` 全量通过，`git diff --check` 无告警。
+  - `NOT_TESTED`（Batch H 实机必验）：内网 OpenCode 2.5.0 K4 Stage 2 四 Chief + 只读 Monitor + 真实专家主动评审闭环 + 4-way Cargo + §13.1 自治对照实验。
+
 ## 2027-01-02 v1.6 身份、Session、自治决策与多 Chief 协作（Batches A–G：`ID-01..10`, `SE-01..05`, `AU-01..07`, `DE-01..08`, `CO-11..15`, `RU-01..02`, `RV-01..04`, `ME-01..03`, `MO-01..03`）
 
 - **分支与基线**：`codex/chief-collab-p0`（基线 `5969af8`；`main` @ `b3c6524` 与 Draft PR #1 @ `ff6419e` 未改动；维持 **14 Agents / 37 Skills / 1 生产插件入口**，无新数据库、无 Super Chief、无内存准入管控）。

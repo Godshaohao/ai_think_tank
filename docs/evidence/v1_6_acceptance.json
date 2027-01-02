@@ -38,8 +38,25 @@
       "suite": "tests/test_v16_batch_def_collab_memory_monitor.py"
     },
     "G": {
-      "commit": "HEAD",
-      "scope": "Docs sync, v1.6 acceptance manifest, run_all_tests.py registry (69 suites), SHA256SUMS.txt & CI verification"
+      "commit": "22243b4",
+      "scope": "Docs sync, v1.6 acceptance manifest, run_all_tests.py registry (69 suites), SHA256SUMS.txt & CI verification (Run 53240375796)"
+    }
+  },
+  "v1_6_1_production_closure": {
+    "baseline": "22243b467418dc9224ec5f14dbe5caea50e1c406",
+    "suites": [
+      "tests/test_v161_production_closure.py",
+      "tests/test-v161-identity-closure.mjs"
+    ],
+    "batches": {
+      "A": {"priority": "P0", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "scope": "True scope derivation, reject goal_id!=scope_ref, project escalation under goal policy, omitted worktree_id & read-only auth"},
+      "B": {"priority": "P0", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "scope": "Full DE receipt chain: caller==decider, live non-EXITED DE, exact role_revision/activation_epoch, real SQLite dispatch_receipt_id & real evidence_refs"},
+      "C": {"priority": "P0", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "scope": "Turn-scoped effective role, closedTurnKeys late-event rejection, requireVerified gate, CONFLICT SQLite sync & restart watermark hydration"},
+      "D": {"priority": "P0", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "scope": "Mailbox handler_epoch fencing across claim-handler, respond_task_request & ack_message"},
+      "E": {"priority": "P1", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "scope": "Controlled shell-free MCP coord_policy_decision_submit restricted to decision-expert"},
+      "F": {"priority": "P1", "offline": "INTEGRATION_PASS", "host": "NOT_TESTED", "scope": "Behavioral 3-axis policy engine & evidence gates injected into Context Pack and Runtime session.context"},
+      "G": {"priority": "P1", "offline": "OFFLINE_PASS", "host": "NOT_TESTED", "scope": "Read-only shell allowlist for chief/builder/verifier (keeping edit:* ask & mutating shell:* ask) + Stage 2 H runbook"},
+      "H": {"priority": "REQUIRED", "offline": "NOT_APPLICABLE", "host": "NOT_TESTED", "scope": "Live intranet OpenCode 2.5.0 Stage 2 four-Chief + active expert review + 4-way Cargo + §13.1 autonomy A/B"}
     }
   },
   "cases": [

@@ -134,10 +134,13 @@ env -u PYTHONHOME TT_COORD_HOME="$TT_ROOT/coord" python3 -B "$AI_TT_ROOT/tools/t
 按 v1.6 §13（S2-A..S2-G）与 `docs/RUNBOOK_OPENCODE_2_5_0.md` §6 依次验证：
 - **S2-A（4 Chief + 1 Monitor + 真实子专家）**：确认 `tt coord agent list` 显示 `registered_verified_chiefs=4`（复验 `ID-01` 不再为 `UNKNOWN`）、`monitor_observers=1`，且实际派发 Builder / Verifier / Decision Expert / 只读专家回执准确。
 - **S2-B（4 linked worktrees 与冲突边界）**：在 2 个额外 linked worktree（`wt-c`/`wt-d`）并行写同名文件放行，同 worktree 冲突拦截，并实测 `THINKTANK_AUTO_COORD_CLAIM=1` 自动认领与退出释放。
-- **S2-C（跨 Chief 离线信箱 + Member 单处理者 CAS + 恢复审批）**：验证 `tt coord member create/bind` 与 `mail send --recipient-kind member` + `mail claim-handler`、以及 `WAIT_APPROVAL -> APPROVED -> EXECUTED`（确认未停旧写者被 `ISOLATED_WORKTREE_REQUIRED` 拦截）。
-- **S2-D / S2-E（三轴 Decision Policy + Decision Expert 正式裁决）**：经可信操作者激活政策（`tt coord policy activate --policy-file ... --authorization ...`），验证授权内 L2 技术取舍由 Decision Expert 产出 `POLICY_AUTHORIZED` 决定并同步至所有 Chief 的 Context Pack，保留项仍升级给人类，人类修订 `r3` 可覆写机器 `r2` 并触发 `HUMAN_CORRECTION`。
+- **S2-C（跨 Chief 离线信箱 + Member 单处理者 CAS + 恢复审批）**：验证 `tt coord member create/bind` 与 `mail send --recipient-kind member` + `mail claim-handler`（含 v1.6.1 `mail ack`/`mail respond` 的 `--handler-session` 与 `--handler-epoch` 代数防陈旧写）、以及 `WAIT_APPROVAL -> APPROVED -> EXECUTED`（确认未停旧写者被 `ISOLATED_WORKTREE_REQUIRED` 拦截）。
+- **S2-D / S2-E（三轴 Decision Policy + Decision Expert 受控提交与主动评审闭环）**：经可信操作者激活政策（`tt coord policy activate --policy-file ... --authorization ...`），验证：
+  1. 真实 `session.context` 注入包含三轴（`autonomy`, `risk`, `arch_priority`, `handoff`, `evidence_gate`）；
+  2. Decision Expert 无需开放 `shell`/`edit`，通过 MCP `coord_policy_decision_submit`（或受信宿主 `tt coord decision-ref activate-policy --caller-session ...`）走完完整身份/版本/派发回执/证据/作用域校验并产出 `POLICY_AUTHORIZED`；
+  3. 架构争议时 System Architect / Verifier / Challenger 实际产生产物与异议，Decision Expert 综合裁决后 Chief 推进 Builder，保留项仍升级给人类，人类修订可随时覆写机器决定并触发 `HUMAN_CORRECTION`。
 - **S2-F（2 路 / 4 路 Rust Cargo 构建）**：分开记录 2 路与 4 路真实 target 隔离、锁等待、耗时与 Cargo v2 回执校验。
-- **S2-G（零 LLM Monitor 持续刷新 & Compaction 后恢复）**：核验 `tt panel --project <pid> --json` 准确展示 `registered_verified_chiefs`、`active_policy` 三轴、`decision_breakdown`、`review_lifecycle`，且 0 LLM 写入。
+- **S2-G（零 LLM Monitor 持续刷新、进程重启恢复 & 宿主权限减噪）**：核验 OpenCode 重启后已有 `role_revision >= 2` 的会话能自动对齐 SQLite 水位线递增 `activation_epoch`（无 `STALE_ROLE_REVISION` 死锁）；核验只读 `git`/`tools/tt panel|coord` 查证不再反复弹窗，同时隔离 worktree 无人值守测试需由操作者显式使用 `--auto` 或 worktree 级宿主白名单（不放开全局 `edit:* allow`）。
 
 ---
 

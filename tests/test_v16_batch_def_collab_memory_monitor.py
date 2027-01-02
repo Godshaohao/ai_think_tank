@@ -19,7 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / 'tools'))
 sys.path.insert(0, str(REPO_ROOT))
 
-from tests.test_v16_batch_c_policy_and_decisions import _make_policy_fixture, _write_de_decision
+from tests.test_v16_batch_c_policy_and_decisions import _make_policy_fixture, _seed_real_de_review, _write_de_decision
 from tests._trusted_fixtures import make_trusted_approval
 from tt_coord.context_pack import build_context_pack
 from tt_coord.mailbox import (
@@ -139,10 +139,12 @@ class TestV16BatchDEFCollabMemoryMonitor(unittest.TestCase):
         )
         sync_decision_from_review_record(self.coord, 'proj-def', rc_h, authorization=au_h, workspace=str(self.repo))
 
+        real_rid = _seed_real_de_review(self.coord, 'proj-def', 'goal:G1', 'ses-de-1', evidence_digest='ev-def-g1')
         dfile = _write_de_decision(
             rdir, project_id='proj-def', decision_id='DEC-DE-1', revision=1,
             scope_level='goal', scope_ref='G1', operation='in_scope_technical_design',
             selected='Use columnar cache for G1', decider_session='ses-de-1', policy_row=pol,
+            dispatch_receipt_id=real_rid,
         )
         activate_policy_decision(self.coord, 'proj-def', dfile, authorization=auth, workspace=str(self.repo))
 

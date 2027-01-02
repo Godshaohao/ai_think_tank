@@ -302,20 +302,35 @@ def register_agent(home, project_id, agent_instance_id, role=None, *, alias=None
                         )
                 # Legitimate reconnect from EXITED/STALE/COMPLETED bumps activation_epoch monotonically.
                 cur_ep = int(existing_ag['activation_epoch'] or 1)
-                if ex_norm['display_status'] in ('EXITED', 'STALE', 'COMPLETED'):
+                reconnecting = ex_norm['display_status'] in ('EXITED', 'STALE', 'COMPLETED')
+                if reconnecting:
                     next_act_epoch = cur_ep + 1
                 else:
                     next_act_epoch = cur_ep
-                # Monotonic role_revision: stale lower incoming revision never overwrites newer verified role!
+                # Monotonic role_revision:
+                # - On a LIVE active session, lower incoming revision is rejected (STALE_ROLE_REVISION).
+                # - On a legitimate process restart reconnect (EXITED/STALE/COMPLETED), adopt SQLite watermark
+                #   (same role keeps cur_rev; role switch advances to cur_rev + 1) so restart never deadlocks!
+                # - CONFLICT status is always accepted at cur_rev to persist conflict evidence to SQLite.
                 cur_rev = int(existing_ag['role_revision'] or 0)
-                if role_s != 'UNKNOWN' and eff_role_rev < cur_rev:
-                    raise ValueError(
-                        f"STALE_ROLE_REVISION: incoming role_revision={eff_role_rev} < current={cur_rev} for {aid}"
-                    )
-                if role_s != 'UNKNOWN' and existing_ag['role'] != 'UNKNOWN' and role_s != existing_ag['role'] and eff_role_rev <= cur_rev:
-                    eff_role_rev_use = cur_rev + 1
+                if eff_role_status == 'CONFLICT':
+                    eff_role_rev_use = max(cur_rev, eff_role_rev)
+                elif reconnecting:
+                    if role_s != 'UNKNOWN' and existing_ag['role'] != 'UNKNOWN' and role_s != existing_ag['role']:
+                        eff_role_rev_use = max(cur_rev + 1, eff_role_rev)
+                    elif role_s != 'UNKNOWN':
+                        eff_role_rev_use = max(cur_rev, eff_role_rev)
+                    else:
+                        eff_role_rev_use = cur_rev
                 else:
-                    eff_role_rev_use = max(cur_rev, eff_role_rev) if role_s != 'UNKNOWN' else cur_rev
+                    if role_s != 'UNKNOWN' and eff_role_rev < cur_rev:
+                        raise ValueError(
+                            f"STALE_ROLE_REVISION: incoming role_revision={eff_role_rev} < current={cur_rev} for {aid}"
+                        )
+                    if role_s != 'UNKNOWN' and existing_ag['role'] != 'UNKNOWN' and role_s != existing_ag['role'] and eff_role_rev <= cur_rev:
+                        eff_role_rev_use = cur_rev + 1
+                    else:
+                        eff_role_rev_use = max(cur_rev, eff_role_rev) if role_s != 'UNKNOWN' else cur_rev
             else:
                 eff_role_rev_use = eff_role_rev
 
@@ -328,8 +343,10 @@ def register_agent(home, project_id, agent_instance_id, role=None, *, alias=None
                 'alias=COALESCE(excluded.alias, agents.alias), '
                 "role=CASE WHEN excluded.role='UNKNOWN' AND agents.role!='UNKNOWN' THEN agents.role ELSE excluded.role END, "
                 "role_revision=CASE WHEN excluded.role='UNKNOWN' AND agents.role!='UNKNOWN' THEN agents.role_revision ELSE MAX(agents.role_revision, excluded.role_revision) END, "
-                "role_status=CASE WHEN excluded.role='UNKNOWN' AND agents.role!='UNKNOWN' THEN agents.role_status ELSE excluded.role_status END, "
-                "role_provenance_json=CASE WHEN excluded.role='UNKNOWN' AND agents.role!='UNKNOWN' THEN agents.role_provenance_json ELSE excluded.role_provenance_json END, "
+                "role_status=CASE WHEN excluded.role_status='CONFLICT' THEN 'CONFLICT' "
+                "WHEN excluded.role='UNKNOWN' AND agents.role!='UNKNOWN' THEN agents.role_status ELSE excluded.role_status END, "
+                "role_provenance_json=CASE WHEN excluded.role_status='CONFLICT' THEN excluded.role_provenance_json "
+                "WHEN excluded.role='UNKNOWN' AND agents.role!='UNKNOWN' THEN agents.role_provenance_json ELSE excluded.role_provenance_json END, "
                 'mode=excluded.mode, model=COALESCE(excluded.model, agents.model), '
                 'worktree_id=COALESCE(excluded.worktree_id, agents.worktree_id), '
                 'host_instance_id=COALESCE(excluded.host_instance_id, agents.host_instance_id), '

@@ -238,7 +238,7 @@ assert.equal(unclaimedBlocked, true, 'unclaimed write must be blocked');
 
 // 2. Chief dispatches Builder via normal subagent hook -> auto-registers & claims T-AUTO on src/a.rs!
 toolHooks['execute.before']({{
-  sessionID: 'ses-chief-1', callID: 'call-auto-1', tool: 'subagent',
+  sessionID: 'ses-chief-1', agent: 'chief', callID: 'call-auto-1', tool: 'subagent',
   input: {{agent: 'builder', task_id: 'T-AUTO', goal_id: 'G-AUTO', write_paths: ['src/a.rs']}},
 }});
 toolHooks['execute.after']({{

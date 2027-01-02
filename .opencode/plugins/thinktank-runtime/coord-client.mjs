@@ -131,6 +131,13 @@ export function createCoordClient({
       return resolveGitWorktreeIdLocal(canon);
     },
 
+    lookupAgent(sessionId) {
+      if (!enabled || !sessionId) return null;
+      const res = invoke(['agent', 'list', '--project', projectId], {mutate: false});
+      if (res?.status !== 'OK' || !Array.isArray(res.agents)) return null;
+      return res.agents.find(a => a?.agent_instance_id === String(sessionId)) ?? null;
+    },
+
     registerSession(sessionId, role = 'UNKNOWN', {
       mode = 'execution', worktreeId = null, model = null, status = 'IDLE',
       roleRevision = null, roleStatus = null, roleProvenance = null, sourceNamespace = null, memberId = null,
@@ -138,9 +145,10 @@ export function createCoordClient({
       if (!enabled || !sessionId) return {status: 'DISABLED'};
       const effRole = (typeof role === 'string' && role.trim()) ? role.trim() : 'UNKNOWN';
       const prev = registeredSessions.get(sessionId);
-      // Allow re-registration if previous attempt failed (not cached) or role/revision/worktree/model upgraded!
+      // Allow re-registration if previous attempt failed (not cached) or role/revision/status/worktree/model changed!
       if (prev && prev.role === effRole && prev.mode === mode && prev.worktreeId === worktreeId
-          && prev.model === model && prev.roleRevision === roleRevision && prev.roleStatus === roleStatus) {
+          && prev.model === model && prev.roleRevision === roleRevision && prev.roleStatus === roleStatus
+          && prev.sourceNamespace === sourceNamespace) {
         return {status: 'ALREADY_REGISTERED', sessionId};
       }
       const args = [
@@ -162,7 +170,12 @@ export function createCoordClient({
       if (memberId) args.push('--member-id', String(memberId));
       const res = invoke(args, {mutate: false});
       if (res.status === 'REGISTERED' && !res.failed) {
-        registeredSessions.set(sessionId, {role: effRole, mode, worktreeId, model, roleRevision, roleStatus});
+        const syncedRev = Number.isInteger(res?.agent?.role_revision) ? res.agent.role_revision : roleRevision;
+        const syncedStatus = res?.agent?.role_status ?? roleStatus;
+        registeredSessions.set(sessionId, {
+          role: effRole, mode, worktreeId, model,
+          roleRevision: syncedRev, roleStatus: syncedStatus, sourceNamespace,
+        });
       }
       return res;
     },

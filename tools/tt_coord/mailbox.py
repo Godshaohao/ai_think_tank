@@ -331,13 +331,40 @@ def list_blackboard(home, project_id, *, topic=None, scope_ref=None, goal_id=Non
         con.close()
 
 
+def _verify_handler_ownership(rec, *, handler_session=None, handler_epoch=None, action='handle'):
+    """Enforce handler_session + handler_epoch fencing for member/claimed mailbox messages (v1.6.1 Batch D)."""
+    is_member = (rec['recipient_kind'] == 'member')
+    cur_handler = rec['handler_session']
+    cur_epoch = int(rec['handler_epoch'] or 0)
+    needs_fencing = is_member or (cur_handler is not None)
+    if needs_fencing:
+        require(cur_handler is not None and cur_epoch >= 1,
+                f"HANDLER_CLAIM_REQUIRED: message {rec['message_id']!r} must be claimed via claim-handler before {action}")
+        require(handler_session is not None and handler_epoch is not None,
+                f"HANDLER_OWNERSHIP_REQUIRED: {action} on claimed/member message {rec['message_id']!r} requires handler_session and handler_epoch")
+        hs = stable_id(handler_session, 'handler_session')
+        he = int(handler_epoch)
+        if cur_handler != hs or cur_epoch != he:
+            raise ValueError(
+                f"STALE_HANDLER_EPOCH: cannot {action} {rec['message_id']!r} as ({hs!r}, epoch={he}); "
+                f"active handler is ({cur_handler!r}, epoch={cur_epoch})"
+            )
+        return hs, he, True
+    if handler_epoch is not None and int(handler_epoch) != cur_epoch:
+        raise ValueError(
+            f"STALE_HANDLER_EPOCH: expected handler_epoch={cur_epoch}, got {int(handler_epoch)}"
+        )
+    return handler_session, cur_epoch, False
+
+
 def respond_task_request(home, project_id, message_id, recipient_instance, *,
                          decision, responder_role='chief', reason='',
-                         proposed_scope=None, response_message_id=None):
-    """Record explicit handling decision (ACCEPTED/DECLINED/NEGOTIATING/HANDLING/HANDLED/FAILED) on a request (D2).
+                         proposed_scope=None, response_message_id=None,
+                         handler_session=None, handler_epoch=None):
+    """Record explicit handling decision (ACCEPTED/DECLINED/NEGOTIATING/HANDLING/HANDLED/FAILED) on a request (D2 + Batch D).
 
-    Strictly distinct from read ACK: only the targeted recipient may respond, and a correlated RESPONSE
-    message is sent back to the original requester.
+    Strictly distinct from read ACK: only the targeted recipient (and for member/claimed messages, ONLY the
+    active `(handler_session, handler_epoch)` owner!) may respond, sending a correlated RESPONSE back to sender.
     """
     pid = stable_id(project_id, 'project_id')
     mid = stable_id(message_id, 'message_id')
@@ -361,19 +388,35 @@ def respond_task_request(home, project_id, message_id, recipient_instance, *,
                 (pid, mid, rcpt),
             ).fetchone()
             require(rec is not None, f'UNAUTHORIZED_RESPONDER: {rcpt} is not a targeted recipient of {mid}')
+            eff_hs, eff_he, fenced = _verify_handler_ownership(
+                rec, handler_session=handler_session, handler_epoch=handler_epoch, action='respond',
+            )
             if rec['handling_status'] == decision and rec['response_message_id'] == resp_mid:
                 return dict(status='IDEMPOTENT_REPLAY', project_id=pid, message_id=mid,
                             recipient=rcpt, handling_status=decision, response_message_id=resp_mid,
+                            handler_session=eff_hs, handler_epoch=eff_he,
                             sender_instance=orig['sender_instance'], thread_id=orig['thread_id'])
-            c.execute(
-                "UPDATE mailbox_recipients SET delivery_status='ACKED', acked_at=COALESCE(acked_at, ?), "
-                'handling_status=?, handled_at=?, response_message_id=?, ack_note=? '
-                'WHERE project_id=? AND message_id=? AND recipient_instance=?',
-                (now, decision, now, resp_mid, sanitize_untrusted_text(reason, 256), pid, mid, rcpt),
-            )
+            if fenced:
+                upd = c.execute(
+                    "UPDATE mailbox_recipients SET delivery_status='ACKED', acked_at=COALESCE(acked_at, ?), "
+                    'handling_status=?, handled_at=?, response_message_id=?, ack_note=? '
+                    'WHERE project_id=? AND message_id=? AND recipient_instance=? '
+                    'AND handler_session=? AND handler_epoch=?',
+                    (now, decision, now, resp_mid, sanitize_untrusted_text(reason, 256),
+                     pid, mid, rcpt, eff_hs, eff_he),
+                )
+                require(upd.rowcount == 1, f'STALE_HANDLER_EPOCH: concurrent handler takeover during respond on {mid}')
+            else:
+                c.execute(
+                    "UPDATE mailbox_recipients SET delivery_status='ACKED', acked_at=COALESCE(acked_at, ?), "
+                    'handling_status=?, handled_at=?, response_message_id=?, ack_note=? '
+                    'WHERE project_id=? AND message_id=? AND recipient_instance=?',
+                    (now, decision, now, resp_mid, sanitize_untrusted_text(reason, 256), pid, mid, rcpt),
+                )
             return dict(
                 status='RECORDED', project_id=pid, message_id=mid, recipient=rcpt,
                 handling_status=decision, response_message_id=resp_mid,
+                handler_session=eff_hs, handler_epoch=eff_he,
                 sender_instance=orig['sender_instance'], thread_id=orig['thread_id'],
                 goal_id=orig['goal_id'], task_id=orig['task_id'],
             )
@@ -381,9 +424,10 @@ def respond_task_request(home, project_id, message_id, recipient_instance, *,
     finally:
         con.close()
 
+    reply_sender = res['handler_session'] if res.get('handler_session') else rcpt
     reply = send_message(
         home, pid,
-        sender_instance=rcpt, sender_role=rrole,
+        sender_instance=reply_sender, sender_role=rrole,
         recipients=[res['sender_instance']],
         kind='RESPONSE',
         subject=f"[{decision}] Re: {mid}",
@@ -392,6 +436,9 @@ def respond_task_request(home, project_id, message_id, recipient_instance, *,
             'decision': decision,
             'reason': sanitize_untrusted_text(reason, 512),
             'proposed_scope': proposed_scope,
+            'recipient': rcpt,
+            'handler_session': res.get('handler_session'),
+            'handler_epoch': res.get('handler_epoch'),
         },
         thread_id=res['thread_id'],
         parent_message_id=mid,
@@ -425,7 +472,8 @@ def inbox(home, project_id, recipient_instance, *, pending_only=False, after_seq
         rows = [dict(r) for r in con.execute(
             f'SELECT m.seq, m.message_id, m.thread_id, m.kind, m.sender_instance, m.sender_role, '
             f'm.subject, m.body_json, m.authority_origin, m.ref_decision_id, m.ref_review_id, '
-            f'm.created_at, r.delivery_status, r.acked_at, r.ack_note '
+            f'm.created_at, r.delivery_status, r.handling_status, r.recipient_kind, '
+            f'r.handler_session, r.handler_epoch, r.acked_at, r.ack_note '
             f'FROM mailbox_recipients r JOIN mailbox_messages m ON m.message_id = r.message_id '
             f"WHERE {' AND '.join(clauses)} ORDER BY m.seq LIMIT ?",
             (*params, lim),
@@ -441,7 +489,8 @@ def inbox(home, project_id, recipient_instance, *, pending_only=False, after_seq
         con.close()
 
 
-def ack_message(home, project_id, message_id, recipient_instance, *, note=None):
+def ack_message(home, project_id, message_id, recipient_instance, *, note=None,
+                handler_session=None, handler_epoch=None):
     pid = stable_id(project_id, 'project_id')
     mid = stable_id(message_id, 'message_id')
     rcpt = stable_id(recipient_instance, 'recipient_instance')
@@ -455,16 +504,30 @@ def ack_message(home, project_id, message_id, recipient_instance, *, note=None):
                 (pid, mid, rcpt),
             ).fetchone()
             require(row is not None, 'message not found for recipient in project')
+            eff_hs, eff_he, fenced = _verify_handler_ownership(
+                row, handler_session=handler_session, handler_epoch=handler_epoch, action='ack',
+            )
             if row['delivery_status'] == 'ACKED':
                 return dict(status='ALREADY_ACKED', project_id=pid, message_id=mid,
-                            recipient=rcpt, acked_at=row['acked_at'], schema_version=SCHEMA_VERSION)
-            c.execute(
-                "UPDATE mailbox_recipients SET delivery_status='ACKED', acked_at=?, ack_note=? "
-                'WHERE project_id=? AND message_id=? AND recipient_instance=?',
-                (now, (str(note)[:256] if note else None), pid, mid, rcpt),
-            )
+                            recipient=rcpt, handler_session=eff_hs, handler_epoch=eff_he,
+                            acked_at=row['acked_at'], schema_version=SCHEMA_VERSION)
+            if fenced:
+                upd = c.execute(
+                    "UPDATE mailbox_recipients SET delivery_status='ACKED', acked_at=?, ack_note=? "
+                    'WHERE project_id=? AND message_id=? AND recipient_instance=? '
+                    'AND handler_session=? AND handler_epoch=?',
+                    (now, (str(note)[:256] if note else None), pid, mid, rcpt, eff_hs, eff_he),
+                )
+                require(upd.rowcount == 1, f'STALE_HANDLER_EPOCH: concurrent handler takeover during ack on {mid}')
+            else:
+                c.execute(
+                    "UPDATE mailbox_recipients SET delivery_status='ACKED', acked_at=?, ack_note=? "
+                    'WHERE project_id=? AND message_id=? AND recipient_instance=?',
+                    (now, (str(note)[:256] if note else None), pid, mid, rcpt),
+                )
             return dict(status='ACKED', project_id=pid, message_id=mid,
-                        recipient=rcpt, acked_at=now, schema_version=SCHEMA_VERSION)
+                        recipient=rcpt, handler_session=eff_hs, handler_epoch=eff_he,
+                        acked_at=now, schema_version=SCHEMA_VERSION)
         return write_tx(con, op)
     finally:
         con.close()

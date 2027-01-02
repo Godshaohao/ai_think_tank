@@ -22,10 +22,17 @@ NESTED_AGENTS = {
         'product-expert', 'data-knowledge', 'verifier',
     ),
 }
-CHIEF_READONLY_SHELL = (
+SHARED_READONLY_SHELL = (
     'ls *', 'find *', 'cat *', 'head *', 'tail *', 'wc *', 'grep *', 'pwd',
-    'git status *', 'git log *', 'git diff *',
+    'git status *', 'git log *', 'git diff *', 'git rev-parse *', 'git worktree list*', 'git branch *',
 )
+CHIEF_READONLY_COORD_SHELL = (
+    'tools/tt panel *', 'tools/tt doctor *', 'tools/tt coord agent list *',
+    'tools/tt coord project status *', 'tools/tt coord policy status *',
+    'tools/tt coord decision-ref list *', 'tools/tt coord mail inbox *',
+    'tools/tt coord context-pack *',
+)
+CHIEF_READONLY_SHELL = SHARED_READONLY_SHELL + CHIEF_READONLY_COORD_SHELL
 SKILLS = ['product-requirements', 'goal-contract', 'system-architecture',
           'mathematical-modeling', 'data-knowledge-engineering',
           'information-architecture', 'information-design',
@@ -110,6 +117,8 @@ def check_frontmatter(path, is_agent):
         expected_rules.update((('subagent', agent), 'allow') for agent in NESTED_AGENTS.get(path.stem, ()))
         if path.stem == 'chief':
             expected_rules.update((('shell', cmd), 'allow') for cmd in CHIEF_READONLY_SHELL)
+        elif path.stem in ('builder', 'verifier'):
+            expected_rules.update((('shell', cmd), 'allow') for cmd in SHARED_READONLY_SHELL)
     try:
         import yaml
     except ImportError:

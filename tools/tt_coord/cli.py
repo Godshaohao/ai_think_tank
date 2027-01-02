@@ -242,6 +242,7 @@ def parse_coord_args(argv):
     dr.add_argument('--approval-file', default=None)
     dr.add_argument('--decision-file', default=None)
     dr.add_argument('--policy-id', default=None)
+    dr.add_argument('--caller-session', default=None)
     dr.add_argument('--authorization', default=None)
     dr.add_argument('--workspace', default=None)
     dr.add_argument('--notify-chief', action='append', default=[])
@@ -300,6 +301,7 @@ def parse_coord_args(argv):
     ml.add_argument('--recipient-kind', choices=['session', 'member'], default='session')
     ml.add_argument('--member-id', default=None)
     ml.add_argument('--handler-session', default=None)
+    ml.add_argument('--handler-epoch', type=int, default=None)
     ml.add_argument('--kind', choices=list(MESSAGE_KINDS), default=None)
     ml.add_argument('--subject', default=None)
     ml.add_argument('--body', default=None)
@@ -574,6 +576,7 @@ def run_coord_cli(argv):
                     authorization=args.authorization,
                     workspace=args.workspace,
                     expected_revision=args.expected_revision,
+                    caller_session=args.caller_session,
                     notify_chiefs=args.notify_chief,
                 )
             elif args.sub == 'sync':
@@ -746,6 +749,7 @@ def run_coord_cli(argv):
                 result = respond_task_request(
                     home, args.project, args.message_id, args.recipient,
                     decision=args.decision, responder_role=args.sender_role, reason=args.reason,
+                    handler_session=args.handler_session, handler_epoch=args.handler_epoch,
                 )
             elif args.sub == 'inbox':
                 if not args.recipient:
@@ -758,7 +762,10 @@ def run_coord_cli(argv):
             elif args.sub == 'ack':
                 if not args.message_id or not args.recipient:
                     raise ValueError('mail ack requires --message-id and --recipient')
-                result = ack_message(home, args.project, args.message_id, args.recipient, note=args.note)
+                result = ack_message(
+                    home, args.project, args.message_id, args.recipient,
+                    note=args.note, handler_session=args.handler_session, handler_epoch=args.handler_epoch,
+                )
             else:
                 if not args.thread_id:
                     raise ValueError('mail thread requires --thread-id')
