@@ -141,7 +141,7 @@ def check_frontmatter(path, is_agent):
             assert re.search(r'^mode:\s*'+expected_mode+r'\s*$',block,re.M)
             permissions = re.search(r'^permissions:\n((?:  - [^\n]+(?:\n|$))+)', block, re.M)
             assert permissions and not re.search(r'^permission:', block, re.M), path
-            rules = re.findall(r'^  - \{action: (\w+), resource: "([\w *-]+)", effect: (\w+)\}$', permissions[1], re.M)
+            rules = re.findall(r'^  - \{action: (\w+), resource: "([\w /*-]+)", effect: (\w+)\}$', permissions[1], re.M)
             assert len(permissions[1].splitlines()) == len(rules), path
         else:
             check_skill_yaml_subset(block, path)
