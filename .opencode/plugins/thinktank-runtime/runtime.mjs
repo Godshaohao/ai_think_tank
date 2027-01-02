@@ -9,6 +9,7 @@ import {ledger,TaskGuardStateError} from './task-guard.mjs';
 import {appendRuntimeEvent,dispatchLedger} from './dispatch.mjs';
 import {createRecoveryExecutor} from './recovery-executor.mjs';
 import {createCoordClient,resolveGitWorktreeIdLocal} from './coord-client.mjs';
+import {createIdentityResolver} from './identity-resolver.mjs';
 import {assessCodeModeCall,normalizeCodeModePolicy} from './code-mode.mjs';
 import {assessMonitorMode,assessSharedWorktreeConflict} from './ownership.mjs';
 import {loadAdapterConfig,setupTransportAdapter} from './transport/adapter.mjs';
@@ -114,7 +115,7 @@ const PERSISTED_KINDS=new Set([
  'dispatch_intent','dispatch_state','dispatch_reconcile','host_event',
  'task_session_registered','task_generation','task_guard_error','task_guard_protection','task_ownership','monitor_guard','worktree_conflict',
  'context','coord_context_pack','compaction_request','code_mode_guard','quota_exceeded','output_preservation_failed','event_stream_failed',
- 'review_evaluated','coord_task_claim',
+ 'review_evaluated','coord_task_claim','identity_resolved','identity_conflict',
 ]);
 export async function setupRuntime(ctx,{
  mode=process.env.THINKTANK_RUNTIME_MODE??'disabled',
@@ -226,6 +227,7 @@ export async function setupRuntime(ctx,{
  const registrations=[],abort=new AbortController(),seen=new Set(),failures=new Map();
  const requestAttempts=new Map(),requestStartedAt=new Map(),sessionModels=new Map();
  const liveSessions=new Map();
+ const identityResolver=createIdentityResolver({hostInstanceId:hostId,chiefMode,now});
  const pendingCoordDispatches=new Map();
  const sessionCoordClaims=new Map();
  let cachedIntents=null,cachedIntentsAt=0,lastEventIngestAt=0;
@@ -257,20 +259,56 @@ export async function setupRuntime(ctx,{
   }
   return {ok:false,intents:null,error:'no_active_intents_provider'};
  };
+ const syncAuthoritativeIdentity=(sid,{rawAgent=null,source='unknown',eventType=null,eventId=null,requestKind=null,turnKey=null,parentID=null,modeOverride=null,status='IDLE',dispatchReceiptId=null,forceRegister=false}={})=>{
+  if(!sid)return null;
+  const obs=identityResolver.observe(sid,{
+   rawAgent,source,eventType,eventId,requestKind,turnKey,parentID,mode:modeOverride,dispatchReceiptId,
+  });
+  const rec=obs?.record??identityResolver.get(sid);
+  if(obs?.conflict&&rec){
+   emit({kind:'identity_conflict',session:sid,role:rec.role,roleRevision:rec.roleRevision,status:rec.status,
+    reason:obs.reason,source,conflictEvidence:rec.conflictEvidence});
+  }else if(obs?.changed&&rec){
+   emit({kind:'identity_resolved',session:sid,role:rec.role,roleRevision:rec.roleRevision,status:rec.status,
+    source,upgraded:Boolean(obs.upgradedFromPending),switched:Boolean(obs.switched),provenance:rec.provenance});
+  }
+  const shouldSync=coord?.enabled&&typeof coord.registerSession==='function'&&!obs?.ignored&&!obs?.conflict&&(
+   forceRegister||obs?.changed||(rec&&rec.status==='VERIFIED'&&(!liveSessions.has(sid)||liveSessions.get(sid).role!==rec.role||(sessionModels.get(sid)?.model&&liveSessions.get(sid).model!==sessionModels.get(sid)?.model)))
+  );
+  if(shouldSync){
+   const effRole=rec?.role??'UNKNOWN';
+   const effMode=rec?.mode??modeOverride??chiefMode;
+   const modelId=sessionModels.get(sid)?.model??null;
+   const prevStatus=liveSessions.get(sid)?.status??status;
+   const reg=coord.registerSession(sid,effRole,{
+    mode:effMode,worktreeId:effWorktreeId,model:modelId,status:prevStatus,
+    roleRevision:rec?.roleRevision??0,roleStatus:rec?.status??'PENDING',roleProvenance:rec?.provenance??null,
+   });
+   if(!reg?.failed&&['REGISTERED','ALREADY_REGISTERED'].includes(reg?.status)){
+    liveSessions.set(sid,{role:effRole,mode:effMode,model:modelId,status:prevStatus,lastHbAt:now()});
+   }else{
+    liveSessions.delete(sid);
+   }
+   return {obs,rec,reg};
+  }
+  return {obs,rec,reg:null};
+ };
  const sendHeartbeat=(sid,status,{role=null,force=false}={})=>{
   if(!coord?.enabled||!sid||typeof coord.heartbeat!=='function')return null;
   const ts=now();
   const prev=liveSessions.get(sid);
-  const effRole=role||(prev?.role)||'UNKNOWN';
+  const idRec=identityResolver.get(sid);
+  const effRole=(idRec?.status==='VERIFIED'?idRec.role:null)||role||(prev?.role)||'UNKNOWN';
+  const effMode=prev?.mode??idRec?.mode??chiefMode;
   const modelId=sessionModels.get(sid)?.model??null;
   if(!force&&prev&&prev.status===status&&heartbeatMinGapMs>0&&(ts-prev.lastHbAt)<heartbeatMinGapMs){
    return null;
   }
-  const res=coord.heartbeat(sid,{status,worktreeId:effWorktreeId,model:modelId,role:effRole,mode:chiefMode});
+  const res=coord.heartbeat(sid,{status,worktreeId:effWorktreeId,model:modelId,role:effRole,mode:effMode});
   if(status==='EXITED'||(res?.failed&&res?.status==='HOST_INSTANCE_CONFLICT')){
    liveSessions.delete(sid);
   }else if(!res?.failed){
-   liveSessions.set(sid,{role:effRole,status,lastHbAt:ts});
+   liveSessions.set(sid,{role:effRole,mode:effMode,model:modelId,status,lastHbAt:ts});
   }
   return res;
  };
@@ -456,6 +494,21 @@ export async function setupRuntime(ctx,{
 
  try{
  await hook(ctx.tool,'execute.before',e=>{
+  if(e.sessionID&&e.agent){
+   syncAuthoritativeIdentity(e.sessionID,{
+    rawAgent:e.agent,source:'tool.execute.before',eventType:'tool.execute.before',
+    turnKey:e.turnID??e.turnId??null,status:'WAITING_TOOL',
+   });
+  }
+  if(e.sessionID){
+   const idCheck=identityResolver.checkToolBoundary(e.sessionID,e.tool);
+   if(!idCheck.allowed){
+    emit({kind:'identity_conflict',session:e.sessionID,tool:e.tool,...idCheck});
+    if(mode==='enforce'){
+     throw Error(`ThinkTank ${idCheck.code} ${JSON.stringify(idCheck)}: ${idCheck.reason}`);
+    }
+   }
+  }
   const monVerdict=assessMonitorMode(e.tool,e.input,{chiefMode});
   if(monVerdict&&!monVerdict.allowed){
    emit({kind:'monitor_guard',session:e.sessionID??null,tool:e.tool,...monVerdict});
@@ -790,6 +843,16 @@ export async function setupRuntime(ctx,{
  });
  await hook(ctx.session,'context',e=>{
   recordModel(e.sessionID,e);
+  if(e.sessionID){
+   syncAuthoritativeIdentity(e.sessionID,{
+    rawAgent:e.agent??null,
+    source:'session.context',
+    eventType:'session.context',
+    requestKind:e.kind??null,
+    turnKey:e.turnID??e.turnId??null,
+    status:'RUNNING',
+   });
+  }
   emit({kind:'context_preflight',session:e.sessionID,agent:e.agent,serializedBytes:bytes(JSON.stringify([e.system,e.messages,e.tools])),unit:'bytes_not_tokens'});
   if(mode==='enforce'&&streamHealthy){
    e.system.push({type:'text',text:'Use bounded logical write units; delegate substantial implementation to Builder; read only relevant evidence. Do not repeat identical failed operations.'});
@@ -877,14 +940,17 @@ export async function setupRuntime(ctx,{
  await hook(ctx.session,'prompt',e=>{
   let reg=null,pendingMail=null,pendingIds=[];
   if(coord?.enabled&&e.sessionID){
-   const hostRole=(typeof e.agent==='string'&&e.agent.trim())?e.agent.trim():'UNKNOWN';
-   reg=coord.registerSession(e.sessionID,hostRole,{mode:chiefMode,worktreeId:effWorktreeId,status:'IDLE'});
-   // V15R-04: Only track session in liveSessions if registration actually succeeded (never mask HOST_INSTANCE_CONFLICT!).
-   if(!reg?.failed&&['REGISTERED','ALREADY_REGISTERED'].includes(reg?.status)){
-    liveSessions.set(e.sessionID,{role:hostRole,status:'IDLE',lastHbAt:now()});
-   }else{
-    liveSessions.delete(e.sessionID);
-   }
+   const synced=syncAuthoritativeIdentity(e.sessionID,{
+    rawAgent:e.agent??null,
+    source:'session.prompt',
+    eventType:'session.prompt',
+    requestKind:e.kind??null,
+    turnKey:e.turnID??e.turnId??null,
+    modeOverride:chiefMode,
+    status:'IDLE',
+    forceRegister:true,
+   });
+   reg=synced?.reg??null;
    if(chiefMode!=='monitor'){
     const ib=coord.mailInbox(e.sessionID,{pendingOnly:true,limit:5});
     if(Array.isArray(ib?.messages)){
@@ -1006,16 +1072,11 @@ export async function setupRuntime(ctx,{
     if(e.type==='session.created'){
      const parentID=d.parentID??d.info?.parentID??null;
      const role=d.agent??d.info?.agent;
-     if(coord?.enabled&&typeof coord.registerSession==='function'){
-      const regRole=(typeof role==='string'&&role.trim())?role.trim():'UNKNOWN';
-      const regMode=(!parentID&&chiefMode==='monitor')?'monitor':'execution';
-      const regRes=coord.registerSession(session,regRole,{mode:regMode,worktreeId:effWorktreeId,status:'IDLE'});
-      if(!regRes?.failed&&['REGISTERED','ALREADY_REGISTERED'].includes(regRes?.status)){
-       liveSessions.set(session,{role:regRole,status:'IDLE',lastHbAt:now()});
-      }else{
-       liveSessions.delete(session);
-      }
-     }
+     const regMode=(!parentID&&chiefMode==='monitor')?'monitor':'execution';
+     syncAuthoritativeIdentity(session,{
+      rawAgent:role??null,source:'session.created',eventType:e.type,eventId:e.id,
+      parentID,modeOverride:regMode,status:'IDLE',forceRegister:true,
+     });
      if(ownership){
       try{
        const candidates=parentID&&role&&dispatches?dispatches.list().filter(rec=>
@@ -1049,6 +1110,11 @@ export async function setupRuntime(ctx,{
      terminalEvents.delete(session);
      completedSessions.delete(session);failedSessions.delete(session);
      stepActiveStart.set(session,now());
+     if(d.agent??d.info?.agent){
+      syncAuthoritativeIdentity(session,{
+       rawAgent:d.agent??d.info?.agent,source:'session.execution.started',eventType:e.type,eventId:e.id,status:'RUNNING',
+      });
+     }
      sendHeartbeat(session,'RUNNING',{role:d.agent??d.info?.agent??null});
      syncDispatchLifecycle(session,'RUNNING',e.type);
      enqueueRecovery('reconcile',{session});
@@ -1057,6 +1123,7 @@ export async function setupRuntime(ctx,{
      terminalEvents.delete(session);
      requestAttempts.set(session,0);
      completedSessions.add(session);failedSessions.delete(session);
+     identityResolver.markTurnClosed(session);
      sendHeartbeat(session,'IDLE');
      ingestEventsIfNeeded();
      syncDispatchLifecycle(session,'COMPLETED',e.type);
@@ -1066,6 +1133,12 @@ export async function setupRuntime(ctx,{
      recordModel(session,d);
      const n=usage(d.tokens,cp.usageMode);
      emit({kind:'context',session,input:n,usageMode:cp.usageMode,action:classify(n,d.agent,cp)});
+     if(d.agent){
+      syncAuthoritativeIdentity(session,{
+       rawAgent:d.agent,source:'session.step.ended',eventType:e.type,eventId:e.id,status:'IDLE',
+      });
+     }
+     identityResolver.markTurnClosed(session);
      sendHeartbeat(session,'IDLE',{role:d.agent??null});
      ingestEventsIfNeeded();
      const startedAt=stepActiveStart.get(session)??requestStartedAt.get(session)??null;
@@ -1124,6 +1197,7 @@ export async function setupRuntime(ctx,{
       emit({kind:'coord_task_claim',action:'release_on_delete',taskId:cl.taskId,childSession:session,status:rel?.status??'DEGRADED'});
      }
      sendHeartbeat(session,'EXITED',{force:true});
+     identityResolver.delete(session);
      ingestEventsIfNeeded({force:true});
      failures.delete(session);requestAttempts.delete(session);requestStartedAt.delete(session);
      stepActiveStart.delete(session);sessionDecisionContextBlocked.delete(session);

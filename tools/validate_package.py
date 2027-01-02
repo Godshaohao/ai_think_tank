@@ -154,6 +154,14 @@ def main():
                if p.is_file() and p.suffix in {'.ts', '.js', '.mjs', '.cjs', '.mts', '.cts'}
                and (p.parent == plugins or p.stem == 'index')}
     assert entries == {'thinktank-runtime/index.ts'}, f'Unexpected plugin entry points: {entries}'
+    # ID-02: Verify identity-resolver.mjs canonical agent roster matches exact 14-agent manifest!
+    resolver_path = BASE / '.opencode/plugins/thinktank-runtime/identity-resolver.mjs'
+    if resolver_path.is_file():
+        r_text = resolver_path.read_text(encoding='utf-8')
+        m = re.search(r'CANONICAL_AGENTS\s*=\s*Object\.freeze\(\[(.*?)\]\)', r_text, re.S)
+        assert m, 'Missing CANONICAL_AGENTS in identity-resolver.mjs'
+        resolver_agents = set(re.findall(r"'([a-z0-9-]+)'", m.group(1)))
+        assert resolver_agents == set(AGENTS), f'identity-resolver.mjs roster mismatch: {resolver_agents ^ set(AGENTS)}'
     for retired in ('tools/goal_loop.py', 'tools/test_goal_loop.py'):
         assert not (BASE / retired).exists(), f'Retired V1 file must not exist: {retired}'
     n = 0
