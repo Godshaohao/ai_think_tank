@@ -50,6 +50,7 @@ def _init_git(path: Path):
     subprocess.run(['git', '-C', str(path), 'config', 'user.email', 't@example.com'], check=True)
     subprocess.run(['git', '-C', str(path), 'config', 'user.name', 'Test'], check=True)
     (path / 'README.md').write_text('batch def\n', encoding='utf-8')
+    (path / 'bench_g1.json').write_text('{"p99_ms": 4.2, "samples": 200}\n', encoding='utf-8')
     subprocess.run(['git', '-C', str(path), 'add', '.'], check=True)
     subprocess.run(['git', '-C', str(path), 'commit', '-qm', 'init'], check=True)
 

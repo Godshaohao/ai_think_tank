@@ -909,6 +909,11 @@ export async function setupRuntime(ctx,{
     pendingCoordDispatches.delete(pKey);
     const childId=e.result?.metadata?.sessionID??e.result?.metadata?.sessionId??e.result?.sessionID??null;
     if(e.status==='completed'&&childId){
+     if(pend.preClaimedEpoch&&e.sessionID&&childId!==e.sessionID&&typeof coord.transitionCoordTask==='function'){
+      coord.transitionCoordTask({
+       taskId:pend.taskId,nextState:'READY',ownerEpoch:pend.preClaimedEpoch,ownerSession:e.sessionID,
+      });
+     }
      const clRes=coord.claimCoordTask({
       taskId:pend.taskId,ownerAgent:pend.agent,ownerSession:childId,
       worktreeId:pend.worktreeId,writePaths:pend.writePaths,

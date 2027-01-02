@@ -704,11 +704,14 @@ def open_regular_nofollow(path):
 
 def validate_runtime_source_path(wt_root, raw_p):
     """Validate source path is strictly inside either the bound worktree root OR private local TT_STATE_HOME."""
+    wt_err = None
     try:
         assert_no_symlink_components(wt_root, raw_p)
         return
-    except ValueError:
-        pass
+    except ValueError as exc:
+        wt_err = exc
+        if 'symlink' in str(exc).lower():
+            raise
     state_home_env = os.environ.get('TT_STATE_HOME', '').strip()
     if state_home_env:
         sh = Path(state_home_env)
@@ -718,9 +721,10 @@ def validate_runtime_source_path(wt_root, raw_p):
                 local(sh)
                 assert_no_symlink_components(sh, raw_p)
                 return
-            except ValueError:
-                pass
-    raise ValueError(f'source path {raw_p} escapes bound root {wt_root}')
+            except ValueError as exc:
+                if 'symlink' in str(exc).lower():
+                    raise
+    raise wt_err or ValueError(f'source path {raw_p} escapes bound root {wt_root}')
 
 
 def register_source(home, project_id, path, source_kind, *, worktree_id=None, source_id=None,

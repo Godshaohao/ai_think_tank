@@ -129,3 +129,132 @@ def plan_monitor_pane_spawn(project_id, *, coord_home, workspace_cwd, tt_path,
         argv=argv,
         note='Safe argv only (no shell interpolation, never pastes into busy OpenCode pane).',
     )
+
+
+VALID_WORKBENCH_LAYOUTS = ('single', 'dual', 'team')
+
+
+def plan_workbench_layout(
+    layout,
+    *,
+    project_id,
+    coord_home,
+    workspace_cwd,
+    tt_path,
+    env_exports=None,
+    opencode_bin='/tools/dk/tools/opencode/2.5.0/opencode.bin',
+    worktree_cwds=None,
+    root_pane_id=None,
+    cli_path=None,
+    interval=2.0,
+):
+    """Build explicit-pane-id WezTerm split-pane argv plans for single/dual/team layouts (v1.6.3 P2).
+
+    Strict boundaries:
+      - Zero edits to WezTerm Rust core; uses documented `wezterm cli split-pane --pane-id <id> --cwd <dir>` safe argv.
+      - Never uses `send-text` to inject untrusted messages or simulate keystrokes.
+      - Explicitly passes env/cwd per pane (never assumes WezTerm GUI inherits temporary setenv).
+      - Gracefully falls back to terminal start plan if `wezterm` CLI is not installed.
+    """
+    require(layout in VALID_WORKBENCH_LAYOUTS, f'invalid layout: {layout} (expected {VALID_WORKBENCH_LAYOUTS})')
+    pid = stable_id(project_id, 'project_id')
+    ch = Path(coord_home)
+    ws = Path(workspace_cwd)
+    tt = Path(tt_path)
+    require(ch.is_absolute() and '..' not in ch.parts, 'coord_home must be canonical absolute')
+    require(ws.is_absolute() and '..' not in ws.parts, 'workspace_cwd must be canonical absolute')
+    require(tt.is_absolute() and '..' not in tt.parts, 'tt_path must be canonical absolute')
+
+    probe = probe_wezterm_cli(cli_path)
+    eff_cli = probe.get('path') or cli_path or 'wezterm'
+    env_pairs = [f'{k}={v}' for k, v in sorted((env_exports or {}).items())]
+    pane_target = ['--pane-id', str(root_pane_id)] if root_pane_id is not None else []
+    mon_cmd = [
+        'env', '-u', 'PYTHONHOME', f'TT_COORD_HOME={ch}',
+        'python3', '-B', str(tt), 'panel',
+        '--project', pid, '--watch', '--interval', str(max(1.0, min(10.0, float(interval)))),
+    ]
+    chief_cmd = ['env', *env_pairs, str(opencode_bin)] if env_pairs else [str(opencode_bin)]
+
+    steps = []
+    if layout == 'single':
+        # Default single-Chief workbench: Top-Left Chief, Right 38% zero-LLM Monitor, Bottom-Left 25% business shell
+        steps.append({
+            'role': 'chief_primary',
+            'cwd': str(ws),
+            'argv': chief_cmd,
+            'mode': 'primary_pane',
+        })
+        steps.append({
+            'role': 'monitor_panel',
+            'read_only': True,
+            'zero_llm': True,
+            'cwd': str(ws),
+            'argv': [eff_cli, 'cli', 'split-pane', *pane_target, '--right', '--percent', '38', '--cwd', str(ws), '--', *mon_cmd],
+        })
+        steps.append({
+            'role': 'business_shell',
+            'cwd': str(ws),
+            'argv': [eff_cli, 'cli', 'split-pane', *pane_target, '--bottom', '--percent', '25', '--cwd', str(ws)],
+        })
+    else:
+        wanted = 2 if layout == 'dual' else 4
+        cwds = [str(Path(c).resolve()) for c in (worktree_cwds or [ws])]
+        if len(cwds) < wanted:
+            # Never silently share one physical worktree across multiple Chiefs without warning!
+            return dict(
+                status='BLOCKED_ISOLATED_WORKTREES_REQUIRED',
+                layout=layout,
+                required_worktrees=wanted,
+                provided_worktrees=len(cwds),
+                wezterm_probe=probe,
+                ui_workbench_only=True,
+                note=f'Layout {layout!r} requires {wanted} distinct linked git worktrees (one per Chief); refusing to share one physical worktree.',
+            )
+        if len(set(cwds[:wanted])) < wanted:
+            return dict(
+                status='BLOCKED_DUPLICATE_WORKTREE_PATHS',
+                layout=layout,
+                wezterm_probe=probe,
+                ui_workbench_only=True,
+                note='Every Chief in dual/team layout must use a distinct physical linked worktree path.',
+            )
+        for idx, wt_cwd in enumerate(cwds[:wanted], start=1):
+            steps.append({
+                'role': f'chief_{idx}',
+                'cwd': wt_cwd,
+                'argv': chief_cmd if idx == 1 else [eff_cli, 'cli', 'split-pane', *pane_target, '--cwd', wt_cwd, '--', *chief_cmd],
+            })
+        steps.append({
+            'role': 'monitor_panel',
+            'read_only': True,
+            'zero_llm': True,
+            'cwd': str(ws),
+            'argv': [eff_cli, 'cli', 'split-pane', *pane_target, '--right', '--percent', '38', '--cwd', str(ws), '--', *mon_cmd],
+        })
+
+    if not probe['found'] or probe['status'] == 'UNAVAILABLE':
+        return dict(
+            status='FALLBACK_TERMINAL_PLAN',
+            layout=layout,
+            project_id=pid,
+            wezterm_probe=probe,
+            ui_workbench_only=True,
+            zero_llm_monitor=True,
+            no_send_text_injection=True,
+            fallback_commands=[chief_cmd, mon_cmd],
+            steps=steps,
+            note='WezTerm CLI unavailable; falling back cleanly to plain terminal launch commands without extra probing.',
+        )
+
+    return dict(
+        status='LAYOUT_PLAN_READY',
+        layout=layout,
+        project_id=pid,
+        wezterm_probe=probe,
+        ui_workbench_only=True,
+        zero_llm_monitor=True,
+        no_send_text_injection=True,
+        steps=steps,
+        note='Explicit pane-id safe argv layout plan; UI workbench only (does not alter task scheduling or authority).',
+    )

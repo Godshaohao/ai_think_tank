@@ -289,7 +289,10 @@ console.log(JSON.stringify({{ok: true, claimEvents: events.filter(e => e.kind ==
         out = subprocess.check_output(['node', '--input-type=module', '-e', script], text=True, timeout=30)
         res = json.loads(out.strip().splitlines()[-1])
         self.assertTrue(res['ok'])
-        self.assertEqual([e['action'] for e in res['claimEvents']], ['claim', 'release_on_delete'])
+        self.assertEqual(
+            [e['action'] for e in res['claimEvents']],
+            ['pre_claim_before_dispatch', 'claim', 'release_on_delete'],
+        )
 
         # Verify SQLite state: T-AUTO is READY again and has 0 ACTIVE write_intents!
         t_row = next(t for t in dag_status(self.coord, 'proj-k2')['tasks'] if t['task_id'] == 'T-AUTO')

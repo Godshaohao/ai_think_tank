@@ -1,5 +1,18 @@
 # AI Think Tank v0.4 — 交付校验报告
 
+## 2027-01-02 v1.6.3 可信决策交接、受控提案激活与统一启动入口（Batches A–G，基于 `5aaecca`）
+
+- **分支与基线**：`codex/chief-collab-p0`（基线 `5aaeccab5d3cc5111fbb61a866f14820e24d0dbb`；`main` @ `b3c6524` 与 Draft PR #1 @ `ff6419e` 未动；维持 **14 Agents / 37 Skills / 1 生产插件入口**，SQLite 增量升级至 **Schema v7**，Decision Expert 严格保持 `shell: deny, edit: deny`，`opencode.json` 不静态启用全局共享身份 MCP）。
+- **核心落地摘要（方案 3+）**：
+  - **Batch A（P0-A 能力探测与提示词去噪，`CAP-01..04`）**：`environment-context.mjs` 新增 `extractAdvertisedTools` 与 `resolveCapabilityRoute`，按真实 `e.tools`、角色与权限分流 `DIRECT_VERIFIED_MCP` / `RETURN_STRUCTURED_PROPOSAL_TO_CHIEF` / `REQUEST_TRUSTED_ACTIVATION` / `UNAVAILABLE` / `UNKNOWN`；无 MCP 只读 DE 不再收到 `tt_bin` 与冲突的 `MUST activate CLI` 话术，改为返回单个严格 `DECISION_PROPOSAL` JSON 块即停。
+  - **Batch B（P0-B Schema v7、派发同步与裁剪前捕获，`DISP-01..03`, `PROP-01..05`）**：新增 `decision_proposals` 表与 `decision_refs.proposal_id`（v1..v6→v7 备份优先增量迁移）；`store.py` / `importer.py` 支持本地私有 `0700` `TT_STATE_HOME` 受控源路径校验、单调状态 `dispatch_attempts` 导入（防旧快照回退 `COMPLETED`）与跨源冲突检测；`proposal-capture.mjs` + `proposals.py` + `runtime.mjs` 在通用输出裁剪**之前**捕获不可变 `DECISION_PROPOSAL` 并自动同步 `dispatch-state.json`。
+  - **Batch C（P0-C 受控提案提交、内容寻址不可变文件与 CAS，`ACT-01..05`）**：新增 `tt coord decision-ref submit --project P --proposal-id PROP-...`（拒绝任意裸 `--caller-session`/`--decision-file`/`--scope-ref` 篡改）；分离在线直提（保留 `EXITED_DECIDER_SESSION` 拒绝）与已完成 Proposal 延迟激活（允许正常 `EXITED` DE，仍拒 `BLOCKED`/未完成/策略过期或变更）；修复 `policy.py` 先覆写后 CAS 及失败误删已生效文件的缺陷，改用内容寻址不可变文件 + 仅清理未引用临时文件 + 崩溃点可重放对账。
+  - **Batch D & E（P0-D/E/F 实质证据、Builder 硬准入、人类覆写与可观测，`EVID-01..03`, `ADMIT-01..04`, `HUMAN-01..02`, `OBS-01`, `TRANS-01`）**：`policy.py` 升级实质证据校验（拒空文件、裸 `.py`/`.sh` 脚本、未完成 `DUE` 评审、同作者自审、跨 Goal/候选回执，且 `BLOCKING` 异议优先于性能数据）；`runtime.mjs` 在 `tool.execute.before` 对 `builder` 实施确定性准入（`consultative` 无 `VERIFIED_HUMAN` 批准阻断且不留孤儿任务；`L2/L3` 无生效决定阻断；`L0/L1` 授权快路径保留；派发前预认领防同 worktree 写冲突）；`tui_view.py` 零 LLM 投影提案/派发生命周期与 `next_action`。
+  - **Batch F & G（P1 `tt start --launch` 与 P2 WezTerm 布局，`LAUNCH-01..07`）**：保留 `tt start` 默认 `plan_only=True` 向后兼容；新增 opt-in `tt start --launch [--layout single|dual|team]`，强制预检本地 `0700` 非 NFS 目录/DB/项目，强制等待真实 `loaded` + `coordEnabled: true` 握手（不把进程存在当 READY），仅清理自身子 PID，保留用户 EDA 环境与空格路径；`wezterm_adapter.py` 提供显式 `--pane-id` 安全 argv 布局计划与无 `wezterm` 时优雅回退（不改 WezTerm Rust 核心、不用 `send-text`）。
+- **验证分级（严格诚实，详见 `docs/evidence/v1_6_3_exp5_acceptance.json`）**：
+  - `OFFLINE_PASS` / `INTEGRATION_PASS`：新增 7 组 v1.6.3 专项测试（4 Python + 3 Node），全量 `python3 -B tools/run_all_tests.py --with-graphviz` **79/79** 套件 PASS（0 FAIL），无 PyYAML 模式下 `validate_package.py` 通过，`SHA256SUMS.txt` 全量核验通过。
+  - `NOT_TESTED`（待内网 `exp5` 实机验收）：OpenCode 2.5.0 + 真实 DeepSeek 模型 `H1–H7`（含 WezTerm GUI 真实多分屏与 2/4 Chief 联调）。
+
 ## 2027-01-02 v1.6.2 Harness 减负与执行效率优化（基于 `7673527` + 内网 Round 1/2 实机反馈）
 
 - **分支与基线**：`codex/chief-collab-p0`（基线 `7673527`；`main` @ `b3c6524` 与 Draft PR #1 @ `ff6419e` 未动；维持 **14 Agents / 37 Skills / 1 生产插件入口 / Schema v6**，无新数据库、无硬性 Shell 次数上限、暂不做 Rust 重写，先精准度量）。

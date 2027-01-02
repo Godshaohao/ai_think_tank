@@ -155,6 +155,37 @@ mkdir -p "$TT_STATE_HOME" && chmod 700 "$TT_STATE_HOME" # 严防 0755 导致插�
   - 对比 `A (consultative)` vs `B (autonomous + performance)` vs `C (autonomous + conservative)`，采用存在**未实测性能/风险争议**的题目；
   - 重点采集 7 项指标：① 环境与插件探查次数（对照此前 57 次）；② 插件源码读取次数（业务仓目标为 0）；③ `coord_context_pack` 中的 `contextHookMs` / `pythonCliCalls` / `pythonCliMs`；④ 首次派发 Builder 耗时；⑤ 外部仓经 MCP 或全局 `tt_bin` 真实写入 `decision_refs (POLICY_AUTHORIZED)`（且缺实测证据被 `POLICY_BEHAVIORAL_EVIDENCE_MISSING` 拦一次）；⑥ 人类再批 `VERIFIED_HUMAN` 覆写闭环；⑦ 完整跑完 Verifier 且人工打断次数清晰可比。
 
+### 2.4 v1.6.3 升级、`exp5` 分阶实机验收（H1–H7）与日常统一入口
+
+- **升级已有 Schema v6 数据库（备份优先，切勿删库）**：
+  ```bash
+  env -u PYTHONHOME python3 -B "$TT_BIN" coord migrate
+  env -u PYTHONHOME python3 -B "$TT_BIN" doctor --json
+  ```
+- **日常统一入口（先初始化，再按需 opt-in `--launch` 启动并握手确认）**：
+  ```bash
+  cd /path/to/your_business_repo
+  env -u PYTHONHOME python3 -B "$TT_BIN" setup --local-root /var/tmp --workspace "$PWD" --project-id my-proj --apply
+  # 仅生成启动计划（默认 plan_only=True，向后兼容）：
+  env -u PYTHONHOME python3 -B "$TT_BIN" start --local-root /var/tmp --workspace "$PWD" --project-id my-proj --mode execution
+  # 显式拉起 OpenCode 并等待真实 loaded + coordEnabled 握手（可选 --layout single|dual|team）：
+  env -u PYTHONHOME python3 -B "$TT_BIN" start --local-root /var/tmp --workspace "$PWD" --project-id my-proj --mode execution --launch --layout single
+  # 另开只读零 LLM 监控窗格：
+  env -u PYTHONHOME TT_COORD_HOME=/var/tmp/tt-coord python3 -B "$TT_BIN" panel --project my-proj --watch --interval 2
+  ```
+- **受控提案激活（由 Chief/Runtime 仅凭不可变 `proposal_id` 触发，严禁手写 minutes.json 或传裸身份参数）**：
+  ```bash
+  env -u PYTHONHOME python3 -B "$TT_BIN" coord decision-ref submit --project my-proj --proposal-id PROP-XXXXXXXXXXXX
+  ```
+- **`exp5` 分阶实机必验（`H1–H7`，每臂独立 `/var/tmp/tt-exp5-*` 与 `0700` 目录，证据写入 `docs/evidence/v1_6_3_exp5_acceptance.json`）**：
+  - `H1`：无 MCP 只读 DE 返回单个 `DECISION_PROPOSAL` 并干净退出（0 次搜索 `cli.py`/`policy.py`/`tools/tt`）；
+  - `H2`：外部干净仓 Runtime 捕获不可变 Proposal、自动同步 `dispatch_attempts`，受控 `decision-ref submit --proposal-id` 激活 `POLICY_AUTHORIZED`；
+  - `H3`：DE 正常 `EXITED` 后延迟激活成功；篡改裁决/跨作用域/未完成 DE 被拒；
+  - `H4`：缺实测/独立评审被 `POLICY_BEHAVIORAL_EVIDENCE_MISSING` 拒，补真证据后通过；`consultative` 无 `VERIFIED_HUMAN` 批准阻断 Builder；
+  - `H5`：完整 L2/L3 `DE → Builder → Verifier` 固定候选全链收尾；
+  - `H6`：真实操作者 `VERIFIED_HUMAN` v2 覆写 v1，Context Pack 仅注入 v2，跨 Goal 零串扰；
+  - `H7`：2/4 Chief + 1 零 LLM Monitor + WezTerm GUI 独立 linked worktree 实机联调（未测四路不得宣称四路通过）。
+
 ---
 
 ## 3. 常见异常速查（内网 AI 排障指引）

@@ -64,6 +64,10 @@ def offline_suites(with_graphviz=False, with_opencode_e2e=False):
     yield 'v16-batch-c-policy-decisions', [*PYTHON, '-m', 'unittest', 'tests/test_v16_batch_c_policy_and_decisions.py']
     yield 'v16-batch-def-collab-monitor', [*PYTHON, '-m', 'unittest', 'tests/test_v16_batch_def_collab_memory_monitor.py']
     yield 'v161-production-closure', [*PYTHON, '-m', 'unittest', 'tests/test_v161_production_closure.py']
+    yield 'v163-batch-b-dispatch-proposals', [*PYTHON, '-m', 'unittest', 'tests/test_v163_batch_b_dispatch_proposals.py']
+    yield 'v163-batch-c-proposal-activation', [*PYTHON, '-m', 'unittest', 'tests/test_v163_batch_c_proposal_activation.py']
+    yield 'v163-batch-de-evidence-human-monitor', [*PYTHON, '-m', 'unittest', 'tests/test_v163_batch_de_evidence_human_monitor.py']
+    yield 'v163-batch-fg-launcher-wezterm', [*PYTHON, '-m', 'unittest', 'tests/test_v163_batch_fg_launcher_wezterm.py']
     yield 'runtime-guard-python', [*PYTHON, 'tests/test_runtime_guard.py']
     for name in ('test_controller', 'test_v2_adapter', 'test_review_records'):
         yield name, [*PYTHON, '-m', 'unittest', 'discover', '-s', 'tests', '-p', f'{name}.py']

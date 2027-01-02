@@ -7,7 +7,7 @@ import os
 import subprocess
 
 from .doctor import unified_doctor
-from .setup import setup_bootstrap, start_plan
+from .setup import launch_session, setup_bootstrap, start_plan
 
 
 def run_config_cli(cmd, argv):
@@ -34,7 +34,14 @@ def run_config_cli(cmd, argv):
         parser.add_argument('--mode', dest='chief_mode', default='execution',
                             choices=('execution', 'monitor', 'coordination'))
         parser.add_argument('--cli-path', default=None)
-        parser.add_argument('--plan', action='store_true', default=True)
+        mode_grp = parser.add_mutually_exclusive_group()
+        mode_grp.add_argument('--plan', action='store_true', default=True)
+        mode_grp.add_argument('--launch', action='store_true', default=False)
+        parser.add_argument('--layout', choices=('single', 'dual', 'team'), default=None)
+        parser.add_argument('--worktree-cwd', action='append', default=None)
+        parser.add_argument('--handshake-timeout', type=float, default=15.0)
+        parser.add_argument('--no-wait', action='store_true', default=False)
+        parser.add_argument('--wezterm-cli', default=None)
     else:
         raise ValueError(f'unknown command: {cmd}')
 
@@ -54,11 +61,26 @@ def run_config_cli(cmd, argv):
             )
             code = 0 if res['status'] not in ('BLOCKED', 'MIGRATION_REQUIRED') else 2
         else:
-            res = start_plan(
-                args.local_root, workspace=args.workspace, project_id=args.project_id,
-                chief_mode=args.chief_mode, cli_path=args.cli_path,
-            )
-            code = 0 if res['status'] != 'BLOCKED' else 2
+            if getattr(args, 'launch', False):
+                res = launch_session(
+                    args.local_root,
+                    workspace=args.workspace,
+                    project_id=args.project_id,
+                    chief_mode=args.chief_mode,
+                    cli_path=args.cli_path,
+                    layout=args.layout,
+                    worktree_cwds=args.worktree_cwd,
+                    handshake_timeout=args.handshake_timeout,
+                    wait_for_exit=not bool(args.no_wait),
+                    _wezterm_cli=args.wezterm_cli,
+                )
+                code = 0 if res['status'] not in ('BLOCKED', 'MIGRATION_REQUIRED') else 2
+            else:
+                res = start_plan(
+                    args.local_root, workspace=args.workspace, project_id=args.project_id,
+                    chief_mode=args.chief_mode, cli_path=args.cli_path,
+                )
+                code = 0 if res['status'] != 'BLOCKED' else 2
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         res = dict(status='BLOCKED', error=str(exc))
         code = 2

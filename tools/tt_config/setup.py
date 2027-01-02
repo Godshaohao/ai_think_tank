@@ -12,10 +12,16 @@ import json
 import os
 from pathlib import Path
 import shlex
+import signal
 import stat
+import subprocess
+import time
 
 from tt_build.project import require
-from tt_coord.store import connect, init_db, register_project
+from tt_build.state import local
+from tt_coord.policy import active_decision_policy
+from tt_coord.store import connect, doctor as coord_doctor, init_db, register_project
+from tt_terminal.wezterm_adapter import VALID_WORKBENCH_LAYOUTS, plan_workbench_layout
 from .config import (
     VALID_CHIEF_MODES,
     check_local_parent_dir,
@@ -264,6 +270,8 @@ def start_plan(local_root, *, workspace=None, project_id=None, chief_mode='execu
     return dict(
         status='READY' if host['is_target_250_cli'] else 'HOST_MISMATCH_PLAN_ONLY',
         plan_only=True,
+        execution_surface='plan_only',
+        formal_goal_v2=False,
         workspace=str(ws_path),
         project_id=resolved_pid,
         worktree_id=eff['worktree_id'],
@@ -276,4 +284,292 @@ def start_plan(local_root, *, workspace=None, project_id=None, chief_mode='execu
         csh_commands=csh_lines,
         missing_project_warning=None if resolved_pid else 'TT_COORD_PROJECT not resolved; register project or pass --project-id to activate coord bridge',
         note='Launch plan ONLY (no host process started). Run inside a clean shell so OpenCode inherits TT_COORD_HOME/TT_COORD_PROJECT/TT_STATE_HOME.',
+    )
+
+
+def _find_events_files(runtime_dir: Path):
+    if not runtime_dir.is_dir():
+        return []
+    out = []
+    for p in runtime_dir.rglob('events.jsonl'):
+        if p.is_file() and not p.is_symlink():
+            out.append(p)
+    return out
+
+
+def _poll_runtime_handshake(runtime_dir: Path, initial_offsets: dict[str, int], *, proc, timeout_s: float):
+    """Wait for REAL ThinkTank Runtime V2 `loaded` + `coordEnabled: true` handshake event (LAUNCH-03).
+
+    NEVER treats bare process existence as READY; fails closed on early exit, FATAL error, or timeout.
+    """
+    deadline = time.monotonic() + max(0.5, float(timeout_s))
+    loaded_ev = None
+    verified_identity = False
+    while time.monotonic() < deadline:
+        for ev_file in _find_events_files(runtime_dir):
+            key = str(ev_file)
+            offset = initial_offsets.get(key, 0)
+            try:
+                size = ev_file.stat().st_size
+                if size <= offset:
+                    continue
+                with ev_file.open('rb') as fh:
+                    fh.seek(offset)
+                    chunk = fh.read()
+                initial_offsets[key] = offset + len(chunk)
+                for raw_line in chunk.decode('utf-8', errors='replace').splitlines():
+                    raw_line = raw_line.strip()
+                    if not raw_line:
+                        continue
+                    try:
+                        obj = json.loads(raw_line)
+                    except ValueError:
+                        continue
+                    if obj.get('kind') == 'loaded':
+                        loaded_ev = obj
+                    if obj.get('kind') == 'identity_resolved' and obj.get('status') == 'VERIFIED':
+                        verified_identity = True
+            except OSError:
+                continue
+
+        if loaded_ev is not None:
+            coord_ok = bool(loaded_ev.get('coordEnabled'))
+            if not coord_ok:
+                return dict(
+                    ok=False,
+                    code='HANDSHAKE_COORD_DISABLED',
+                    loaded=True,
+                    coord_enabled=False,
+                    identity_state='UNAVAILABLE',
+                    loaded_event=loaded_ev,
+                    reason='Runtime loaded without coordEnabled=true; refusing fake READY.',
+                )
+            return dict(
+                ok=True,
+                code='HANDSHAKE_OK',
+                loaded=True,
+                coord_enabled=True,
+                identity_state='VERIFIED' if verified_identity else 'WAIT_IDENTITY',
+                loaded_event=loaded_ev,
+            )
+
+        if proc.poll() is not None:
+            return dict(
+                ok=False,
+                code='HOST_EXITED_BEFORE_HANDSHAKE',
+                loaded=False,
+                coord_enabled=False,
+                exit_code=proc.returncode,
+                reason=f'Host process exited with code {proc.returncode} before emitting Runtime V2 loaded event.',
+            )
+        time.sleep(0.05)
+
+    return dict(
+        ok=False,
+        code='HANDSHAKE_TIMEOUT',
+        loaded=False,
+        coord_enabled=False,
+        reason=f'Timed out after {timeout_s}s waiting for ThinkTank Runtime V2 loaded+coordEnabled event.',
+    )
+
+
+def launch_session(
+    local_root,
+    *,
+    workspace=None,
+    project_id=None,
+    chief_mode='execution',
+    cli_path=None,
+    layout=None,
+    worktree_cwds=None,
+    handshake_timeout=15.0,
+    wait_for_exit=True,
+    extra_args=(),
+    env=None,
+    _override_fstype=None,
+    _wezterm_cli=None,
+):
+    """Opt-in unified launcher (`tt start --launch`, v1.6.3 P1 LAUNCH-01..07).
+
+    Strict safety guarantees:
+      - Preflights private 0700 non-NFS dirs, healthy SQLite schema (never silently auto-migrates),
+        registered project, and executable host binary before spawning anything.
+      - Uses safe argv list & env dict (NO shell eval; handles spaces; keeps user EDA env intact).
+      - Requires REAL `loaded` + `coordEnabled: true` event handshake before reporting READY.
+      - Never fabricates Goal V2 activation or operator policy approval.
+      - Terminates ONLY its own spawned child PID on handshake failure/SIGINT (never touches other sessions).
+    """
+    plan = start_plan(
+        local_root,
+        workspace=workspace,
+        project_id=project_id,
+        chief_mode=chief_mode,
+        cli_path=cli_path,
+        env=env,
+        _override_fstype=_override_fstype,
+    )
+    if plan.get('status') == 'BLOCKED':
+        return dict(**plan, launched=False, plan_only=False)
+
+    # Preflight 1: Verify private 0700 non-NFS directories exist (refuse 0755 / missing / NFS!)
+    dir_layout = plan['layout']
+    for label in ('base', 'coord', 'runtime', 'build'):
+        p = Path(dir_layout[label])
+        if not p.is_dir() or p.is_symlink():
+            return dict(
+                status='BLOCKED', code='PREFLIGHT_DIR_MISSING', launched=False, plan_only=False,
+                reason=f'Required local directory missing or symlink ({label}={p}); run `tt setup --apply` first.',
+                layout=dir_layout,
+            )
+        st = p.stat()
+        if st.st_uid != os.getuid() or (st.st_mode & 0o077):
+            return dict(
+                status='BLOCKED', code='PREFLIGHT_DIR_UNSAFE_MODE', launched=False, plan_only=False,
+                reason=f'Directory {label}={p} has unsafe permissions {oct(st.st_mode & 0o777)} (require 0700 private owned).',
+                layout=dir_layout,
+            )
+        try:
+            local(p)
+        except ValueError as exc:
+            return dict(
+                status='BLOCKED', code='PREFLIGHT_NFS_REFUSED', launched=False, plan_only=False,
+                reason=str(exc), layout=dir_layout,
+            )
+
+    # Preflight 2: Verify coord.sqlite health & schema (never silently auto-migrate!)
+    coord_dir = Path(dir_layout['coord'])
+    doc = coord_doctor(coord_dir)
+    if doc.get('status') == 'MIGRATION_REQUIRED':
+        return dict(
+            status='MIGRATION_REQUIRED', code='MIGRATION_REQUIRED', launched=False, plan_only=False,
+            coord_doctor=doc,
+            reason='Coordination DB requires explicit backup-first `tt coord migrate` before launch.',
+        )
+    if doc.get('status') != 'OK':
+        return dict(
+            status='BLOCKED', code='PREFLIGHT_COORD_UNHEALTHY', launched=False, plan_only=False,
+            coord_doctor=doc,
+            reason=f"Coordination DB is not healthy (status={doc.get('status')}); run `tt doctor`.",
+        )
+
+    pid = plan.get('project_id')
+    if not pid:
+        return dict(
+            status='BLOCKED', code='PREFLIGHT_PROJECT_UNREGISTERED', launched=False, plan_only=False,
+            reason='Project is not registered in coord.sqlite; run `tt setup --apply` or pass --project-id.',
+        )
+
+    # Preflight 3: Read active policy (read-only; launcher NEVER activates policies itself!)
+    pol_res = active_decision_policy(coord_dir, pid)
+    active_pol = pol_res.get('policy') if pol_res.get('status') == 'ACTIVE' else None
+
+    # Optional P2 WezTerm workbench layout plan (never blocks P1 core launch; graceful fallback!)
+    tt_bin = str((Path(__file__).resolve().parents[1] / 'tt').resolve())
+    layout_plan = None
+    if layout is not None:
+        require(layout in VALID_WORKBENCH_LAYOUTS, f'invalid --layout {layout!r}')
+        layout_plan = plan_workbench_layout(
+            layout,
+            project_id=pid,
+            coord_home=dir_layout['coord'],
+            workspace_cwd=plan['workspace'],
+            tt_path=tt_bin,
+            env_exports=plan['env_exports'],
+            opencode_bin=plan['host']['path'] or '/tools/dk/tools/opencode/2.5.0/opencode.bin',
+            worktree_cwds=worktree_cwds,
+            cli_path=_wezterm_cli,
+        )
+        if str(layout_plan.get('status', '')).startswith('BLOCKED_'):
+            return dict(
+                status='BLOCKED', code=layout_plan['status'], launched=False, plan_only=False,
+                layout_plan=layout_plan, reason=layout_plan.get('note'),
+            )
+
+    host_bin = plan['host'].get('path')
+    if not host_bin or not Path(host_bin).is_file() or not os.access(host_bin, os.X_OK):
+        return dict(
+            status='BLOCKED', code='HOST_BINARY_UNAVAILABLE', launched=False, plan_only=False,
+            host=plan['host'], layout_plan=layout_plan,
+            reason=f'OpenCode host binary not found or not executable: {host_bin!r}',
+        )
+
+    # Prepare child environment: preserve user EDA environment, overlay TT_* / THINKTANK_* vars safely
+    child_env = dict(os.environ if env is None else env)
+    child_env.update({k: str(v) for k, v in plan['env_exports'].items()})
+    child_env.setdefault('THINKTANK_TT_BIN', tt_bin)
+    argv = [str(host_bin), *[str(a) for a in extra_args]]
+
+    runtime_dir = Path(dir_layout['runtime'])
+    initial_offsets = {str(p): p.stat().st_size for p in _find_events_files(runtime_dir)}
+
+    proc = subprocess.Popen(
+        argv,
+        cwd=plan['workspace'],
+        env=child_env,
+        stdin=None if wait_for_exit else subprocess.DEVNULL,
+        stdout=None if wait_for_exit else subprocess.PIPE,
+        stderr=subprocess.PIPE if not wait_for_exit else None,
+        text=True,
+    )
+
+    hs = _poll_runtime_handshake(runtime_dir, initial_offsets, proc=proc, timeout_s=handshake_timeout)
+    if not hs['ok']:
+        # Clean up ONLY our own child PID — NEVER kill unrelated user sessions!
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+            except OSError:
+                pass
+        return dict(
+            status='BLOCKED',
+            code=hs['code'],
+            launched=False,
+            plan_only=False,
+            child_pid=proc.pid,
+            handshake=hs,
+            active_policy=active_pol,
+            layout_plan=layout_plan,
+            reason=hs.get('reason'),
+        )
+
+    exit_code = None
+    if wait_for_exit:
+        try:
+            exit_code = proc.wait()
+        except KeyboardInterrupt:
+            if proc.poll() is None:
+                try:
+                    proc.send_signal(signal.SIGINT)
+                    exit_code = proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    exit_code = proc.wait(timeout=3)
+
+    return dict(
+        status='EXITED' if wait_for_exit else 'LAUNCHED',
+        launched=True,
+        plan_only=False,
+        execution_surface='ordinary_conversation_chief',
+        formal_goal_v2=False,
+        workspace=plan['workspace'],
+        project_id=pid,
+        worktree_id=plan['worktree_id'],
+        chief_mode=chief_mode,
+        child_pid=proc.pid,
+        child_exit_code=exit_code,
+        handshake=hs,
+        active_policy={
+            'policy_id': active_pol['policy_id'],
+            'policy_revision': active_pol['policy_revision'],
+            'autonomy': active_pol['autonomy'],
+            'risk_appetite': active_pol['risk_appetite'],
+            'arch_priority': active_pol['arch_priority'],
+        } if active_pol else None,
+        policy_notice=None if active_pol else 'NO_ACTIVE_POLICY: human confirmation required until operator activates a policy.',
+        layout_plan=layout_plan,
+        argv=argv,
     )
