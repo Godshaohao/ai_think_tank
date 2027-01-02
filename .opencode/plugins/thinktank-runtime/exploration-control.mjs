@@ -10,7 +10,7 @@ const SHELL_TOOLS = new Set(['bash', 'shell']);
 const PRODUCTIVE_TOOLS = new Set(['write', 'edit', 'apply_patch', 'subagent', 'task']);
 
 const HARNESS_SELF_RE = /(?:thinktank-runtime|\.opencode\/plugins\/thinktank|coord\.sqlite|TT_COORD_HOME|TT_STATE_HOME|identity-resolver\.mjs|coord-client\.mjs|runtime\.mjs|find\s+.*tools\/tt|which\s+tt\b)/i;
-const BUILD_OR_TEST_RE = /\b(?:cargo\s+(?:check|test|build|clippy|fmt)|pytest|unittest|npm\s+(?:test|run)|make\b|python3?\s+.*test|git\s+diff\b|tt\s+coord\s+decision-ref\s+activate-policy)\b/i;
+const BUILD_OR_TEST_RE = /\b(?:cargo\s+(?:check|test|build|clippy|fmt)|pytest|unittest|npm\s+(?:test|run)|make\b|python3?\s+.*test|git\s+diff\b|innovus|dc_shell|pt_shell|icc2_shell|calibre|vcs|xrun|tt\s+coord\s+decision-ref\s+(?:activate-policy|submit))\b/i;
 
 function normalizeSignature(tool, input) {
   const t = String(tool || '').toLowerCase();
@@ -66,7 +66,7 @@ export function createExplorationController({
     if (!text) return false;
     if (HARNESS_SELF_RE.test(text)) {
       // Allow explicit activation or legitimate tt coord invocation using known tt_bin
-      if (/\bcoord\s+(?:decision-ref\s+activate-policy|policy\s+status|mail\s+(?:inbox|ack|respond|claim-handler)|objection\s+(?:raise|respond|list)|context-pack)\b/.test(text)) {
+      if (/\bcoord\s+(?:decision-ref\s+(?:activate-policy|submit|list)|proposal\s+(?:list|show)|policy\s+status|mail\s+(?:inbox|ack|respond|claim-handler)|objection\s+(?:raise|respond|list)|context-pack)\b/.test(text)) {
         return false;
       }
       return true;

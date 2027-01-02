@@ -147,7 +147,7 @@ try {
     system: sys1, messages: [], tools: [],
   });
   const text1 = sys1.map(x => x?.text || '').join('\n');
-  assert.match(text1, /\[ThinkTank Environment Context \| runtime=READY v1\.6\.2/);
+  assert.match(text1, /\[ThinkTank Environment Context \| runtime=READY v1\.6\.[23]/);
   assert.match(text1, /project=Python/);
   assert.ok(text1.includes(`tt_bin=${TT}`), 'Must expose exact global tt_bin to external business workspace');
   assert.match(text1, /Do NOT search Harness install directories/);

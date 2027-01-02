@@ -11,7 +11,7 @@ import {appendRuntimeEvent,dispatchLedger} from './dispatch.mjs';
 import {createRecoveryExecutor} from './recovery-executor.mjs';
 import {createCoordClient,resolveGitWorktreeIdLocal} from './coord-client.mjs';
 import {createIdentityResolver,parseExtraAgents} from './identity-resolver.mjs';
-import {buildStaticEnvironmentSnapshot,renderEnvironmentContextPrompt} from './environment-context.mjs';
+import {buildStaticEnvironmentSnapshot,renderEnvironmentContextPrompt,resolveCapabilityRoute} from './environment-context.mjs';
 import {createExplorationController} from './exploration-control.mjs';
 import {assessCodeModeCall,normalizeCodeModePolicy} from './code-mode.mjs';
 import {assessMonitorMode,assessSharedWorktreeConflict} from './ownership.mjs';
@@ -120,6 +120,8 @@ const PERSISTED_KINDS=new Set([
  'task_session_registered','task_generation','task_guard_error','task_guard_protection','task_ownership','monitor_guard','worktree_conflict',
  'context','coord_context_pack','compaction_request','code_mode_guard','quota_exceeded','output_preservation_failed','event_stream_failed',
  'review_evaluated','coord_task_claim','identity_resolved','identity_conflict',
+ 'capability_route_resolved','decision_proposal_captured','dispatch_sync_result',
+ 'decision_activation_requested','decision_activation_result','builder_admission','decision_superseded',
 ]);
 export async function setupRuntime(ctx,{
  mode=process.env.THINKTANK_RUNTIME_MODE??'disabled',
@@ -158,6 +160,7 @@ export async function setupRuntime(ctx,{
  heartbeatMinGapMs=2000,
  eventIngestThrottleMs=5000,
  extraAgents=process.env.THINKTANK_EXTRA_AGENTS??'',
+ trustedMcpVerified=false,
  explorationSoftThreshold=null,
 }={}) {
  const isProxyActive=Boolean(proxyActive);
@@ -896,6 +899,35 @@ export async function setupRuntime(ctx,{
    });
   }
   const idRec=e.sessionID?identityResolver.get(e.sessionID):null;
+  const capabilityRoute=resolveCapabilityRoute({
+   sessionId:e.sessionID??null,
+   role:idRec?.role??e.agent??'UNKNOWN',
+   roleRevision:idRec?.roleRevision??0,
+   identityStatus:idRec?.status??'PENDING',
+   hostInstanceId:hostId,
+   advertisedTools:e.tools,
+   envSnap:envSnapshot,
+   trustedMcpVerified:Boolean(trustedMcpVerified),
+   chiefMode,
+  });
+  emit({
+   kind:'capability_route_resolved',
+   projectId:coord?.projectId??null,
+   worktreeId:effWorktreeId??null,
+   session:e.sessionID??null,
+   hostInstanceId:hostId,
+   role:capabilityRoute.role,
+   roleRevision:capabilityRoute.role_revision,
+   identityStatus:capabilityRoute.identity_status,
+   toolInventoryKnown:capabilityRoute.tool_inventory_known,
+   rawToolShape:capabilityRoute.raw_tool_shape,
+   advertisedToolCount:capabilityRoute.advertised_tools.length,
+   deniedToolCount:capabilityRoute.denied_tools.length,
+   subagentAvailable:capabilityRoute.subagent_available,
+   decisionSubmitRoute:capabilityRoute.decision_submit_route,
+   reasonCode:capabilityRoute.reason_code,
+   permissionState:capabilityRoute.permission_state,
+  });
   const explorationHint=e.sessionID?explorationController.consumeAdvisory(e.sessionID):null;
   const expStats=e.sessionID?explorationController.stats(e.sessionID):null;
   if(mode==='enforce'&&streamHealthy){
@@ -935,6 +967,7 @@ export async function setupRuntime(ctx,{
     const note=renderEnvironmentContextPrompt({
      envSnap:envSnapshot,
      identityRec:idRec,
+     capabilityRoute,
      pack,
      packId:cpRes?.pack_id??null,
      goalId,
@@ -987,6 +1020,7 @@ export async function setupRuntime(ctx,{
     const note=renderEnvironmentContextPrompt({
      envSnap:envSnapshot,
      identityRec:idRec,
+     capabilityRoute,
      pack:null,
      explorationHint,
     });

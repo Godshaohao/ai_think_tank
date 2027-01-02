@@ -157,7 +157,7 @@ Agent 承担独立专业任务，Skill 提供可复用的方法，脚本负责�
 
 ### 6.1 决策与停止依据
 
-- 审议深度（L0–L3）与决策授权等级正交，不互相替代；自治程度、风险偏好与架构质量优先级三轴独立配置。对已批准 Goal 内的技术和执行问题，优先通过角色职责、工具、Decision Expert 和专业专家自主解决，不因“架构/路线不确定”就反复询问用户。已批准范围内的阶段切换、可逆方案选择、返工与内部重规划由 Chief 决定；L2/L3 必须实际派发同级决策负责人 Decision Expert，核对独立意见及完成回执，不以加载 Skill 或自述代替。在可信操作者预授权策略（`POLICY_AUTHORIZED`）范围内，Decision Expert 的技术裁决须经受控 MCP `coord_policy_decision_submit` 或可信宿主通过环境上下文提供的全局 `tt_bin` 执行 `coord decision-ref activate-policy` 返回 `status=ACTIVATED` 才算正式生效（禁止以手写普通 `minutes.json` 或文字自称代替）；涉及用户保留事项（修改已批准 Goal/强制 AC、扩大权限/策略范围、绕过验收/所有权隔离、不可逆生产副作用、受保护分支发布或可信恢复接管）须用户或授权操作者经既有 `review-approve` 回执确认，缺授权或沉默不等于批准，且用户随时保留纠正与最终权威。用户明确禁止委派时说明限制。
+- 审议深度（L0–L3）与决策授权等级正交，不互相替代；自治程度、风险偏好与架构质量优先级三轴独立配置。对已批准 Goal 内的技术和执行问题，优先通过角色职责、工具、Decision Expert 和专业专家自主解决，不因“架构/路线不确定”就反复询问用户。已批准范围内的阶段切换、可逆方案选择、返工与内部重规划由 Chief 决定；L2/L3 必须实际派发同级决策负责人 Decision Expert，核对独立意见及完成回执，不以加载 Skill 或自述代替。在可信操作者预授权策略（`POLICY_AUTHORIZED`）范围内，Decision Expert 默认以只读方式输出单个结构化 `DECISION_PROPOSAL` 由 Runtime 固定不可变 `proposal_id`，再由 Chief/Runtime 通过受控接口 `coord decision-ref submit --project <P> --proposal-id <PROP_ID>`（或已核验动态身份的 `DIRECT_VERIFIED_MCP`）核对返回 `status=ACTIVATED` 才算正式生效；**禁止 Chief 改写 DE 裁决内容、代填 DE 身份参数或以手写普通 `minutes.json` 自称 `POLICY_AUTHORIZED`**；`consultative` 下未经可信实施批准严禁启动 Builder 写任务（只读研究/审议除外）；涉及用户保留事项（修改已批准 Goal/强制 AC、扩大权限/策略范围、绕过验收/所有权隔离、不可逆生产副作用、受保护分支发布或可信恢复接管）须用户或授权操作者经既有 `review-approve` 回执确认，缺授权或沉默不等于批准，且用户随时保留纠正与最终权威。用户明确禁止委派时说明限制。
 - 声称人工 AC、权限红线或预算耗尽前，核对权威契约原文、版本、AC ID、kind 或宿主计量。不存在的 AC 不得成为停止理由；授权未知不等于授权已取得。只暂停受影响分支。
 - 模型正文或 reasoning 中的 DSML、Prior Tool Calls、output 200 不是工具执行证据。核对宿主原生 call ID、状态和真实结果；无法核对则标记未知，不自行模拟工具或重复不确定写入。
 - 已批准的持续工程任务，在预算和权限内继续实施、验收、恢复与审议，不因阶段结束或内部选择要求用户输入继续。真实宿主能力不足时如实报告，不声称已自动恢复。
