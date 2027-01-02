@@ -43,6 +43,7 @@ from .mailbox import (
 from .mcp_server import serve_stdio
 from .migrate import migrate_v1_to_v2
 from .policy import (
+    activate_captured_proposal,
     activate_decision_policy,
     activate_policy_decision,
     active_decision_policy,
@@ -232,8 +233,11 @@ def parse_coord_args(argv):
 
     # G3/v1.6 decision_refs projection & delegated policy decision activation
     dr = actions.add_parser('decision-ref', allow_abbrev=False)
-    dr.add_argument('sub', choices=['project', 'list', 'sync', 'flush-outbox', 'activate-policy'])
+    dr.add_argument('sub', choices=['project', 'list', 'sync', 'flush-outbox', 'activate-policy', 'submit'])
     dr.add_argument('--project', required=True)
+    dr.add_argument('--proposal-id', default=None)
+    dr.add_argument('--submitter-session', default=None)
+    dr.add_argument('--idempotency-key', default=None)
     dr.add_argument('--decision-id', default=None)
     dr.add_argument('--scope-level', choices=['goal', 'project', 'task'], default=None)
     dr.add_argument('--scope-ref', default=None)
@@ -597,6 +601,30 @@ def run_coord_cli(argv):
                 result = list_decision_refs(home, args.project, scope_ref=args.scope_ref)
             elif args.sub == 'flush-outbox':
                 result = flush_decision_outbox(home, args.project)
+            elif args.sub == 'submit':
+                if not args.proposal_id:
+                    raise ValueError('decision-ref submit requires --proposal-id')
+                # Controlled submit NEVER accepts raw decision identity/content overrides from CLI args!
+                forbidden_raw = [
+                    name for name in ('decision_file', 'approval_file', 'decision_id', 'scope_level',
+                                      'scope_ref', 'caller_session', 'content_sha256', 'authority_path')
+                    if getattr(args, name, None) is not None
+                ]
+                if forbidden_raw:
+                    raise ValueError(
+                        f'CONTROLLED_SUBMIT_FORBIDS_RAW_DECISION_ARGS: submit accepts only --proposal-id '
+                        f'(forbidden args: {forbidden_raw})'
+                    )
+                result = activate_captured_proposal(
+                    home, args.project, args.proposal_id,
+                    expected_revision=args.expected_revision,
+                    idempotency_key=args.idempotency_key,
+                    submitter_session=args.submitter_session,
+                    policy_id=args.policy_id,
+                    authorization=args.authorization,
+                    workspace=args.workspace,
+                    notify_chiefs=args.notify_chief,
+                )
             elif args.sub == 'activate-policy':
                 dfile = args.decision_file or args.approval_file
                 if not dfile:

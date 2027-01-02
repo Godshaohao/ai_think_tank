@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import uuid
 
 from tt_build.project import require
 from .mailbox import flush_decision_outbox
@@ -25,6 +26,7 @@ from .store import (
     connect,
     normalize_agent_status,
     sanitize_untrusted_text,
+    sha256_bytes,
     stable_id,
     utc_now,
     write_tx,
@@ -121,10 +123,13 @@ def compute_behavioral_requirements(autonomy, risk_appetite, effective_priority,
 
 
 def _derive_trusted_dispatch_and_scope(c, pid, *, dispatch_receipt_id, decider_session,
-                                       scope_level, scope_ref):
-    """Verify real SQLite dispatch/review/task receipt for Decision Expert and derive trusted scope (v1.6.1 Batch A/B).
+                                       scope_level, scope_ref,
+                                       require_completed=False, expected_attempt_no=None):
+    """Verify real SQLite dispatch/review/task receipt for Decision Expert and derive trusted scope (v1.6.1/v1.6.3).
 
     Never trusts model-declared goal/worktree/candidate when authoritative SQLite records exist.
+    When `require_completed=True` (delayed proposal activation), strictly requires COMPLETED state
+    on the exact dispatch attempt or review request, rejecting PLANNED/DISPATCHED/RUNNING/UNKNOWN/FAILED.
     """
     trusted = {
         'goal_id': None,
@@ -141,22 +146,44 @@ def _derive_trusted_dispatch_and_scope(c, pid, *, dispatch_receipt_id, decider_s
         'FROM review_requests WHERE project_id=? AND review_id=?',
         (pid, dispatch_receipt_id),
     ).fetchone()
-    disp_row = c.execute(
-        'SELECT dispatch_id, task_id, goal_id, child_session_id, agent, state '
-        'FROM dispatch_attempts WHERE project_id=? AND dispatch_id=? '
-        'ORDER BY attempt_no DESC LIMIT 1',
-        (pid, dispatch_receipt_id),
-    ).fetchone()
+    if expected_attempt_no is not None:
+        disp_rows = c.execute(
+            'SELECT source_id, dispatch_id, attempt_no, task_id, goal_id, parent_session_id, child_session_id, agent, state '
+            'FROM dispatch_attempts WHERE project_id=? AND dispatch_id=? AND attempt_no=?',
+            (pid, dispatch_receipt_id, int(expected_attempt_no)),
+        ).fetchall()
+        if len(disp_rows) > 1:
+            uniq_ident = {
+                (r['child_session_id'], r['parent_session_id'], r['agent'], r['task_id'], r['goal_id'])
+                for r in disp_rows
+            }
+            require(len(uniq_ident) == 1,
+                    f"DISPATCH_CONFLICT_UNRESOLVED: conflicting multi-source dispatch_attempts for {dispatch_receipt_id!r}#{expected_attempt_no}")
+        disp_row = disp_rows[0] if disp_rows else None
+    else:
+        disp_row = c.execute(
+            'SELECT source_id, dispatch_id, attempt_no, task_id, goal_id, parent_session_id, child_session_id, agent, state '
+            'FROM dispatch_attempts WHERE project_id=? AND dispatch_id=? '
+            'ORDER BY attempt_no DESC LIMIT 1',
+            (pid, dispatch_receipt_id),
+        ).fetchone()
     task_receipt_row = c.execute(
-        'SELECT task_id, goal_id, worktree_id, owner_agent, owner_session, candidate_ref '
+        'SELECT task_id, goal_id, worktree_id, owner_agent, owner_session, candidate_ref, state '
         'FROM coord_tasks WHERE project_id=? AND task_id=?',
         (pid, dispatch_receipt_id),
     ).fetchone()
 
     if rev_row is not None:
-        require(rev_row['status'] in ('CREATED', 'DUE', 'DISPATCHED', 'COMPLETED'),
-                f"UNVERIFIED_DISPATCH_RECEIPT: review {dispatch_receipt_id!r} has non-active status {rev_row['status']!r}")
+        if require_completed:
+            require(rev_row['status'] == 'COMPLETED',
+                    f"DISPATCH_NOT_COMPLETED: review {dispatch_receipt_id!r} status={rev_row['status']!r} != 'COMPLETED'")
+        else:
+            require(rev_row['status'] in ('CREATED', 'DUE', 'DISPATCHED', 'COMPLETED'),
+                    f"UNVERIFIED_DISPATCH_RECEIPT: review {dispatch_receipt_id!r} has non-active status {rev_row['status']!r}")
         child_sessions = json.loads(rev_row['child_sessions_json'] or '[]')
+        if require_completed:
+            require(bool(child_sessions) or bool(rev_row['claimed_by']),
+                    f"UNVERIFIED_DISPATCH_RECEIPT: completed review {dispatch_receipt_id!r} lacks child session or claimant binding")
         if child_sessions:
             require(decider_session in child_sessions or rev_row['claimed_by'] == decider_session,
                     f"UNVERIFIED_DISPATCH_RECEIPT: session {decider_session!r} is not bound to review {dispatch_receipt_id!r}")
@@ -172,8 +199,12 @@ def _derive_trusted_dispatch_and_scope(c, pid, *, dispatch_receipt_id, decider_s
         elif sk.startswith('task:'):
             trusted['task_id'] = sk[5:].strip()
     elif disp_row is not None:
-        require(disp_row['state'] not in ('DISPATCH_FAILED', 'CANCELLED'),
-                f"UNVERIFIED_DISPATCH_RECEIPT: dispatch {dispatch_receipt_id!r} state={disp_row['state']!r}")
+        if require_completed:
+            require(disp_row['state'] == 'COMPLETED',
+                    f"DISPATCH_NOT_COMPLETED: dispatch {dispatch_receipt_id!r} state={disp_row['state']!r} != 'COMPLETED'")
+        else:
+            require(disp_row['state'] not in ('DISPATCH_FAILED', 'CANCELLED'),
+                    f"UNVERIFIED_DISPATCH_RECEIPT: dispatch {dispatch_receipt_id!r} state={disp_row['state']!r}")
         require(disp_row['child_session_id'] == decider_session,
                 f"UNVERIFIED_DISPATCH_RECEIPT: dispatch {dispatch_receipt_id!r} child_session={disp_row['child_session_id']!r} != {decider_session!r}")
         if disp_row['agent']:
@@ -185,6 +216,9 @@ def _derive_trusted_dispatch_and_scope(c, pid, *, dispatch_receipt_id, decider_s
         if disp_row['task_id']:
             trusted['task_id'] = disp_row['task_id']
     elif task_receipt_row is not None:
+        if require_completed:
+            require(task_receipt_row['state'] in ('DONE', 'COMPLETED', 'VERIFIED'),
+                    f"DISPATCH_NOT_COMPLETED: coord task {dispatch_receipt_id!r} state={task_receipt_row['state']!r}")
         require(task_receipt_row['owner_session'] == decider_session and task_receipt_row['owner_agent'] == 'decision-expert',
                 f"UNVERIFIED_DISPATCH_RECEIPT: task {dispatch_receipt_id!r} is not owned by decision-expert session {decider_session!r}")
         trusted['dispatch_kind'] = 'coord_task'
@@ -224,8 +258,22 @@ def _derive_trusted_dispatch_and_scope(c, pid, *, dispatch_receipt_id, decider_s
     return trusted
 
 
-def _verify_evidence_refs_exist(c, pid, evidence_refs, *, workspace_root):
-    """Verify every evidence_ref resolves to a real SQLite record or workspace artifact/commit (v1.6.1 Batch B)."""
+_SCRIPT_EXTENSIONS = frozenset({
+    '.py', '.sh', '.bash', '.csh', '.tcsh', '.zsh', '.js', '.mjs', '.cjs',
+    '.ts', '.rs', '.c', '.cc', '.cpp', '.h', '.hpp', '.go', '.java', '.tcl', '.pl',
+})
+_MEASURED_METRIC_RE = re.compile(
+    r'(?:(?:\b(?:p50|p95|p99|mean|median|avg|min|max|latency|throughput|qps|ops|speedup|duration|elapsed|samples|iterations|rss|memory|bench|benchmark)\b[^\n]{0,40}\d)|'
+    r'(?:\d+(?:\.\d+)?\s*(?:ns|us|µs|μs|ms|sec|secs|s|ops/s|req/s|qps|mb/s|gb/s|kb|mb|gb|bytes|%)\b))',
+    re.IGNORECASE,
+)
+
+
+def _verify_evidence_refs_exist(c, pid, evidence_refs, *, workspace_root,
+                                decider_session=None, goal_id=None,
+                                candidate_ref=None, arch_priority=None,
+                                risk_appetite=None):
+    """Verify every evidence_ref resolves to substantive real SQLite records or measured workspace artifacts (v1.6.1/v1.6.3 P0-D)."""
     ws_path = Path(workspace_root).resolve() if workspace_root else None
     verified_kinds = []
     for raw in evidence_refs:
@@ -233,21 +281,63 @@ def _verify_evidence_refs_exist(c, pid, evidence_refs, *, workspace_root):
         if ref.startswith(('receipt:', 'build:')):
             rid = ref.split(':', 1)[1].strip()
             row = c.execute(
-                'SELECT receipt_id, evidence_status FROM build_receipt_refs WHERE project_id=? AND receipt_id=?',
+                'SELECT receipt_id, receipt_schema_version, execution_status, candidate_status, '
+                'evidence_status, acceptance_eligible, commit_sha, candidate_fingerprint '
+                'FROM build_receipt_refs WHERE project_id=? AND receipt_id=?',
                 (pid, rid),
             ).fetchone()
             require(row is not None, f"UNVERIFIED_EVIDENCE_REF: build receipt {rid!r} not found in project {pid!r}")
             require(row['evidence_status'] in (None, 'VERIFIED'),
                     f"UNVERIFIED_EVIDENCE_REF: build receipt {rid!r} evidence_status={row['evidence_status']!r}")
+            if row['receipt_schema_version'] is not None and int(row['receipt_schema_version']) >= 2:
+                require(row['execution_status'] == 'PASS',
+                        f"UNVERIFIED_EVIDENCE_REF: build receipt {rid!r} execution_status={row['execution_status']!r} != 'PASS'")
+                require(row['candidate_status'] == 'MATCH',
+                        f"UNVERIFIED_EVIDENCE_REF: build receipt {rid!r} candidate_status={row['candidate_status']!r} != 'MATCH'")
+                require(int(row['acceptance_eligible'] or 0) == 1,
+                        f"UNVERIFIED_EVIDENCE_REF: build receipt {rid!r} acceptance_eligible != 1")
+            elif row['execution_status'] is not None:
+                require(row['execution_status'] == 'PASS',
+                        f"UNVERIFIED_EVIDENCE_REF: build receipt {rid!r} execution_status={row['execution_status']!r}")
+            if candidate_ref and row['candidate_fingerprint'] and row['candidate_fingerprint'] != candidate_ref:
+                if not (row['commit_sha'] and row['commit_sha'] == candidate_ref):
+                    raise ValueError(
+                        f"EVIDENCE_CANDIDATE_MISMATCH: build receipt {rid!r} candidate={row['candidate_fingerprint']!r} != {candidate_ref!r}"
+                    )
             verified_kinds.append('receipt')
         elif ref.startswith('review:'):
             rid = ref.split(':', 1)[1].strip()
-            row = c.execute('SELECT review_id FROM review_requests WHERE project_id=? AND review_id=?', (pid, rid)).fetchone()
+            row = c.execute(
+                'SELECT review_id, scope_key, status, claimed_by, candidate_ref, child_sessions_json, participants_json '
+                'FROM review_requests WHERE project_id=? AND review_id=?',
+                (pid, rid),
+            ).fetchone()
             require(row is not None, f"UNVERIFIED_EVIDENCE_REF: review {rid!r} not found in project {pid!r}")
-            verified_kinds.append('review')
+            if candidate_ref and row['candidate_ref'] and row['candidate_ref'] != candidate_ref:
+                raise ValueError(
+                    f"EVIDENCE_CANDIDATE_MISMATCH: review {rid!r} candidate={row['candidate_ref']!r} != {candidate_ref!r}"
+                )
+            if goal_id and row['scope_key'] and str(row['scope_key']).startswith('goal:'):
+                rv_goal = str(row['scope_key'])[5:].strip()
+                if rv_goal and rv_goal != goal_id:
+                    raise ValueError(
+                        f"EVIDENCE_SCOPE_MISMATCH: review {rid!r} goal={rv_goal!r} != {goal_id!r}"
+                    )
+            # Substantive check for conservative risk_appetite (EVID-01/EVID-02):
+            # Must be COMPLETED and NOT a self-only unreviewed stub!
+            participants = json.loads(row['participants_json'] or '[]')
+            children = json.loads(row['child_sessions_json'] or '[]')
+            all_reviewers = {str(x).strip() for x in (participants + children + ([row['claimed_by']] if row['claimed_by'] else [])) if str(x).strip()}
+            is_independent = True
+            if decider_session and all_reviewers and all_reviewers == {decider_session}:
+                is_independent = False
+            if row['status'] == 'COMPLETED' and is_independent:
+                verified_kinds.append('review_completed_independent')
+            else:
+                verified_kinds.append('review')
         elif ref.startswith('objection:'):
             oid = ref.split(':', 1)[1].strip()
-            row = c.execute('SELECT objection_id FROM objections WHERE project_id=? AND objection_id=?', (pid, oid)).fetchone()
+            row = c.execute('SELECT objection_id, status, severity FROM objections WHERE project_id=? AND objection_id=?', (pid, oid)).fetchone()
             require(row is not None, f"UNVERIFIED_EVIDENCE_REF: objection {oid!r} not found in project {pid!r}")
             verified_kinds.append('objection')
         elif ref.startswith(('message:', 'mail:')):
@@ -272,17 +362,44 @@ def _verify_evidence_refs_exist(c, pid, evidence_refs, *, workspace_root):
             verified_kinds.append('decision')
         elif ref.startswith('experiment:'):
             eid = ref.split(':', 1)[1].strip()
-            row = c.execute('SELECT experiment_id FROM experiments WHERE project_id=? AND experiment_id=?', (pid, eid)).fetchone()
+            row = c.execute('SELECT experiment_id, goal_id, status FROM experiments WHERE project_id=? AND experiment_id=?', (pid, eid)).fetchone()
             require(row is not None, f"UNVERIFIED_EVIDENCE_REF: experiment {eid!r} not found in project {pid!r}")
-            verified_kinds.append('experiment')
+            if goal_id and row['goal_id'] and row['goal_id'] != goal_id:
+                raise ValueError(f"EVIDENCE_SCOPE_MISMATCH: experiment {eid!r} goal={row['goal_id']!r} != {goal_id!r}")
+            cands = c.execute(
+                'SELECT candidate_id, status, metrics_json FROM experiment_candidates WHERE project_id=? AND experiment_id=?',
+                (pid, eid),
+            ).fetchall()
+            has_measured = False
+            for cd in cands:
+                try:
+                    mobj = json.loads(cd['metrics_json'] or '{}')
+                except ValueError:
+                    mobj = {}
+                if cd['status'] in ('COMPLETED', 'VERIFIED', 'APPROVED', 'PASS') and isinstance(mobj, dict) and len(mobj) > 0:
+                    has_measured = True
+                    break
+            if has_measured:
+                verified_kinds.append('experiment')
+            else:
+                verified_kinds.append('experiment_unmeasured')
         elif ref.startswith('file:'):
             rel = ref.split(':', 1)[1].strip()
             require(ws_path is not None and bool(rel) and not Path(rel).is_absolute() and '..' not in Path(rel).parts,
                     f"UNVERIFIED_EVIDENCE_REF: invalid relative file evidence {ref!r}")
-            resolved = (ws_path / rel).resolve()
+            raw_target = ws_path / rel
+            require(not raw_target.is_symlink(), f"UNVERIFIED_EVIDENCE_REF: symlink file evidence refused: {rel!r}")
+            resolved = raw_target.resolve()
             require(resolved.is_relative_to(ws_path) and resolved.is_file(),
                     f"UNVERIFIED_EVIDENCE_REF: file evidence {rel!r} does not exist inside workspace")
-            verified_kinds.append('file')
+            st = resolved.stat()
+            require(st.st_size > 0, f"UNVERIFIED_EVIDENCE_REF: file evidence {rel!r} is empty (0 bytes)")
+            ext = resolved.suffix.lower()
+            sample = resolved.read_bytes()[:16384].decode('utf-8', errors='replace')
+            if ext not in _SCRIPT_EXTENSIONS and _MEASURED_METRIC_RE.search(sample):
+                verified_kinds.append('file_measured')
+            else:
+                verified_kinds.append('file')
         elif ref.startswith('commit:'):
             sha = ref.split(':', 1)[1].strip()
             require(ws_path is not None and bool(_HEX_SHA_RE.match(sha)),
@@ -643,20 +760,15 @@ def evaluate_decision_route(home, project_id, *, operation, scope_level='goal', 
 
 def activate_policy_decision(home, project_id, decision_file, *, policy_id=None,
                              authorization=None, workspace=None, expected_revision=None,
-                             caller_session=None, notify_chiefs=(), now_iso=None):
-    """Verify & activate a Decision Expert formal decision under an active operator-authorized policy (v1.6.1 Batch A/B/F).
+                             caller_session=None, notify_chiefs=(), now_iso=None,
+                             delayed_proposal=False, proposal_record=None, _fault_hook=None):
+    """Verify & activate a Decision Expert formal decision under an active operator-authorized policy (v1.6.1/v1.6.3).
 
-    Enforces the full verification chain:
-      1) Active non-expired policy inside write transaction
-      2) Live SQLite `agents` row for `decider_session`: `role='decision-expert'`, `role_status='VERIFIED'`,
-         non-EXITED, exact `role_revision` match, exact `activation_epoch` match (when present),
-         and exact `caller_session == decider_session` (when caller_session supplied)
-      3) Real SQLite `dispatch_receipt_id` in `review_requests` / `dispatch_attempts` / `coord_tasks` bound to `decider_session`
-      4) Trusted scope derivation from SQLite dispatch/task records (no cross-goal / project escalation / omitted worktree)
-      5) Real `evidence_refs` verification against SQLite tables or candidate workspace files/commits
-      6) Behavioral policy evidence checks (`conservative` requires independent review/verification ref;
-         `performance` candidate selection requires benchmark/build/experiment/file ref)
-      7) Zero open BLOCKING objections on target scope + CAS `expected_revision` + `VERIFIED_HUMAN` protection
+    Separates:
+      - Online direct submission (`delayed_proposal=False`): requires live non-EXITED VERIFIED DE + exact role_revision/epoch.
+      - Delayed activation of runtime-captured immutable Proposal (`delayed_proposal=True`): permits normal EXITED DE
+        after verified COMPLETED dispatch receipt while strictly validating immutable capture-time role_revision/epoch,
+        non-failed/non-blocked DE state, current active policy, scope/candidate consistency, and substantive evidence.
     """
     from goal_loop_v2.review_records import (
         _MAX_ITEM,
@@ -695,9 +807,12 @@ def activate_policy_decision(home, project_id, decision_file, *, policy_id=None,
             'FORGED_PROVENANCE_REJECTED: delegated decision cannot claim proof_kind other than POLICY_AUTHORIZED')
     require(raw_doc.get('decider_role') == 'decision-expert',
             f"UNAUTHORIZED_DECIDER_ROLE: delegated formal decision requires decision-expert, got {raw_doc.get('decider_role')!r}")
-    if caller_session is not None:
+    if caller_session is not None and not delayed_proposal:
         require(stable_id(caller_session, 'caller_session') == raw_decider,
                 f"CALLER_DECIDER_MISMATCH: caller_session={caller_session!r} != decider_session={raw_decider!r}")
+
+    prop_id = proposal_record.get('proposal_id') if isinstance(proposal_record, dict) else None
+    expected_attempt = int(proposal_record['attempt_no']) if (delayed_proposal and isinstance(proposal_record, dict) and proposal_record.get('attempt_no')) else None
 
     con = connect(home, readonly=False)
     try:
@@ -705,12 +820,17 @@ def activate_policy_decision(home, project_id, decision_file, *, policy_id=None,
             _require_schema_v2(c)
             # 1. Re-verify policy is still ACTIVE inside the write transaction!
             cur_pol = c.execute(
-                "SELECT status, valid_until FROM decision_policies "
+                "SELECT status, valid_until, policy_digest FROM decision_policies "
                 "WHERE project_id=? AND policy_id=? AND policy_revision=?",
                 (pid, pol['policy_id'], int(pol['policy_revision'])),
             ).fetchone()
             require(cur_pol is not None and cur_pol['status'] == 'ACTIVE' and not _is_expired(cur_pol['valid_until'], now_iso=now_iso),
                     'POLICY_REVOKED_OR_EXPIRED: active policy changed concurrently')
+            if delayed_proposal and isinstance(proposal_record, dict) and proposal_record.get('policy_digest'):
+                require(cur_pol['policy_digest'] == proposal_record['policy_digest']
+                        and pol['policy_id'] == proposal_record.get('policy_id')
+                        and int(pol['policy_revision']) == int(proposal_record.get('policy_revision') or 0),
+                        'POLICY_CHANGED_SINCE_PROPOSAL: active policy changed/rotated since proposal capture; re-deliberation required')
 
             # 2. Verify trusted dispatch/review/task receipt & derive authoritative scope from SQLite!
             trusted_scope = _derive_trusted_dispatch_and_scope(
@@ -719,6 +839,8 @@ def activate_policy_decision(home, project_id, decision_file, *, policy_id=None,
                 decider_session=raw_decider,
                 scope_level=raw_scope_level,
                 scope_ref=raw_scope_ref,
+                require_completed=bool(delayed_proposal),
+                expected_attempt_no=expected_attempt,
             )
 
             # 3. Run full protected-file & scope verification using SQLite-derived trusted_scope!
@@ -740,7 +862,7 @@ def activate_policy_decision(home, project_id, decision_file, *, policy_id=None,
             mid = f"pdec-{did}-r{rev}-{csha[:8]}"
             outbox_id = f"out-{did}-r{rev}-{csha[:8]}"
 
-            # 4. Verify live decider_session in SQLite: VERIFIED decision-expert, non-EXITED, EXACT role_revision & activation_epoch!
+            # 4. Verify decider_session in SQLite (online direct vs delayed completed-DE provenance)!
             dec_ag = c.execute(
                 'SELECT role, role_status, role_revision, activation_epoch, status, heartbeat_at, last_seen, worktree_id '
                 'FROM agents WHERE project_id=? AND agent_instance_id=?',
@@ -749,8 +871,14 @@ def activate_policy_decision(home, project_id, decision_file, *, policy_id=None,
             require(dec_ag is not None and dec_ag['role'] == 'decision-expert' and dec_ag['role_status'] == 'VERIFIED',
                     f"UNVERIFIED_DECIDER_IDENTITY: session {verified['decider_session']!r} is not a VERIFIED decision-expert in SQLite")
             dec_norm = normalize_agent_status(dec_ag['status'], heartbeat_at=dec_ag['heartbeat_at'], last_seen=dec_ag['last_seen'])
-            require(dec_norm['display_status'] != 'EXITED',
-                    f"EXITED_DECIDER_SESSION: session {verified['decider_session']!r} has already EXITED")
+            if delayed_proposal:
+                # Delayed activation permits normal EXITED DE after COMPLETED dispatch,
+                # but STILL rejects failed/blocked/timed-out/conflict sessions!
+                require(str(dec_ag['status'] or '').upper() not in ('BLOCKED', 'FAILED', 'TIMEOUT', 'CONFLICT', 'KILLED'),
+                        f"DE_ABNORMAL_TERMINATION: decider session {verified['decider_session']!r} ended in status={dec_ag['status']!r}")
+            else:
+                require(dec_norm['display_status'] != 'EXITED',
+                        f"EXITED_DECIDER_SESSION: session {verified['decider_session']!r} has already EXITED")
             require(int(dec_ag['role_revision'] or 0) == int(verified['decider_role_revision']),
                     f"DECIDER_ROLE_REVISION_MISMATCH: decision claims role_revision={verified['decider_role_revision']}, "
                     f"SQLite active role_revision={int(dec_ag['role_revision'] or 0)}")
@@ -759,25 +887,7 @@ def activate_policy_decision(home, project_id, decision_file, *, policy_id=None,
                         f"DECIDER_ACTIVATION_EPOCH_MISMATCH: decision claims epoch={verified['decider_activation_epoch']}, "
                         f"SQLite active epoch={int(dec_ag['activation_epoch'] or 1)}")
 
-            # 5. Verify every evidence_ref resolves to a real SQLite record or workspace artifact/commit!
-            ev_kinds = _verify_evidence_refs_exist(c, pid, verified['evidence_refs'], workspace_root=eff_ws)
-
-            # 6. Apply 3-axis behavioral requirements (Batch F)!
-            eff_priority = pol['arch_priority']
-            for sp in pol['scope_preferences']:
-                if sp.get('scope') in (eff_scope_ref, f'{eff_scope_level}:{eff_scope_ref}',
-                                       f"goal:{verified['goal_id']}" if verified.get('goal_id') else None):
-                    eff_priority = sp['priority']
-                    break
-            behavioral = compute_behavioral_requirements(pol['autonomy'], pol['risk_appetite'], eff_priority)
-            if behavioral['risk']['require_challenger_or_review_evidence']:
-                require(any(k in ('review', 'receipt', 'objection') for k in ev_kinds),
-                        'POLICY_BEHAVIORAL_EVIDENCE_MISSING: conservative risk_appetite requires independent review, build receipt, or objection evidence')
-            if eff_priority == 'performance' and verified['operation'] in ('selection_between_verified_candidates', 'in_scope_technical_design'):
-                require(any(k in ('receipt', 'experiment', 'file') for k in ev_kinds),
-                        'POLICY_BEHAVIORAL_EVIDENCE_MISSING: performance priority decision requires build receipt, experiment, or measured benchmark file evidence')
-
-            # 7. Block activation if there are unresolved BLOCKING objections matching this scope!
+            # 5. Block activation first if there are unresolved BLOCKING objections matching this scope (EVID-03)!
             open_blockers = c.execute(
                 "SELECT objection_id, impact_refs_json FROM objections "
                 "WHERE project_id=? AND status='OPEN' AND severity='BLOCKING'",
@@ -793,6 +903,32 @@ def activate_policy_decision(home, project_id, decision_file, *, policy_id=None,
                         f"BLOCKING_OBJECTION_UNRESOLVED: cannot activate {did} while blocking objection {ob['objection_id']!r} is OPEN"
                     )
 
+            # 6. Verify every evidence_ref resolves to substantive real SQLite records or measured workspace artifacts!
+            ev_kinds = _verify_evidence_refs_exist(
+                c, pid, verified['evidence_refs'],
+                workspace_root=eff_ws,
+                decider_session=verified['decider_session'],
+                goal_id=verified.get('goal_id'),
+                candidate_ref=verified.get('candidate_ref'),
+                arch_priority=pol['arch_priority'],
+                risk_appetite=pol['risk_appetite'],
+            )
+
+            # 7. Apply 3-axis behavioral requirements (Batch F + v1.6.3 P0-D)!
+            eff_priority = pol['arch_priority']
+            for sp in pol['scope_preferences']:
+                if sp.get('scope') in (eff_scope_ref, f'{eff_scope_level}:{eff_scope_ref}',
+                                       f"goal:{verified['goal_id']}" if verified.get('goal_id') else None):
+                    eff_priority = sp['priority']
+                    break
+            behavioral = compute_behavioral_requirements(pol['autonomy'], pol['risk_appetite'], eff_priority)
+            if behavioral['risk']['require_challenger_or_review_evidence']:
+                require(any(k in ('review_completed_independent', 'receipt', 'objection') for k in ev_kinds),
+                        'POLICY_BEHAVIORAL_EVIDENCE_MISSING: conservative risk_appetite requires completed independent review, verified build receipt, or objection evidence (CREATED/DUE or self-only review insufficient)')
+            if eff_priority == 'performance' and verified['operation'] in ('selection_between_verified_candidates', 'in_scope_technical_design'):
+                require(any(k in ('receipt', 'experiment', 'file_measured') for k in ev_kinds),
+                        'POLICY_BEHAVIORAL_EVIDENCE_MISSING: performance priority decision requires verified build receipt, completed experiment, or measured benchmark result evidence (bare script/empty file insufficient)')
+
             # 8. Idempotent replay or conflict check on (pid, did, rev)
             ex = c.execute(
                 'SELECT * FROM decision_refs WHERE project_id=? AND decision_id=? AND revision=?',
@@ -800,10 +936,21 @@ def activate_policy_decision(home, project_id, decision_file, *, policy_id=None,
             ).fetchone()
             if ex is not None:
                 if ex['content_sha256'] == csha and ex['proof_kind'] == 'POLICY_AUTHORIZED':
-                    return dict(status='IDEMPOTENT_REPLAY', project_id=pid, decision_id=did, revision=rev,
-                                proof_kind='POLICY_AUTHORIZED', targets=[], outbox_id=None)
+                    if prop_id:
+                        c.execute(
+                            "UPDATE decision_proposals SET status='ACTIVATED', activated_decision_rev=?, "
+                            "activated_approval_ref=?, updated_at=? WHERE project_id=? AND proposal_id=?",
+                            (rev, ex['approval_ref'], now, pid, prop_id),
+                        )
+                    return dict(
+                        status='IDEMPOTENT_REPLAY', project_id=pid, decision_id=did, revision=rev,
+                        proof_kind='POLICY_AUTHORIZED', content_sha256=ex['content_sha256'],
+                        authority_path=ex['authority_path'], approval_ref=ex['approval_ref'],
+                        proposal_id=prop_id or ex['proposal_id'], targets=[], outbox_id=None,
+                    )
                 return dict(status='DECISION_CONFLICT', project_id=pid, decision_id=did, revision=rev,
-                            existing_sha256=ex['content_sha256'], incoming_sha256=csha, targets=[], outbox_id=None)
+                            existing_sha256=ex['content_sha256'], incoming_sha256=csha,
+                            existing_authority_path=ex['authority_path'], targets=[], outbox_id=None)
 
             # 9. CAS check on current max revision & protect VERIFIED_HUMAN from unauthorized machine override (DE-03/DE-05)
             cur_active = c.execute(
@@ -823,6 +970,9 @@ def activate_policy_decision(home, project_id, decision_file, *, policy_id=None,
                     f"VERIFIED_HUMAN r{cur_max_rev} without explicit allow_supersede_human_technical grant"
                 )
 
+            if _fault_hook:
+                _fault_hook('before_db_commit')
+
             c.execute(
                 "UPDATE decision_refs SET status='SUPERSEDED' "
                 "WHERE project_id=? AND decision_id=? AND scope_level=? AND scope_ref=? AND revision < ? AND status='APPROVED'",
@@ -831,17 +981,23 @@ def activate_policy_decision(home, project_id, decision_file, *, policy_id=None,
             c.execute(
                 'INSERT INTO decision_refs(project_id, decision_id, scope_level, scope_ref, revision, '
                 'status, trust_status, proof_kind, policy_id, policy_revision, policy_digest, '
-                'decider_session, decider_role, decider_role_revision, approval_ref, approver, principal, '
+                'decider_session, decider_role, decider_role_revision, proposal_id, approval_ref, approver, principal, '
                 'decision_summary, evidence_refs_json, supersedes, content_sha256, authority_path, observed_at) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 (pid, did, eff_scope_level, eff_scope_ref, rev, 'APPROVED',
                  'POLICY_AUTHORIZED', 'POLICY_AUTHORIZED',
                  verified['policy_id'], verified['policy_revision'], verified['policy_digest'],
                  verified['decider_session'], verified['decider_role'], verified['decider_role_revision'],
-                 verified['approval_ref'], verified['approver'], verified['principal'],
+                 prop_id, verified['approval_ref'], verified['approver'], verified['principal'],
                  verified['decision_summary'], json.dumps(verified['evidence_refs'], ensure_ascii=False),
                  verified['supersedes'], csha, verified['authority_path'], now),
             )
+            if prop_id:
+                c.execute(
+                    "UPDATE decision_proposals SET status='ACTIVATED', activated_decision_rev=?, "
+                    "activated_approval_ref=?, updated_at=? WHERE project_id=? AND proposal_id=?",
+                    (rev, verified['approval_ref'], now, pid, prop_id),
+                )
             if notify_chiefs:
                 targets = sorted({stable_id(t, 'chief_instance') for t in notify_chiefs})
             else:
@@ -874,12 +1030,15 @@ def activate_policy_decision(home, project_id, decision_file, *, policy_id=None,
                 policy_digest=verified['policy_digest'],
                 decider_session=verified['decider_session'],
                 decider_role_revision=verified['decider_role_revision'],
+                proposal_id=prop_id,
                 dispatch_receipt_id=verified['dispatch_receipt_id'],
                 dispatch_kind=trusted_scope['dispatch_kind'],
                 verified_evidence_kinds=ev_kinds,
                 behavioral_requirements=behavioral,
                 effective_priority=eff_priority,
                 decision_summary=verified['decision_summary'],
+                approval_ref=verified['approval_ref'],
+                authority_path=verified['authority_path'],
                 content_sha256=csha,
                 targets=targets,
                 outbox_id=outbox_id if targets else None,
@@ -887,6 +1046,9 @@ def activate_policy_decision(home, project_id, decision_file, *, policy_id=None,
         res = write_tx(con, op)
     finally:
         con.close()
+
+    if _fault_hook:
+        _fault_hook('after_db_commit')
 
     if res.get('targets') and res['status'] == 'ACTIVATED':
         flushed = flush_decision_outbox(home, pid, outbox_id=res['outbox_id'])
@@ -896,17 +1058,76 @@ def activate_policy_decision(home, project_id, decision_file, *, policy_id=None,
     return res
 
 
+def _install_content_addressed_decision_file(rec_dir: Path, did: str, rev: int, payload: dict):
+    """Write canonical policy decision JSON to an immutable content-addressed path (v1.6.3 P0-C §6.1).
+
+    NEVER overwrites or deletes an existing approved decision file for (did, rev).
+    Returns (target_path, content_sha256, created_new_bool).
+    """
+    raw = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + '\n'
+    raw_bytes = raw.encode('utf-8')
+    content_sha = sha256_bytes(raw_bytes)
+    target = rec_dir / f'policy-decision-{did}-r{rev}-{content_sha[:12]}.json'
+    require(not target.is_symlink(), f'symlink refused for decision target: {target}')
+    if target.exists():
+        existing_sha = sha256_bytes(target.read_bytes())
+        require(existing_sha == content_sha,
+                f'IMMUTABLE_DECISION_FILE_MISMATCH: existing {target.name} sha mismatch')
+        return target, content_sha, False
+
+    tmp_path = rec_dir / f'.policy-decision-{did}-r{rev}-{content_sha[:12]}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp'
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, raw_bytes)
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    os.chmod(tmp_path, 0o600)
+    os.replace(tmp_path, target)
+    return target, content_sha, True
+
+
+def _cleanup_unreferenced_decision_file(home, pid: str, target: Path, *, created_new: bool):
+    """Only remove a newly created temp/rejected file if NO APPROVED decision_refs row references it!"""
+    if not created_new or not target.exists():
+        return
+    try:
+        con = connect(home, readonly=True)
+        try:
+            ref_row = con.execute(
+                "SELECT 1 FROM decision_refs WHERE project_id=? AND authority_path=? AND status='APPROVED'",
+                (pid, str(target)),
+            ).fetchone()
+            if ref_row is not None:
+                return
+        finally:
+            con.close()
+    except Exception:
+        # Fail safe: never delete a file if we cannot confirm it is unreferenced!
+        return
+    try:
+        target.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def submit_policy_decision(home, project_id, *, decider_session, decision_id, revision,
                            scope_level, scope_ref, operation, selected,
                            dispatch_receipt_id, evidence_refs,
                            worktree_id=None, candidate_ref=None, supersedes=None,
                            expected_revision=None, policy_id=None,
-                           authorization=None, workspace=None, notify_chiefs=(), now_iso=None):
-    """Controlled shell-free submission channel for Decision Expert (v1.6.1 Batch E).
+                           authorization=None, workspace=None, notify_chiefs=(), now_iso=None,
+                           _fault_hook=None):
+    """Controlled shell-free submission channel for online VERIFIED Decision Expert (v1.6.1/v1.6.3).
 
-    Binds decider_session from trusted MCP/runtime caller, looks up live SQLite role_revision &
-    activation_epoch and active policy, writes the canonical decision record into the operator-controlled
-    `records_dir` (never inside candidate workspace), and runs full `activate_policy_decision` verification.
+    Uses content-addressed immutable filenames so concurrent/conflicting attempts NEVER overwrite
+    or unlink an already-approved decision record (§6.1).
     """
     from goal_loop_v2.review_records import AUTHORIZATION_ENV, _protected_path, _scope_config
 
@@ -973,20 +1194,12 @@ def submit_policy_decision(home, project_id, *, decider_session, decision_id, re
     if supersedes is not None:
         payload['supersedes'] = str(supersedes).strip()
 
-    target = rec_dir / f'policy-decision-{did}-r{rev}.json'
-    tmp_path = rec_dir / f'.policy-decision-{did}-r{rev}.{os.getpid()}.tmp'
-    raw = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + '\n'
-    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, raw.encode('utf-8'))
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.chmod(tmp_path, 0o600)
-    os.replace(tmp_path, target)
+    target, _, created_new = _install_content_addressed_decision_file(rec_dir, did, rev, payload)
+    if _fault_hook:
+        _fault_hook('after_file_write')
 
     try:
-        return activate_policy_decision(
+        res = activate_policy_decision(
             home, pid, str(target),
             policy_id=pol['policy_id'],
             authorization=auth_path,
@@ -995,11 +1208,171 @@ def submit_policy_decision(home, project_id, *, decider_session, decision_id, re
             caller_session=dsess,
             notify_chiefs=notify_chiefs,
             now_iso=now_iso,
+            _fault_hook=_fault_hook,
         )
-    except Exception:
-        # Remove rejected unactivated draft file so failed attempts do not pollute records_dir
-        try:
-            target.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if res.get('status') not in ('ACTIVATED', 'IDEMPOTENT_REPLAY'):
+            _cleanup_unreferenced_decision_file(home, pid, target, created_new=created_new)
+        return res
+    except BaseException:
+        _cleanup_unreferenced_decision_file(home, pid, target, created_new=created_new)
+        raise
+
+
+def activate_captured_proposal(
+    home,
+    project_id,
+    proposal_id,
+    *,
+    expected_revision=None,
+    idempotency_key=None,
+    submitter_session=None,
+    policy_id=None,
+    authorization=None,
+    workspace=None,
+    notify_chiefs=(),
+    now_iso=None,
+    _fault_hook=None,
+):
+    """Controlled activation of an immutable runtime-captured Decision Proposal (v1.6.3 P0-C).
+
+    Callers pass ONLY `proposal_id` (plus optional CAS `expected_revision` / `submitter_session`).
+    ALL decision content (`selected`, `operation`, `evidence_refs`, `decision_summary`),
+    `decider_session`, capture-time `decider_role_revision` & `decider_activation_epoch`,
+    scope, and `dispatch_id` are loaded strictly from the immutable SQLite `decision_proposals` row.
+    """
+    from goal_loop_v2.review_records import AUTHORIZATION_ENV, _protected_path, _scope_config
+    from .proposals import _canonical_bytes, get_decision_proposal
+
+    pid = stable_id(project_id, 'project_id')
+    prid = stable_id(proposal_id, 'proposal_id')
+
+    got = get_decision_proposal(home, pid, prid)
+    require(got.get('status') == 'OK' and got.get('proposal') is not None,
+            f'PROPOSAL_NOT_FOUND: proposal {prid!r} does not exist in project {pid!r}')
+    prop = got['proposal']
+
+    # Verify stored proposal_json matches immutable payload_digest
+    stored_obj = prop.get('proposal') or {}
+    recomputed_digest = sha256_bytes(_canonical_bytes(stored_obj))
+    require(recomputed_digest == prop['payload_digest'],
+            f'PROPOSAL_CONTENT_MISMATCH: stored proposal {prid!r} digest mismatch')
+    require(prop['completion_status'] == 'COMPLETED',
+            f"DE_NOT_COMPLETED: proposal {prid!r} completion_status={prop['completion_status']!r}")
+    require(prop['decider_role'] == 'decision-expert',
+            f"UNAUTHORIZED_DECIDER_ROLE: proposal {prid!r} decider_role={prop['decider_role']!r}")
+    require(prop['decider_session'] != prop['parent_session_id'],
+            'PROPOSAL_SELF_DECIDER_FORBIDDEN: decider_session cannot equal parent_session_id')
+
+    # Verify submitter_session if provided (must match parent_session_id or be a VERIFIED non-monitor Chief!)
+    con_ro = connect(home, readonly=True)
+    try:
+        _require_schema_v2(con_ro)
+        prow = con_ro.execute('SELECT canonical_root FROM projects WHERE project_id=?', (pid,)).fetchone()
+        require(prow is not None, f'unknown project_id: {pid}')
+        eff_ws = str(Path(workspace).resolve()) if workspace else prow['canonical_root']
+
+        if submitter_session is not None:
+            sub_sid = stable_id(submitter_session, 'submitter_session')
+            require(sub_sid == prop['parent_session_id'],
+                    f"SUBMITTER_SESSION_MISMATCH: submitter {sub_sid!r} != proposal parent_session_id {prop['parent_session_id']!r}")
+            sub_ag = con_ro.execute(
+                'SELECT role, role_status, COALESCE(read_only, 0) AS ro FROM agents WHERE project_id=? AND agent_instance_id=?',
+                (pid, sub_sid),
+            ).fetchone()
+            if sub_ag is not None:
+                require(sub_ag['role'] == 'chief' and sub_ag['role_status'] == 'VERIFIED' and int(sub_ag['ro']) == 0,
+                        f'UNAUTHORIZED_SUBMITTER: submitter {sub_sid!r} must be a VERIFIED non-monitor chief')
+
+        # Resolve dispatch receipt: prefer captured dispatch_id; fallback ONLY to completed review ref bound to decider_session
+        dispatch_receipt_id = prop.get('dispatch_id')
+        if not dispatch_receipt_id:
+            for evr in (prop.get('evidence_refs') or []):
+                if isinstance(evr, str) and evr.startswith('review:'):
+                    rv_id = evr.split(':', 1)[1].strip()
+                    rv_row = con_ro.execute(
+                        "SELECT review_id FROM review_requests WHERE project_id=? AND review_id=? AND status='COMPLETED'",
+                        (pid, rv_id),
+                    ).fetchone()
+                    if rv_row is not None:
+                        dispatch_receipt_id = rv_id
+                        break
+        require(bool(dispatch_receipt_id),
+                f"DISPATCH_RECEIPT_REQUIRED: proposal {prid!r} has no synced dispatch_id or completed review receipt (reason={prop.get('reason_code')})")
+    finally:
+        con_ro.close()
+
+    pol_res = active_decision_policy(home, pid, policy_id=policy_id or prop.get('policy_id'), now_iso=now_iso)
+    require(pol_res['status'] == 'ACTIVE' and pol_res['policy'] is not None,
+            f"POLICY_UNAVAILABLE: cannot activate proposal {prid!r} ({pol_res['status']})")
+    pol = pol_res['policy']
+    require(pol['autonomy'] in ('delegated', 'autonomous'),
+            f"AUTONOMY_INSUFFICIENT: policy autonomy={pol['autonomy']!r} does not permit autonomous decision activation")
+
+    auth_path = authorization or os.environ.get(AUTHORIZATION_ENV)
+    require(bool(auth_path), 'UNVERIFIED_POLICY_DECISION: operator authorization path required (TT_REVIEW_AUTHORIZATION)')
+    ws_path, _, config = _scope_config(eff_ws, auth_path)
+    rec_dir_raw = config.get('records_dir') or config.get('approval_dir')
+    require(bool(rec_dir_raw), 'UNVERIFIED_POLICY_DECISION: authorization missing records_dir')
+    rec_dir = _protected_path(rec_dir_raw, ws_path)
+
+    did = stable_id(prop['decision_id'], 'decision_id')
+    rev = int(prop['requested_revision'])
+    payload = {
+        'proof_kind': 'POLICY_AUTHORIZED',
+        'project_id': pid,
+        'proposal_id': prid,
+        'proposal_payload_digest': prop['payload_digest'],
+        'decision_id': did,
+        'revision': rev,
+        'scope_level': prop['scope_level'],
+        'scope_ref': prop['scope_ref'],
+        'operation': prop['operation'],
+        'selected': prop['selected'],
+        'decision_summary': prop['decision_summary'],
+        'decider_session': prop['decider_session'],
+        'decider_role': 'decision-expert',
+        'decider_role_revision': int(prop['decider_role_revision']),
+        'decider_activation_epoch': int(prop['decider_activation_epoch']),
+        'dispatch_receipt_id': str(dispatch_receipt_id).strip(),
+        'policy_id': pol['policy_id'],
+        'policy_revision': int(pol['policy_revision']),
+        'policy_digest': pol['policy_digest'],
+        'evidence_refs': list(prop.get('evidence_refs') or []),
+    }
+    if prop.get('goal_id'):
+        payload['goal_id'] = prop['goal_id']
+    if prop.get('worktree_id'):
+        payload['worktree_id'] = prop['worktree_id']
+    if prop.get('candidate_ref'):
+        payload['candidate_ref'] = prop['candidate_ref']
+    if prop.get('alternative'):
+        payload['alternative'] = prop['alternative']
+    if prop.get('crux'):
+        payload['crux'] = prop['crux']
+    if idempotency_key:
+        payload['idempotency_key'] = str(idempotency_key)
+
+    target, _, created_new = _install_content_addressed_decision_file(rec_dir, did, rev, payload)
+    if _fault_hook:
+        _fault_hook('after_file_write')
+
+    try:
+        res = activate_policy_decision(
+            home, pid, str(target),
+            policy_id=pol['policy_id'],
+            authorization=auth_path,
+            workspace=eff_ws,
+            expected_revision=expected_revision,
+            caller_session=None,
+            notify_chiefs=notify_chiefs,
+            now_iso=now_iso,
+            delayed_proposal=True,
+            proposal_record=prop,
+            _fault_hook=_fault_hook,
+        )
+        if res.get('status') not in ('ACTIVATED', 'IDEMPOTENT_REPLAY'):
+            _cleanup_unreferenced_decision_file(home, pid, target, created_new=created_new)
+        return res
+    except BaseException:
+        _cleanup_unreferenced_decision_file(home, pid, target, created_new=created_new)
         raise

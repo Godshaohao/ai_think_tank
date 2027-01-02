@@ -40,6 +40,7 @@ def _init_git(path: Path):
     subprocess.run(['git', '-C', str(path), 'config', 'user.email', 't@example.com'], check=True)
     subprocess.run(['git', '-C', str(path), 'config', 'user.name', 'Test'], check=True)
     (path / 'README.md').write_text('batch c\n', encoding='utf-8')
+    (path / 'bench_g1.json').write_text('{"p99_ms": 4.2, "samples": 200}\n', encoding='utf-8')
     subprocess.run(['git', '-C', str(path), 'add', '.'], check=True)
     subprocess.run(['git', '-C', str(path), 'commit', '-qm', 'init'], check=True)
 
@@ -153,7 +154,7 @@ def _write_de_decision(rdir: Path, *, project_id: str, decision_id: str, revisio
         'policy_id': policy_row['policy_id'],
         'policy_revision': int(policy_row['policy_revision']),
         'policy_digest': policy_row['policy_digest'],
-        'evidence_refs': list(evidence_refs) if evidence_refs is not None else [f'review:{dispatch_receipt_id}', 'file:README.md'],
+        'evidence_refs': list(evidence_refs) if evidence_refs is not None else [f'review:{dispatch_receipt_id}', 'file:bench_g1.json'],
     }
     if goal_id is not None:
         payload['goal_id'] = goal_id
